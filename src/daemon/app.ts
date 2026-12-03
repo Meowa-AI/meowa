@@ -31,6 +31,12 @@ import { createGodotRegisteredTools } from "./godot/godot-agent-tools.js";
 import { registerGodotRoutes } from "./godot/godot-routes.js";
 import { GodotPreviewManager } from "./godot/godot-service.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
+import { AssetMaterializer } from "./meowa-cloud/asset-materializer.js";
+import { registerMeowaCloudRoutes } from "./meowa-cloud/cloud-routes.js";
+import { createMeowaCloudRegisteredTools } from "./meowa-cloud/cloud-tools.js";
+import { MultiSourceImageRouter } from "./meowa-cloud/image-router.js";
+import { MeowaCloudAuthManager } from "./meowa-cloud/pkce-auth.js";
+import { MeowaCloudV2Client } from "./meowa-cloud/v2-client.js";
 import { registerWebPreviewRoutes } from "./web-preview/web-preview-routes.js";
 import { WebPreviewManager } from "./web-preview/web-preview-service.js";
 import { createWebPreviewRegisteredTools } from "./web-preview/web-preview-tools.js";
@@ -59,6 +65,10 @@ export interface MeowaDaemonApp {
   readonly mcpHub: MeowaMcpHub;
   readonly godotPreviews: GodotPreviewManager;
   readonly webPreviews: WebPreviewManager;
+  readonly cloudAuth: MeowaCloudAuthManager;
+  readonly cloudClient: MeowaCloudV2Client;
+  readonly materializer: AssetMaterializer;
+  readonly imageRouter: MultiSourceImageRouter;
   readonly conversations: ConversationService;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
@@ -106,16 +116,39 @@ export async function createMeowaDaemonApp(
     getDaemonPort: () => boundLoopbackPort,
   });
   const webPreviews = new WebPreviewManager();
+  const cloudAuth = new MeowaCloudAuthManager(options.dataDirectory);
+  const cloudClient = new MeowaCloudV2Client(cloudAuth);
+  const materializer = new AssetMaterializer(
+    options.dataDirectory,
+    cloudAuth,
+    cloudClient,
+    coordinator,
+    (projectId, files) => {
+      events.publish({
+        type: "workspace.changed",
+        projectId,
+        reason: "coordinator-write",
+        paths: files.map((f) => f.workspaceRelativePath),
+        timestamp: Date.now(),
+      });
+    },
+  );
+  const imageRouter = new MultiSourceImageRouter(models, cloudAuth, materializer, coordinator);
 
   // 注册外部 Godot 编辑器未保存脏场景检查探针，参与三方安全 Undo 协商
   checkpoints.registerDirtyInspector((projectId, affectedPaths) =>
     godotPreviews.inspectUndoDirtyHazards(projectId, affectedPaths),
   );
 
-  // 将 Godot 4.6 与 Web / game_use 预览试玩工具统一注册进 MeowaMcpHub（内置 Pi 与全部 BYOS CLI 同步获得）
+  // 将双引擎预览试玩与 Meowa V2 云端资产管线统一注册进 MeowaMcpHub（内置 Pi 与全部 BYOS CLI 同步获得）
   mcpHub.registerToolProvider((project) => [
     ...createGodotRegisteredTools(project, godotPreviews),
     ...createWebPreviewRegisteredTools(project, webPreviews),
+    ...createMeowaCloudRegisteredTools(project, {
+      auth: cloudAuth,
+      materializer,
+      imageRouter,
+    }),
   ]);
 
   const conversations = new ConversationService(
@@ -134,7 +167,10 @@ export async function createMeowaDaemonApp(
     runtimes.load(),
     mcpHub.load(),
     godotPreviews.load(),
+    cloudAuth.load(),
+    materializer.load(),
   ]);
+  materializer.recoverPendingJobsInBackground();
 
   const fastify = Fastify({
     logger: options.logger ?? false,
@@ -153,9 +189,9 @@ export async function createMeowaDaemonApp(
       return;
     }
 
-    const isSseRoute = urlPath === "/events";
+    const allowQueryToken = urlPath === "/events" || urlPath.startsWith("/cloud-media/");
     const check = verifyIncomingRequestAuth(request.raw, authPolicy, {
-      allowQueryToken: isSseRoute,
+      allowQueryToken,
     });
     if (!check.ok) {
       return reply.code(check.statusCode).send({
@@ -344,9 +380,16 @@ export async function createMeowaDaemonApp(
     return { models: combined, defaultModel };
   });
 
-  // 6. 挂载 Godot 4.6 与 Web / WebGL 双引擎预览路由族
+  // 6. 挂载 Godot 4.6、Web / WebGL 双引擎预览与 Meowa Cloud V2 资产管线路由族
   registerGodotRoutes(fastify, { projects, godotPreviews });
   registerWebPreviewRoutes(fastify, { projects, webPreviews });
+  registerMeowaCloudRoutes(fastify, {
+    projects,
+    cloudAuth,
+    cloudClient,
+    materializer,
+    imageRouter,
+  });
 
   // 7. 游戏工程、会话与安全 Undo 路由
   fastify.get("/projects", async () => ({ projects: projects.list() }));
@@ -476,6 +519,10 @@ export async function createMeowaDaemonApp(
     mcpHub,
     godotPreviews,
     webPreviews,
+    cloudAuth,
+    cloudClient,
+    materializer,
+    imageRouter,
     conversations,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
@@ -485,6 +532,7 @@ export async function createMeowaDaemonApp(
       return bound;
     },
     close: async () => {
+      cloudAuth.dispose();
       await Promise.allSettled([godotPreviews.dispose(), webPreviews.dispose()]);
       await fastify.close();
     },

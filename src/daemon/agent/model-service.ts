@@ -263,6 +263,54 @@ export class ModelCatalogService {
     return summary;
   }
 
+  /**
+   * 为多源底图路由器提取已配置的 OpenAI 或 Google Gemini 网关凭证（优先自定义兼容网关，其次内置 auth.json）
+   */
+  async resolveImageGatewayCredential(
+    family: "openai" | "google",
+  ): Promise<{ readonly baseUrl: string; readonly apiKey: string } | null> {
+    await this.initialize();
+
+    const customMatch = this.#prefs.customProviders.find((c) => {
+      if (!c.apiKey) return false;
+      if (family === "google") return c.protocol === "google-generative-ai";
+      return c.protocol === "openai-completions" || c.protocol === "openai-responses";
+    });
+    if (customMatch?.apiKey) {
+      return { baseUrl: customMatch.baseUrl, apiKey: customMatch.apiKey };
+    }
+
+    try {
+      const authJsonPath = path.join(this.#piAgentDir, "auth.json");
+      const raw = JSON.parse(await readFile(authJsonPath, "utf8")) as Record<string, unknown>;
+      const targetKey = family === "google" ? "google" : "openai";
+      const entry = raw[targetKey];
+      const extracted =
+        typeof entry === "string"
+          ? entry
+          : entry && typeof entry === "object"
+            ? String(
+                (entry as Record<string, unknown>).key ??
+                  (entry as Record<string, unknown>).apiKey ??
+                  (entry as Record<string, unknown>).access ??
+                  "",
+              )
+            : "";
+      if (extracted.trim()) {
+        return {
+          baseUrl:
+            family === "google"
+              ? "https://generativelanguage.googleapis.com/v1beta"
+              : "https://api.openai.com/v1",
+          apiKey: extracted.trim(),
+        };
+      }
+    } catch {
+      // 未配置内置凭证时忽略
+    }
+    return null;
+  }
+
   #registerCustomOnRuntime(runtime: ModelRuntime, custom: StoredCustomProvider): void {
     runtime.registerProvider(custom.id, {
       name: custom.name,

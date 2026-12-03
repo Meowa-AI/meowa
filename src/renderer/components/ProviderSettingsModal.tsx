@@ -1,10 +1,11 @@
 // 统一设置中心弹窗：涵盖四大本地 BYOS 编程 Agent、BYOK 模型网关以及外部标准 MCP 连接配置
 import React, { useEffect, useState } from "react";
-import { Cpu, Gamepad2, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { Cloud, Cpu, Gamepad2, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import type {
   AgentRuntimeStatus,
   ExternalMcpServerStatus,
 } from "../../shared/agent-runtimes.js";
+import type { MeowaCloudAccountStatus } from "../../shared/cloud-v2-contract.js";
 import type {
   ModelProviderSummary,
   SaveCustomProviderRequest,
@@ -13,7 +14,7 @@ import type { GodotEngineSettingsStatus } from "../../shared/godot.js";
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
 
-type SettingsTab = "agents" | "providers" | "mcp" | "engines";
+type SettingsTab = "cloud" | "agents" | "providers" | "mcp" | "engines";
 
 interface ProviderSettingsModalProps {
   readonly open: boolean;
@@ -55,14 +56,20 @@ export function ProviderSettingsModal(
   const [godotSettings, setGodotSettings] = useState<GodotEngineSettingsStatus | null>(null);
   const [godotPathInput, setGodotPathInput] = useState("");
 
+  // Meowa 云账号与 PKCE 状态
+  const [cloudStatus, setCloudStatus] = useState<MeowaCloudAccountStatus | null>(null);
+  const [cloudBaseUrlInput, setCloudBaseUrlInput] = useState("");
+  const [cloudApiKeyInput, setCloudApiKeyInput] = useState("");
+
   useEffect(() => {
     if (!open) return;
     void Promise.all([
       studioApi.listAgentRuntimes(false),
       studioApi.listMcpServers(),
       studioApi.getGodotEngineSettings(),
+      studioApi.getCloudAccount(false),
     ])
-      .then(([rtRes, mcpRes, gRes]) => {
+      .then(([rtRes, mcpRes, gRes, cRes]) => {
         setRuntimes(rtRes.runtimes);
         const drafts: Record<string, string> = {};
         for (const r of rtRes.runtimes) {
@@ -72,6 +79,8 @@ export function ProviderSettingsModal(
         setMcpServers(mcpRes.servers);
         setGodotSettings(gRes);
         setGodotPathInput(gRes.configuredPath ?? "");
+        setCloudStatus(cRes);
+        setCloudBaseUrlInput(cRes.cloudBaseUrl);
       })
       .catch(() => undefined);
   }, [open]);
@@ -258,6 +267,12 @@ export function ProviderSettingsModal(
           }}
         >
           <ModalTabBtn
+            active={tab === "cloud"}
+            onClick={() => setTab("cloud")}
+            icon={<Cloud className="h-3.5 w-3.5" />}
+            label={dict.providers.tabCloud}
+          />
+          <ModalTabBtn
             active={tab === "agents"}
             onClick={() => setTab("agents")}
             icon={<Cpu className="h-3.5 w-3.5" />}
@@ -296,7 +311,181 @@ export function ProviderSettingsModal(
             </div>
           ) : null}
 
-          {tab === "agents" ? (
+          {tab === "cloud" ? (
+            <div className="space-y-3">
+              <div
+                className="space-y-3.5 rounded-md border p-4 text-xs"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-border)",
+                }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">{dict.providers.cloudTitle}</span>
+                  <span
+                    className="rounded px-2 py-0.5 text-[11px]"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      color: cloudStatus?.connected
+                        ? "var(--ui-success)"
+                        : "var(--ui-text-muted)",
+                    }}
+                  >
+                    {cloudStatus?.connected
+                      ? `${dict.providers.cloudConnectedLabel}${cloudStatus.email ? ` · ${cloudStatus.email}` : ""}`
+                      : dict.providers.cloudDisconnectedLabel}
+                  </span>
+                </div>
+
+                {cloudStatus?.connected ? (
+                  <div
+                    className="flex items-center justify-between rounded border px-3 py-2"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                    }}
+                  >
+                    <div>
+                      <span>{dict.providers.cloudCreditsLabel}</span>
+                      <span className="font-mono font-semibold">
+                        {cloudStatus.credits !== undefined ? String(cloudStatus.credits) : "--"}
+                      </span>
+                      {cloudStatus.keyPrefix ? (
+                        <span className="ml-2 font-mono text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+                          ({cloudStatus.keyPrefix})
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void studioApi.getCloudAccount(true).then(setCloudStatus);
+                        }}
+                        className="rounded border px-2.5 py-1"
+                        style={{
+                          borderColor: "var(--ui-border-strong)",
+                          color: "var(--ui-text-primary)",
+                        }}
+                      >
+                        {dict.providers.cloudRefreshBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void studioApi.logoutCloudAccount().then(setCloudStatus);
+                        }}
+                        className="rounded border px-2.5 py-1"
+                        style={{
+                          borderColor: "var(--ui-danger)",
+                          color: "var(--ui-danger)",
+                        }}
+                      >
+                        {dict.providers.cloudLogoutBtn}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={cloudBaseUrlInput}
+                    onChange={(e) => setCloudBaseUrlInput(e.target.value)}
+                    placeholder={dict.providers.cloudBaseUrlPlaceholder}
+                    className="flex-1 rounded border px-2.5 py-1.5 font-mono text-xs"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      void studioApi
+                        .setCloudBaseUrl(cloudBaseUrlInput)
+                        .then(setCloudStatus)
+                        .catch((err) =>
+                          setErrorMsg(err instanceof Error ? err.message : String(err)),
+                        );
+                    }}
+                    className="rounded border px-3 py-1.5"
+                    style={{
+                      borderColor: "var(--ui-border-strong)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  >
+                    {dict.providers.savePathBtn}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      void studioApi
+                        .startCloudPkceSignIn()
+                        .then(({ authorizeUrl }) => {
+                          if (window.meowaDesktop?.openExternalUrl) {
+                            void window.meowaDesktop.openExternalUrl(authorizeUrl);
+                          } else {
+                            window.open(authorizeUrl, "_blank", "noopener,noreferrer");
+                          }
+                        })
+                        .catch((err) =>
+                          setErrorMsg(err instanceof Error ? err.message : String(err)),
+                        );
+                    }}
+                    className="rounded px-3 py-1.5 font-medium"
+                    style={{
+                      backgroundColor: "var(--ui-accent)",
+                      color: "var(--ui-accent-fg)",
+                    }}
+                  >
+                    {dict.providers.cloudPkceBtn}
+                  </button>
+
+                  <input
+                    type="password"
+                    value={cloudApiKeyInput}
+                    onChange={(e) => setCloudApiKeyInput(e.target.value)}
+                    placeholder={dict.providers.cloudApiKeyPlaceholder}
+                    className="min-w-[220px] flex-1 rounded border px-2.5 py-1.5 font-mono text-xs"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      void studioApi
+                        .connectCloudApiKey(cloudApiKeyInput, cloudBaseUrlInput)
+                        .then((next) => {
+                          setCloudStatus(next);
+                          setCloudApiKeyInput("");
+                        })
+                        .catch((err) =>
+                          setErrorMsg(err instanceof Error ? err.message : String(err)),
+                        );
+                    }}
+                    className="rounded border px-3 py-1.5 font-medium"
+                    style={{
+                      borderColor: "var(--ui-border-strong)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  >
+                    {dict.providers.cloudConnectKeyBtn}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : tab === "agents" ? (
             <div className="space-y-3">
               <div className="flex justify-end">
                 <button

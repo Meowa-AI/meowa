@@ -1,5 +1,8 @@
-// Meowa 云端 V2 异步管线、桌面 PKCE 授权与社区独立沙箱域名协议契约（M0 冻结契约）
-// 修复三方评审 P0-1 / P0-2 / P0-3：对齐 meowart-server 真实 /api/v2/* 路由，废除全部虚构同步端点与不安全回跳
+// Meowa 云端 V2 异步管线、桌面 PKCE 授权、多源底图路由与社区独立沙箱域名协议契约
+// 对齐 meowart-server 真实 /api/v2/* 路由，强制执行 Content-Type 下载白名单与可注册域名隔离
+
+/** 默认 Meowa 云端 API 服务地址（可通过环境变量 MEOWA_CLOUD_BASE_URL 或设置中心覆盖为本地开发 meowart-server） */
+export const DEFAULT_MEOWA_CLOUD_BASE_URL = "https://api.meowa.ai";
 
 /** 桌面端向 meowart-server 申请的受限凭证权限范围（禁止桌面凭证调用 /api/auth/api-keys 派生新全权限 Key） */
 export const DESKTOP_TOKEN_SCOPES = [
@@ -33,12 +36,48 @@ export interface DesktopTokenExchangeResponse {
   readonly expiresAt: string | null;
 }
 
+/** 桌面端 Meowa 云账号与积分连接状态摘要 */
+export interface MeowaCloudAccountStatus {
+  readonly connected: boolean;
+  readonly authMode: "pkce" | "api-key" | null;
+  readonly cloudBaseUrl: string;
+  readonly userId?: number;
+  readonly email?: string;
+  readonly keyPrefix?: string;
+  readonly credits?: number;
+  readonly scopes?: readonly DesktopTokenScope[];
+  readonly pendingPkceAuthorizeUrl?: string;
+  readonly lastCheckedAt?: string;
+  readonly lastError?: string;
+}
+
+/** 多源底图生成渠道标识（遵循供应商名称对外隐藏规范：仅暴露 Meowa Cloud / Gemini Nano Banana / GPT Image2 / Codex 订阅） */
+export type BaseImageSourceKind =
+  | "auto"
+  | "meowa-cloud"
+  | "byok-gemini"
+  | "byok-openai"
+  | "codex-subscription";
+
+/** V2 资产加工任务工序枚举 */
+export type MeowaV2WorkflowKind =
+  | "pixelate"
+  | "pixel-exact-generate"
+  | "remove-background"
+  | "spine-template"
+  | "spine-reskin"
+  | "sfx-generate"
+  | "music-generate"
+  | "tts-generate";
+
 /** meowart-server 真实 V2 公共 API 端点常量表（严禁拼写未登记路径以免触发后端 PROBE_SHIELD 404 封禁） */
 export const MEOWA_V2_ENDPOINTS = {
   desktopAuthorize: "/api/auth/desktop/authorize",
   desktopTokenExchange: "/api/auth/desktop/token",
   accountMe: "/api/auth/me",
   accountCredits: "/api/v2/account/credits",
+  projectsList: "/api/projects",
+  projectDetail: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}`,
   uploadInputAsset: "/api/v2/assets/upload",
   queryInputAsset: (assetId: string) => `/api/v2/assets/${encodeURIComponent(assetId)}`,
   pixelate: "/api/v2/pixel/pixelate",
@@ -57,13 +96,12 @@ export const MEOWA_V2_ENDPOINTS = {
 /** V2 异步任务状态枚举 */
 export type MeowaV2JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
-/** 服务端经安全白名单脱敏后的单个最终产物投影项（不含任何内部中间产物） */
+/** 服务端经安全白名单脱敏后的单个最终产物投影项 */
 export interface MeowaV2JobOutputProjection {
   readonly outputKey: string;
   readonly role: "primary" | "spritesheet" | "archive" | "preview";
   readonly mediaType: "image" | "audio" | "video" | "spine" | "ui-package";
   readonly mimeType: string;
-  /** 服务端权威判定的采样模式（像素资产返回 pixelated，高清返回 smooth） */
   readonly renderingMode?: "pixelated" | "smooth";
   readonly assetId?: string;
   readonly downloadPath: string;
@@ -79,7 +117,32 @@ export interface MeowaV2JobView {
   readonly outputs: readonly MeowaV2JobOutputProjection[];
 }
 
-/** 下载远端签名产物时强制执行的响应 Content-Type 白名单前缀/精确值（严禁将错误 JSON 落盘进工程目录） */
+/** 连接云端 V2 资产与本地游戏工程文件的双向内容寻址记录 */
+export interface AssetLinkRecord {
+  readonly sha256: string;
+  readonly cloudAssetId?: string;
+  readonly workspaceRelativePath: string;
+  readonly mimeType: string;
+  readonly renderingMode: "pixelated" | "smooth";
+  readonly jobId?: string;
+}
+
+/** 持久化在本地以支持重启后自动恢复轮询的 V2 异步任务记录 */
+export interface TrackedV2JobRecord {
+  readonly jobId: string;
+  readonly projectId: string;
+  readonly workspacePath: string;
+  readonly workflow: MeowaV2WorkflowKind;
+  readonly targetSubdir: string;
+  readonly baseFilename: string;
+  readonly status: MeowaV2JobStatus;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly materializedFiles?: readonly AssetLinkRecord[];
+  readonly errorMessage?: string;
+}
+
+/** 下载远端签名产物时强制执行的响应 Content-Type 白名单 */
 export const ALLOWED_DOWNLOAD_MEDIA_TYPES = [
   "image/png",
   "image/webp",
@@ -93,10 +156,15 @@ export const ALLOWED_DOWNLOAD_MEDIA_TYPES = [
   "application/zip",
 ] as const;
 
+/** 判断下载响应的 Content-Type 是否在安全媒体白名单内 */
+export function isAllowedDownloadContentType(contentTypeHeader: string | null | undefined): boolean {
+  if (!contentTypeHeader) return false;
+  const cleanMime = contentTypeHeader.split(";")[0]?.trim().toLowerCase() ?? "";
+  return (ALLOWED_DOWNLOAD_MEDIA_TYPES as readonly string[]).includes(cleanMime);
+}
+
 /**
  * 校验游戏社区静态沙箱托管域名是否与受保护主站域名彻底隔离（遵循 publication.py 防全站账号接管铁律）。
- * 例如：受保护主站为 ["https://meowa.ai", "https://meowart.ai"] 时，
- * 沙箱域必须使用完全不同的可注册根域名（如 "https://a1b2c3d4.meowaplay.com"），拒绝任何同后缀域名。
  */
 export function assertIsolatedGameSandboxOrigin(
   sandboxOrigin: string,

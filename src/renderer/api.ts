@@ -8,6 +8,13 @@ import type {
 } from "../shared/agent-runtimes.js";
 import { LOCAL_DEV_FALLBACK_TOKEN } from "../shared/brand.js";
 import type {
+  AssetLinkRecord,
+  BaseImageSourceKind,
+  MeowaCloudAccountStatus,
+  MeowaV2WorkflowKind,
+  TrackedV2JobRecord,
+} from "../shared/cloud-v2-contract.js";
+import type {
   AgentModelRef,
   AgentModelSummary,
   AgentReasoningLevel,
@@ -90,7 +97,88 @@ async function daemonFetch<T>(endpointPath: string, init?: RequestInit): Promise
   return (await response.json()) as T;
 }
 
+/** 拼接免自定义 Header 的本地云媒体展示代理地址（遵循前端规范：媒体 GET 请求不带自定义 Header） */
+export function buildCloudMediaProxyUrl(assetId: string): string {
+  const { baseUrl, token } = getRuntimeConnection();
+  return `${baseUrl}/cloud-media/${encodeURIComponent(assetId)}?token=${encodeURIComponent(token)}`;
+}
+
 export const studioApi = {
+  getCloudAccount: (refresh = false) =>
+    daemonFetch<MeowaCloudAccountStatus>(`/cloud/account${refresh ? "?refresh=1" : ""}`),
+
+  setCloudBaseUrl: (cloudBaseUrl: string) =>
+    daemonFetch<MeowaCloudAccountStatus>("/cloud/base-url", {
+      method: "PUT",
+      body: JSON.stringify({ cloudBaseUrl }),
+    }),
+
+  startCloudPkceSignIn: () =>
+    daemonFetch<{ readonly authorizeUrl: string; readonly redirectUri: string }>(
+      "/cloud/auth/pkce/start",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  connectCloudApiKey: (apiKey: string, cloudBaseUrl?: string) =>
+    daemonFetch<MeowaCloudAccountStatus>("/cloud/auth/api-key", {
+      method: "POST",
+      body: JSON.stringify({ apiKey, ...(cloudBaseUrl ? { cloudBaseUrl } : {}) }),
+    }),
+
+  logoutCloudAccount: () =>
+    daemonFetch<MeowaCloudAccountStatus>("/cloud/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  listCloudProjects: () =>
+    daemonFetch<{ readonly projects: readonly Record<string, unknown>[] }>("/cloud/projects"),
+
+  listCloudJobs: (projectId?: string) =>
+    daemonFetch<{ readonly jobs: readonly TrackedV2JobRecord[] }>(
+      `/cloud/jobs${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
+    ),
+
+  generateProjectBaseImage: (
+    projectId: string,
+    payload: {
+      readonly prompt: string;
+      readonly source?: BaseImageSourceKind;
+      readonly targetRelativePath?: string;
+    },
+  ) =>
+    daemonFetch<{
+      readonly sourceUsed: string;
+      readonly relativePath: string;
+      readonly sha256: string;
+      readonly width: number;
+      readonly height: number;
+    }>(`/projects/${encodeURIComponent(projectId)}/cloud/generate-image`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  runProjectV2Workflow: (
+    projectId: string,
+    payload: {
+      readonly workflow: MeowaV2WorkflowKind;
+      readonly localInputPath?: string;
+      readonly payload?: Record<string, unknown>;
+      readonly targetSubdir?: string;
+      readonly baseFilename?: string;
+    },
+  ) =>
+    daemonFetch<{ readonly ok: boolean; readonly files: readonly AssetLinkRecord[] }>(
+      `/projects/${encodeURIComponent(projectId)}/cloud/v2-workflow`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
   listAgentRuntimes: (rescan = false) =>
     daemonFetch<{ readonly runtimes: readonly AgentRuntimeStatus[] }>(
       `/agent-runtimes${rescan ? "?rescan=1" : ""}`,
