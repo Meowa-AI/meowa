@@ -40,6 +40,10 @@ import { createMeowaCloudRegisteredTools } from "./meowa-cloud/cloud-tools.js";
 import { MultiSourceImageRouter } from "./meowa-cloud/image-router.js";
 import { MeowaCloudAuthManager } from "./meowa-cloud/pkce-auth.js";
 import { MeowaCloudV2Client } from "./meowa-cloud/v2-client.js";
+import { GameExportPackager } from "./publish/exporter.js";
+import { GameDataAndPublishService } from "./publish/game-data-service.js";
+import { registerPublishRoutes } from "./publish/publish-routes.js";
+import { createPublishAndSdkRegisteredTools } from "./publish/publish-tools.js";
 import { registerWebPreviewRoutes } from "./web-preview/web-preview-routes.js";
 import { WebPreviewManager } from "./web-preview/web-preview-service.js";
 import { createWebPreviewRegisteredTools } from "./web-preview/web-preview-tools.js";
@@ -76,6 +80,8 @@ export interface MeowaDaemonApp {
   readonly materializer: AssetMaterializer;
   readonly imageRouter: MultiSourceImageRouter;
   readonly canvasService: CanvasWorkspaceService;
+  readonly exporter: GameExportPackager;
+  readonly gameData: GameDataAndPublishService;
   readonly conversations: ConversationService;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
@@ -155,6 +161,14 @@ export async function createMeowaDaemonApp(
       });
     },
   );
+  const exporter = new GameExportPackager(godotPreviews);
+  const gameData = new GameDataAndPublishService(
+    options.dataDirectory,
+    projects,
+    coordinator,
+    exporter,
+    cloudAuth,
+  );
 
   // 注册外部 Godot 编辑器未保存脏场景与画布/子工坊草稿检查探针，参与三方安全 Undo 协商
   checkpoints.registerDirtyInspector((projectId, affectedPaths) =>
@@ -174,6 +188,11 @@ export async function createMeowaDaemonApp(
       imageRouter,
     }),
     ...createCanvasRegisteredTools(project, canvasService),
+    ...createPublishAndSdkRegisteredTools(project, {
+      repositoryRoot,
+      coordinator,
+      exporter,
+    }),
   ]);
 
   const conversations = new ConversationService(
@@ -195,6 +214,7 @@ export async function createMeowaDaemonApp(
     godotPreviews.load(),
     cloudAuth.load(),
     materializer.load(),
+    gameData.load(),
   ]);
   materializer.recoverPendingJobsInBackground();
 
@@ -208,9 +228,19 @@ export async function createMeowaDaemonApp(
   // - 其余全部管理接口校验主访问令牌 + Host + Origin。
   fastify.addHook("onRequest", async (request, reply) => {
     const urlPath = request.url.split("?")[0] ?? "/";
-    if (urlPath.startsWith("/mcp/session/")) {
+    if (
+      urlPath.startsWith("/mcp/session/") ||
+      urlPath === "/api/v2/game-auth/guest-ticket" ||
+      urlPath.startsWith("/v1/games/")
+    ) {
       if (!isAllowedLoopbackHost(request.headers.host, development)) {
-        return reply.code(403).send({ error: "Invalid loopback Host for MCP bridge" });
+        return reply.code(403).send({ error: "Invalid loopback Host for scoped bridge" });
+      }
+      if (request.method === "OPTIONS") {
+        reply.header("Access-Control-Allow-Origin", "*");
+        reply.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+        reply.header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+        return reply.code(204).send();
       }
       return;
     }
@@ -418,6 +448,13 @@ export async function createMeowaDaemonApp(
   });
   registerCanvasRoutes(fastify, { projects, canvasService });
   registerTemplateRoutes(fastify, { templates, projects, conversations });
+  registerPublishRoutes(fastify, {
+    projects,
+    conversations,
+    cloudAuth,
+    exporter,
+    gameData,
+  });
 
   // 7. 游戏工程、会话与安全 Undo 路由
   fastify.get("/projects", async () => ({ projects: projects.list() }));
@@ -553,6 +590,8 @@ export async function createMeowaDaemonApp(
     materializer,
     imageRouter,
     canvasService,
+    exporter,
+    gameData,
     conversations,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });

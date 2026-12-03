@@ -12,9 +12,11 @@ import {
   RotateCcw,
   Send,
   Settings,
+  ShieldAlert,
   Square,
   Sun,
   SunDim,
+  UploadCloud,
   Wrench,
 } from "lucide-react";
 import {
@@ -31,6 +33,8 @@ import {
   type UndoDirtyHazard,
 } from "../shared/contracts.js";
 import { studioApi } from "./api.js";
+import { CommunityShowcaseView } from "./components/CommunityShowcaseView.js";
+import { ExportPublishModal } from "./components/ExportPublishModal.js";
 import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
 import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
@@ -44,6 +48,7 @@ export function StudioApp(): React.ReactElement {
 
   const [navSection, setNavSection] = useState<GlobalNavSection>("projects");
   const [providersOpen, setProvidersOpen] = useState(false);
+  const [publishOpen, setPublishOpen] = useState(false);
 
   const [providers, setProviders] = useState<readonly ModelProviderSummary[]>([]);
   const [models, setModels] = useState<readonly AgentModelSummary[]>([]);
@@ -466,9 +471,15 @@ export function StudioApp(): React.ReactElement {
               }}
             />
           ) : (
-            <div className="flex h-full items-center justify-center text-sm" style={{ color: "var(--ui-text-muted)" }}>
-              {dict.placeholderPages.communityDesc}
-            </div>
+            <CommunityShowcaseView
+              onRemixedProject={(proj, initialConv) => {
+                void refreshProjects();
+                setActiveProject(proj);
+                setConversations([initialConv]);
+                setActiveConversation(initialConv);
+                setNavSection("projects");
+              }}
+            />
           )}
         </main>
       ) : (
@@ -540,11 +551,47 @@ export function StudioApp(): React.ReactElement {
               <span className="truncate text-xs font-semibold">
                 {activeConversation?.title ?? dict.chat.conversationsTitle}
               </span>
-              {activeConversation?.status === "running" ? (
-                <span className="text-[11px]" style={{ color: "var(--ui-accent)" }}>
-                  {dict.chat.runningStatus}
-                </span>
-              ) : null}
+              <div className="flex items-center gap-2">
+                {!isProjectTrustedToRun(activeProject) ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void studioApi.trustProject(activeProject.id).then((res) => {
+                        setActiveProject(res.project);
+                        void refreshProjects();
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium"
+                    style={{
+                      borderColor: "var(--ui-warning)",
+                      color: "var(--ui-warning)",
+                    }}
+                  >
+                    <ShieldAlert className="h-3 w-3" />
+                    <span>{dict.preview.trustAndRunBtn}</span>
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  onClick={() => setPublishOpen(true)}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium"
+                  style={{
+                    borderColor: "var(--ui-border-strong)",
+                    backgroundColor: "var(--ui-bg-elevated)",
+                    color: "var(--ui-text-primary)",
+                  }}
+                >
+                  <UploadCloud className="h-3 w-3" />
+                  <span>{dict.publishModal.openBtn}</span>
+                </button>
+
+                {activeConversation?.status === "running" ? (
+                  <span className="text-[11px]" style={{ color: "var(--ui-accent)" }}>
+                    {dict.chat.runningStatus}
+                  </span>
+                ) : null}
+              </div>
             </header>
 
             <div className="flex-1 space-y-3 overflow-y-auto p-4">
@@ -806,6 +853,15 @@ export function StudioApp(): React.ReactElement {
           void refreshCatalog();
         }}
       />
+
+      {/* 导出打包与社区发布弹窗 */}
+      {activeProject ? (
+        <ExportPublishModal
+          open={publishOpen}
+          project={activeProject}
+          onClose={() => setPublishOpen(false)}
+        />
+      ) : null}
 
       {/* 安全 Undo 脏状态确认弹窗 */}
       <UndoConfirmModal

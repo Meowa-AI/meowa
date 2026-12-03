@@ -53,6 +53,15 @@ import type {
   StarterTemplateDescriptor,
 } from "../shared/templates.js";
 import type {
+  CommunityGameListing,
+  ExportPackageResult,
+  ExportTargetKind,
+  PublishProjectRequest,
+  PublishProjectResponse,
+  RemixCommunityGameResponse,
+} from "../shared/publish-contract.js";
+import type { LeaderboardEntry, PlayerSessionTicket } from "@meowa/game-sdk";
+import type {
   StartWebPreviewRequest,
   WebPlaytestResult,
   WebPlaytestStep,
@@ -541,6 +550,40 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify({}),
       },
+    ),
+
+  exportProjectPackage: (projectId: string, target: ExportTargetKind) =>
+    daemonFetch<ExportPackageResult>(`/projects/${encodeURIComponent(projectId)}/export`, {
+      method: "POST",
+      body: JSON.stringify({ target }),
+    }),
+
+  publishProject: (projectId: string, payload: PublishProjectRequest = {}) =>
+    daemonFetch<PublishProjectResponse>(`/projects/${encodeURIComponent(projectId)}/publish`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listCommunityGames: () =>
+    daemonFetch<{ readonly games: readonly CommunityGameListing[] }>("/community/games"),
+
+  remixCommunityGame: (gameId: string) =>
+    daemonFetch<
+      RemixCommunityGameResponse & { readonly initialConversation: ConversationDetail }
+    >(`/community/games/${encodeURIComponent(gameId)}/remix`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  issueGamePlayerTicket: (gameId: string) =>
+    daemonFetch<PlayerSessionTicket>("/api/v2/game-auth/ticket", {
+      method: "POST",
+      body: JSON.stringify({ gameId }),
+    }),
+
+  listGameLeaderboard: (gameId: string, board = "highscores", limit = 10) =>
+    daemonFetch<{ readonly entries: readonly LeaderboardEntry[] }>(
+      `/v1/games/${encodeURIComponent(gameId)}/leaderboards/${encodeURIComponent(board)}/scores?limit=${limit}`,
     ),
 
   createProject: (payload: {

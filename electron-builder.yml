@@ -1,0 +1,59 @@
+# Meowa Desktop Studio 跨平台安装包构建配置（零原生 C++ sharp 依赖，附带预编译 Win32 宿主、Godot 插件与许可证声明）
+appId: ai.meowa.studio
+productName: Meowa Studio
+copyright: Copyright © 2026 Meowa AI
+
+directories:
+  output: release-installer
+  buildResources: resources
+
+files:
+  - dist/**/*
+  - packages/godot-exporters/dist/**/*
+  - packages/godot-exporters/package.json
+  - packages/game-sdk/dist/**/*
+  - packages/game-sdk/package.json
+  - package.json
+  - LICENSE
+  - NOTICE
+
+extraResources:
+  - from: resources/win32-host
+    to: win32-host
+    filter:
+      - "*.exe"
+  - from: resources/godot-addon
+    to: godot-addon
+  - from: resources/godot
+    to: godot
+  - from: resources/skills
+    to: skills
+  - from: resources/templates
+    to: templates
+  - from: LICENSE
+    to: LICENSE
+  - from: NOTICE
+    to: NOTICE
+
+asar: true
+asarUnpack:
+  - "dist/daemon/**/*"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+
+mac:
+  category: public.app-category.developer-tools
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+
+linux:
+  category: Development
+  target:
+    - AppImage
