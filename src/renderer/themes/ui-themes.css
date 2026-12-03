@@ -2,8 +2,8 @@
 /* 严格遵循 Meowa 前端视觉规范：高对比中性表面、细描边、清晰文字层级，零花哨渐变 */
 @import "tailwindcss";
 
-/* 预配置扫描未来挂载的同源画布与子工坊子包，防止子包内 Tailwind 类名丢失 */
-@source "../../packages/*/src/**/*.{ts,tsx,js,jsx}";
+/* 扫描同源画布与子工坊子包，确保子包内全部 Tailwind 类名完整编译 */
+@source "../../../packages/*/src/**/*.{ts,tsx,js,jsx}";
 
 :root,
 [data-ui-theme="dark"] {

@@ -777,6 +777,11 @@ export function StudioApp(): React.ReactElement {
               workspaceRevision={workspaceRevision}
               maximized={workbenchMaximized}
               onToggleMaximize={() => setWorkbenchMaximized((v) => !v)}
+              onInsertChatMention={(token) => {
+                setPromptInput((prev) =>
+                  prev.trim().length > 0 ? `${prev.trimEnd()} ${token} ` : `${token} `,
+                );
+              }}
             />
           </div>
         </div>

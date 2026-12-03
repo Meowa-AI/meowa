@@ -1,12 +1,20 @@
 // 前端与本地 Fastify 守护进程的强鉴权 HTTP + SSE + 双引擎预览实时通信客户端
 import type { MeowaDesktopBridge } from "../desktop/preload.cjs";
 import type {
+  MeowaSplitSourceManifest,
+  PixelArtCheckReport,
+} from "@meowa/godot-exporters";
+import type {
   AgentRuntimeStatus,
   ExternalMcpServerConfig,
   ExternalMcpServerStatus,
   UpdateAgentRuntimeRequest,
 } from "../shared/agent-runtimes.js";
 import { LOCAL_DEV_FALLBACK_TOKEN } from "../shared/brand.js";
+import type {
+  CanonicalCanvasBoard,
+  GameDataTableDocument,
+} from "../shared/canvas-contract.js";
 import type {
   AssetLinkRecord,
   BaseImageSourceKind,
@@ -140,6 +148,148 @@ export const studioApi = {
   listCloudJobs: (projectId?: string) =>
     daemonFetch<{ readonly jobs: readonly TrackedV2JobRecord[] }>(
       `/cloud/jobs${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ""}`,
+    ),
+
+  listCanvasBoards: (projectId: string) =>
+    daemonFetch<{ readonly boards: readonly CanonicalCanvasBoard[] }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards`,
+    ),
+
+  getCanvasBoard: (projectId: string, boardId: string) =>
+    daemonFetch<{ readonly board: CanonicalCanvasBoard }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}`,
+    ),
+
+  saveCanvasBoard: (
+    projectId: string,
+    board: CanonicalCanvasBoard,
+    expectedSha256?: string,
+  ) =>
+    daemonFetch<{ readonly board: CanonicalCanvasBoard; readonly sha256: string }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(board.id)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ board, ...(expectedSha256 ? { expectedSha256 } : {}) }),
+      },
+    ),
+
+  readCanvasDocument: (projectId: string, relativePath: string) =>
+    daemonFetch<{ readonly content: string; readonly sha256: string; readonly exists: boolean }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/document?path=${encodeURIComponent(relativePath)}`,
+    ),
+
+  writeCanvasDocument: (
+    projectId: string,
+    payload: {
+      readonly relativePath: string;
+      readonly content: string;
+      readonly expectedSha256?: string;
+      readonly boardId?: string;
+    },
+  ) =>
+    daemonFetch<{ readonly sha256: string; readonly wordCount: number }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/document`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  readCanvasTable: (projectId: string, relativePath: string) =>
+    daemonFetch<{ readonly table: GameDataTableDocument; readonly sha256: string }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/table?path=${encodeURIComponent(relativePath)}`,
+    ),
+
+  writeCanvasTable: (
+    projectId: string,
+    payload: {
+      readonly relativePath: string;
+      readonly table: GameDataTableDocument;
+      readonly derivedCsvPath?: string;
+      readonly expectedSha256?: string;
+      readonly boardId?: string;
+    },
+  ) =>
+    daemonFetch<{ readonly sha256: string; readonly csvWrittenPath?: string }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/table`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  readSplitSource: async (projectId: string, assetId: string) => {
+    const { baseUrl, token } = getRuntimeConnection();
+    const res = await fetch(
+      `${baseUrl}/projects/${encodeURIComponent(projectId)}/canvas/sources/${encodeURIComponent(assetId)}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`读取源工程失败 (${res.status})`);
+    return (await res.json()) as {
+      readonly manifest: MeowaSplitSourceManifest;
+      readonly companionFilesBase64: Record<string, string>;
+    };
+  },
+
+  compileSplitSource: (
+    projectId: string,
+    assetId: string,
+    payload: {
+      readonly manifest: MeowaSplitSourceManifest;
+      readonly companionFilesBase64?: Readonly<Record<string, string>>;
+    },
+  ) =>
+    daemonFetch<{
+      readonly assetId: string;
+      readonly compiledFiles: readonly string[];
+    }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/sources/${encodeURIComponent(assetId)}/compile`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  checkOrFixPixelArt: (
+    projectId: string,
+    payload: { readonly relativePath: string; readonly applyFix?: boolean },
+  ) =>
+    daemonFetch<{
+      readonly report: PixelArtCheckReport;
+      readonly fixedRelativePath?: string;
+    }>(`/projects/${encodeURIComponent(projectId)}/canvas/pixel-check`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  importCloudCanvasProject: (projectId: string, cloudProjectId: string) =>
+    daemonFetch<{ readonly board: CanonicalCanvasBoard }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/import-cloud`,
+      {
+        method: "POST",
+        body: JSON.stringify({ cloudProjectId }),
+      },
+    ),
+
+  setCanvasDraftState: (
+    projectId: string,
+    payload: {
+      readonly draftId: string;
+      readonly active: boolean;
+      readonly kind?: "canvas-draft" | "workshop-draft";
+      readonly targetPath?: string;
+      readonly description?: string;
+    },
+  ) =>
+    daemonFetch<{ readonly ok: boolean }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/draft-state`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
     ),
 
   generateProjectBaseImage: (

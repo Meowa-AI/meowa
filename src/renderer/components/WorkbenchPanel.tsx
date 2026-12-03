@@ -1,5 +1,5 @@
-// 右侧游戏创作多 Tab 工作台面板（支持 [⛶ 一键铺满 85% / 还原] 切换与实时安全文件树审阅）
-import React, { useCallback, useEffect, useState } from "react";
+// 右侧游戏创作多 Tab 工作台面板（挂载同源 InfiniteCanvas、双引擎实时预览与安全文件树审阅）
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Code2,
   FileText,
@@ -10,8 +10,9 @@ import {
   Minimize2,
   RefreshCw,
 } from "lucide-react";
+import { CanvasWorkbench, type CanvasRuntimeAdapter } from "@meowa/canvas-workbench";
 import type { ProjectState, WorkspaceFileNode } from "../../shared/contracts.js";
-import { studioApi } from "../api.js";
+import { buildCloudMediaProxyUrl, studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
 import { LivePreviewPanel } from "./LivePreviewPanel.js";
 
@@ -22,13 +23,20 @@ interface WorkbenchPanelProps {
   readonly workspaceRevision: number;
   readonly maximized: boolean;
   readonly onToggleMaximize: () => void;
+  readonly onInsertChatMention?: (mentionToken: string) => void;
 }
 
 export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
-  const { project, workspaceRevision, maximized, onToggleMaximize } = props;
-  const { dict } = useStudioPreferences();
+  const {
+    project,
+    workspaceRevision,
+    maximized,
+    onToggleMaximize,
+    onInsertChatMention,
+  } = props;
+  const { dict, locale } = useStudioPreferences();
 
-  const [activeTab, setActiveTab] = useState<WorkbenchTabId>("preview");
+  const [activeTab, setActiveTab] = useState<WorkbenchTabId>("canvas");
   const [tree, setTree] = useState<readonly WorkspaceFileNode[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<string>("");
@@ -70,6 +78,53 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
       void handleSelectFile(selectedPath);
     }
   }, [workspaceRevision, selectedPath, handleSelectFile]);
+
+  // 为当前游戏工程创建实例级隔离的画布宿主运行期适配器（杜绝全局单例污染）
+  const canvasAdapter = useMemo<CanvasRuntimeAdapter>(
+    () => ({
+      listBoards: async () => (await studioApi.listCanvasBoards(project.id)).boards,
+      getBoard: async (boardId) => (await studioApi.getCanvasBoard(project.id, boardId)).board,
+      saveBoard: (board, expectedSha256) =>
+        studioApi.saveCanvasBoard(project.id, board, expectedSha256),
+      readBoundDocument: (relativePath) =>
+        studioApi.readCanvasDocument(project.id, relativePath),
+      writeBoundDocument: (params) => studioApi.writeCanvasDocument(project.id, params),
+      readBoundTable: (relativePath) => studioApi.readCanvasTable(project.id, relativePath),
+      writeBoundTable: (params) => studioApi.writeCanvasTable(project.id, params),
+      readSplitSource: (assetId) => studioApi.readSplitSource(project.id, assetId),
+      saveSplitSourceAndCompile: (params) =>
+        studioApi.compileSplitSource(project.id, params.assetId, {
+          manifest: params.manifest,
+          companionFilesBase64: params.companionFilesBase64,
+        }),
+      checkOrFixPixelArt: (params) => studioApi.checkOrFixPixelArt(project.id, params),
+      listCloudProjects: async () => (await studioApi.listCloudProjects()).projects,
+      importCloudProject: async (cloudProjectId) =>
+        (await studioApi.importCloudCanvasProject(project.id, cloudProjectId)).board,
+      resolveCloudMediaUrl: (cloudAssetId) => buildCloudMediaProxyUrl(cloudAssetId),
+      setDraftStatus: async (draftId, active, meta) => {
+        await studioApi
+          .setCanvasDraftState(project.id, {
+            draftId,
+            active,
+            ...(meta?.kind ? { kind: meta.kind } : {}),
+            ...(meta?.targetPath ? { targetPath: meta.targetPath } : {}),
+            ...(meta?.description ? { description: meta.description } : {}),
+          })
+          .catch(() => undefined);
+      },
+      onInsertChatMention,
+      onJumpToSceneEntry: (engine, targetPath) => {
+        setActiveTab("preview");
+        if (engine === "godot") {
+          void studioApi.startGodotPreview(project.id, { scenePath: targetPath }).catch(() => undefined);
+        } else {
+          void studioApi.startWebPreview(project.id, {}).catch(() => undefined);
+        }
+      },
+    }),
+    [onInsertChatMention, project.id],
+  );
 
   return (
     <section
@@ -200,16 +255,11 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
             </div>
           </div>
         ) : activeTab === "canvas" ? (
-          <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-            <LayoutGrid className="h-8 w-8" style={{ color: "var(--ui-text-muted)" }} />
-            <h3 className="mt-3 text-sm font-semibold">{dict.workbench.canvasReadyTitle}</h3>
-            <p
-              className="mt-1.5 max-w-md text-xs leading-relaxed"
-              style={{ color: "var(--ui-text-secondary)" }}
-            >
-              {dict.workbench.canvasReadyDesc}
-            </p>
-          </div>
+          <CanvasWorkbench
+            adapter={canvasAdapter}
+            locale={locale}
+            workspaceRevision={workspaceRevision}
+          />
         ) : null}
       </div>
     </section>

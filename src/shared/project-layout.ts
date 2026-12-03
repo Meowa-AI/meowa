@@ -19,6 +19,8 @@ export const PROJECT_PATHS = {
   metaGitignore: ".meowa/.gitignore",
   /** Canonical 画布文档存储目录 */
   canvasDir: ".meowa/canvas",
+  /** Canonical 画布板列表子目录 */
+  canvasBoardsDir: ".meowa/canvas/boards",
   /** 分层可逆美术/音频源工程目录（manifest.json + 独立 PNG/WAV，享受快照哈希去重） */
   sourcesDir: ".meowa/sources",
   /** 瞬态运行目录（存放 Godot 桥接一次性票据、进程锁等，严禁进入快照、Git 与发布包） */

@@ -12,7 +12,7 @@
   ],
   "scripts": {
     "build": "bun run build:host && bun run build:renderer",
-    "build:host": "node scripts/build-win32-host.mjs && bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json",
+    "build:host": "node scripts/build-win32-host.mjs && bun --bun node_modules/typescript/bin/tsc -p packages/godot-exporters/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json",
     "build:renderer": "bun --bun node_modules/vite/bin/vite.js build",
     "ensure:godot": "node scripts/ensure-bundled-godot.mjs",
     "dev": "bun --bun node_modules/concurrently/dist/bin/index.js --kill-others --names daemon,renderer --prefix-colors cyan,green \"bun run dev:daemon\" \"bun run dev:renderer\"",
@@ -28,6 +28,8 @@
   "dependencies": {
     "@earendil-works/pi-ai": "1.3.0",
     "@earendil-works/pi-coding-agent": "1.3.0",
+    "@meowa/canvas-workbench": "workspace:*",
+    "@meowa/godot-exporters": "workspace:*",
     "fastify": "^5.12.5",
     "ignore": "7.0.8",
     "jsonc-parser": "3.3.1",

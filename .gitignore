@@ -1,6 +1,7 @@
 # 依赖与构建产物忽略规则
 node_modules/
 dist/
+packages/*/dist/
 release/
 resources/godot/
 resources/win32-host/*.exe

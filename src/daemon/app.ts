@@ -27,6 +27,9 @@ import {
 import { ConversationService } from "./agent/conversation-service.js";
 import { ModelCatalogService } from "./agent/model-service.js";
 import { AgentRuntimeManager } from "./agent-runtimes/runtime-service.js";
+import { registerCanvasRoutes } from "./canvas/canvas-routes.js";
+import { CanvasWorkspaceService } from "./canvas/canvas-service.js";
+import { createCanvasRegisteredTools } from "./canvas/canvas-tools.js";
 import { createGodotRegisteredTools } from "./godot/godot-agent-tools.js";
 import { registerGodotRoutes } from "./godot/godot-routes.js";
 import { GodotPreviewManager } from "./godot/godot-service.js";
@@ -69,6 +72,7 @@ export interface MeowaDaemonApp {
   readonly cloudClient: MeowaCloudV2Client;
   readonly materializer: AssetMaterializer;
   readonly imageRouter: MultiSourceImageRouter;
+  readonly canvasService: CanvasWorkspaceService;
   readonly conversations: ConversationService;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
@@ -134,13 +138,29 @@ export async function createMeowaDaemonApp(
     },
   );
   const imageRouter = new MultiSourceImageRouter(models, cloudAuth, materializer, coordinator);
+  const canvasService = new CanvasWorkspaceService(
+    coordinator,
+    cloudClient,
+    (projectId, changedPaths) => {
+      events.publish({
+        type: "workspace.changed",
+        projectId,
+        reason: "coordinator-write",
+        paths: [...changedPaths],
+        timestamp: Date.now(),
+      });
+    },
+  );
 
-  // 注册外部 Godot 编辑器未保存脏场景检查探针，参与三方安全 Undo 协商
+  // 注册外部 Godot 编辑器未保存脏场景与画布/子工坊草稿检查探针，参与三方安全 Undo 协商
   checkpoints.registerDirtyInspector((projectId, affectedPaths) =>
     godotPreviews.inspectUndoDirtyHazards(projectId, affectedPaths),
   );
+  checkpoints.registerDirtyInspector((projectId, affectedPaths) =>
+    canvasService.inspectUndoDirtyHazards(projectId, affectedPaths),
+  );
 
-  // 将双引擎预览试玩与 Meowa V2 云端资产管线统一注册进 MeowaMcpHub（内置 Pi 与全部 BYOS CLI 同步获得）
+  // 将双引擎预览试玩、Meowa V2 云端资产管线与同源无限画布工具集统一注册进 MeowaMcpHub（内置 Pi 与全部 BYOS CLI 同步获得）
   mcpHub.registerToolProvider((project) => [
     ...createGodotRegisteredTools(project, godotPreviews),
     ...createWebPreviewRegisteredTools(project, webPreviews),
@@ -149,6 +169,7 @@ export async function createMeowaDaemonApp(
       materializer,
       imageRouter,
     }),
+    ...createCanvasRegisteredTools(project, canvasService),
   ]);
 
   const conversations = new ConversationService(
@@ -380,7 +401,7 @@ export async function createMeowaDaemonApp(
     return { models: combined, defaultModel };
   });
 
-  // 6. 挂载 Godot 4.6、Web / WebGL 双引擎预览与 Meowa Cloud V2 资产管线路由族
+  // 6. 挂载 Godot 4.6、Web / WebGL 双引擎预览、Meowa Cloud V2 资产管线与同源无限画布路由族
   registerGodotRoutes(fastify, { projects, godotPreviews });
   registerWebPreviewRoutes(fastify, { projects, webPreviews });
   registerMeowaCloudRoutes(fastify, {
@@ -390,6 +411,7 @@ export async function createMeowaDaemonApp(
     materializer,
     imageRouter,
   });
+  registerCanvasRoutes(fastify, { projects, canvasService });
 
   // 7. 游戏工程、会话与安全 Undo 路由
   fastify.get("/projects", async () => ({ projects: projects.list() }));
@@ -523,6 +545,7 @@ export async function createMeowaDaemonApp(
     cloudClient,
     materializer,
     imageRouter,
+    canvasService,
     conversations,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
