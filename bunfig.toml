@@ -1,0 +1,10 @@
+# 禁用自动加载环境变量文件，由守护进程与 Vite 各自按运行模式显式控制
+env = false
+
+[install]
+# 保持清晰的依赖解析策略，避免自动拉入非必要的隐式 peer 依赖
+peer = false
+
+[run]
+# 构建与测试显式声明使用 Bun；本地守护进程强制使用标准 Node 运行时，确保打包进 Electron 后行为一致
+bun = false

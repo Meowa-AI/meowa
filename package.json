@@ -1,0 +1,71 @@
+{
+  "name": "meowa",
+  "version": "0.1.0",
+  "description": "Meowa Desktop Studio — AI-native game and asset creation workbench.",
+  "author": "Meowa AI",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/desktop/bootstrap.cjs",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bun run build:host && bun run build:renderer",
+    "build:host": "bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json",
+    "build:renderer": "bun --bun node_modules/vite/bin/vite.js build",
+    "dev": "bun --bun node_modules/concurrently/dist/bin/index.js --kill-others --names daemon,renderer --prefix-colors cyan,green \"bun run dev:daemon\" \"bun run dev:renderer\"",
+    "dev:daemon": "node --conditions=meowa-source --import tsx --watch src/daemon/server.ts --dev",
+    "dev:renderer": "bun --bun node_modules/vite/bin/vite.js --host 127.0.0.1 --port 43220",
+    "dev:desktop": "bun run build:host && bun --bun node_modules/concurrently/dist/bin/index.js --kill-others --names renderer,desktop --prefix-colors green,cyan \"bun run dev:renderer\" \"bun --bun node_modules/electron/cli.js .\"",
+    "start": "node dist/daemon/server.js",
+    "start:desktop": "bun run build && bun --bun node_modules/electron/cli.js . --built-renderer",
+    "typecheck": "bun --bun node_modules/typescript/bin/tsc --noEmit",
+    "check:brand": "node scripts/check-brand-clean.mjs",
+    "test": "bun --bun node_modules/vitest/vitest.mjs run"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.3.0",
+    "@earendil-works/pi-coding-agent": "1.3.0",
+    "fastify": "^5.12.5",
+    "ignore": "7.0.8",
+    "jsonc-parser": "3.3.1",
+    "typebox": "1.3.27",
+    "undici": "7.30.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.2.4",
+    "@types/node": "^24.3.0",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "concurrently": "10.0.7",
+    "electron": "43.8.8",
+    "electron-builder": "26.15.3",
+    "happy-dom": "20.14.6",
+    "lucide-react": "^1.31.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwindcss": "^4.2.4",
+    "tsx": "4.20.5",
+    "typescript": "^5.9.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.2.4"
+  },
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "node": ">=22.19.0",
+    "bun": ">=1.4.5"
+  },
+  "overrides": {
+    "@earendil-works/pi-coding-agent": {
+      "undici": "8.12.4"
+    }
+  },
+  "patchedDependencies": {
+    "@earendil-works/pi-ai@1.3.0": "patches/@earendil-works%2Fpi-ai@1.3.0.patch"
+  },
+  "trustedDependencies": [
+    "electron"
+  ]
+}

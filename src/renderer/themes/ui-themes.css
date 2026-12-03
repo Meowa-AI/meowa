@@ -1,0 +1,89 @@
+/* Meowa Studio 全局样式与三套标准配色 Token 体系（深色默认 / 浅色 / 护眼米黄） */
+/* 严格遵循 Meowa 前端视觉规范：高对比中性表面、细描边、清晰文字层级，零花哨渐变 */
+@import "tailwindcss";
+
+/* 预配置扫描未来挂载的同源画布与子工坊子包，防止子包内 Tailwind 类名丢失 */
+@source "../../packages/*/src/**/*.{ts,tsx,js,jsx}";
+
+:root,
+[data-ui-theme="dark"] {
+  --ui-bg-app: #0b0f17;
+  --ui-bg-surface: #111827;
+  --ui-bg-elevated: #1e293b;
+  --ui-bg-muted: #162032;
+  --ui-bg-hover: #243247;
+  --ui-border: #283548;
+  --ui-border-strong: #3b4d66;
+  --ui-text-primary: #f8fafc;
+  --ui-text-secondary: #cbd5e1;
+  --ui-text-muted: #94a3b8;
+  --ui-accent: #2563eb;
+  --ui-accent-hover: #1d4ed8;
+  --ui-accent-fg: #ffffff;
+  --ui-danger: #dc2626;
+  --ui-success: #16a34a;
+  --ui-warning: #d97706;
+  color-scheme: dark;
+}
+
+[data-ui-theme="light"] {
+  --ui-bg-app: #f8fafc;
+  --ui-bg-surface: #ffffff;
+  --ui-bg-elevated: #f1f5f9;
+  --ui-bg-muted: #f1f5f9;
+  --ui-bg-hover: #e2e8f0;
+  --ui-border: #cbd5e1;
+  --ui-border-strong: #94a3b8;
+  --ui-text-primary: #0f172a;
+  --ui-text-secondary: #334155;
+  --ui-text-muted: #475569;
+  --ui-accent: #2563eb;
+  --ui-accent-hover: #1d4ed8;
+  --ui-accent-fg: #ffffff;
+  --ui-danger: #dc2626;
+  --ui-success: #15803d;
+  --ui-warning: #b45309;
+  color-scheme: light;
+}
+
+[data-ui-theme="eyecare"] {
+  --ui-bg-app: #f4efe1;
+  --ui-bg-surface: #fbf8ef;
+  --ui-bg-elevated: #efe8d5;
+  --ui-bg-muted: #ede5d0;
+  --ui-bg-hover: #e3dac1;
+  --ui-border: #d4c9ad;
+  --ui-border-strong: #b8aa89;
+  --ui-text-primary: #1c1917;
+  --ui-text-secondary: #44403c;
+  --ui-text-muted: #57534e;
+  --ui-accent: #2563eb;
+  --ui-accent-hover: #1d4ed8;
+  --ui-accent-fg: #ffffff;
+  --ui-danger: #b91c1c;
+  --ui-success: #15803d;
+  --ui-warning: #b45309;
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background-color: var(--ui-bg-app);
+  color: var(--ui-text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 像素艺术缩略图强制使用邻近采样（严守 Meowa 像素显示规范） */
+.pixelated-media {
+  image-rendering: pixelated;
+}

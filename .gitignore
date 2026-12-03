@@ -1,0 +1,15 @@
+# 依赖与构建产物忽略规则
+node_modules/
+dist/
+release/
+.data/
+.runtime/
+*.tsbuildinfo
+*.log
+
+# 操作系统与编辑器临时文件
+.DS_Store
+Thumbs.db
+.env
+.env.local
+tmp/

@@ -1,0 +1,11 @@
+Meowa Desktop Studio
+Copyright 2026 Meowa AI
+
+This product includes software adapted from OhMyGame (https://github.com/WhiteTowerAI/ohmygame),
+originally developed by WhiteTowerAI and licensed under the Apache License, Version 2.0.
+Significant architectural modifications, security hardening, Godot 4.6 runtime extensions,
+and Meowa Canvas/Cloud integrations have been made by Meowa AI.
+
+When bundled with the official Godot Engine 4.6 runtime binary, Godot Engine is distributed
+under the MIT License: Copyright (c) 2014-present Godot Engine contributors,
+Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.
