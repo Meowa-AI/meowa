@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>3D Neon Cyber Arena</title>
+    <style>
+      body {
+        margin: 0;
+        background: #090b14;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 100vh;
+      }
+      canvas {
+        border: 1px solid #3b5dc9;
+        box-shadow: 0 0 28px rgba(65, 166, 246, 0.25);
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="stage" width="640" height="360"></canvas>
+    <script>
+      // 3D 透视赛博竞技场（零外部依赖透视投影网格与脉冲射击，支持自动化试玩状态探针）
+      const canvas = document.getElementById("stage");
+      const ctx = canvas.getContext("2d");
+      const keys = new Set();
+      window.addEventListener("keydown", (e) => keys.add(e.key.toLowerCase()));
+      window.addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+
+      const state = {
+        shipX: 0,
+        score: 0,
+        shield: 100,
+        drones: [
+          { x: -1.4, z: 12 },
+          { x: 0.9, z: 16 },
+          { x: 0.1, z: 20 },
+        ],
+      };
+
+      function project(x3, y3, z3) {
+        const fov = 240;
+        const scale = fov / Math.max(0.5, z3);
+        return [320 + x3 * 80 * scale / 12, 190 + y3 * 60 * scale / 12, scale];
+      }
+
+      function tick() {
+        if (keys.has("a") || keys.has("arrowleft")) state.shipX = Math.max(-2.6, state.shipX - 0.08);
+        if (keys.has("d") || keys.has("arrowright")) state.shipX = Math.min(2.6, state.shipX + 0.08);
+
+        ctx.fillStyle = "#090b14";
+        ctx.fillRect(0, 0, 640, 360);
+
+        // 透视地平线霓虹网格
+        ctx.strokeStyle = "#29366f";
+        for (let gx = -4; gx <= 4; gx += 1) {
+          const [sx1, sy1] = project(gx, 2, 1);
+          const [sx2, sy2] = project(gx, 2, 24);
+          ctx.beginPath();
+          ctx.moveTo(sx1, sy1);
+          ctx.lineTo(sx2, sy2);
+          ctx.stroke();
+        }
+
+        for (const d of state.drones) {
+          d.z -= 0.18;
+          if (d.z <= 1.2) {
+            if (Math.abs(d.x - state.shipX) < 0.75) {
+              state.score += 25;
+            } else {
+              state.shield = Math.max(0, state.shield - 5);
+            }
+            d.z = 22;
+            d.x = (Math.sin(state.score + d.z) * 2.2);
+          }
+          const [px, py, sc] = project(d.x, 1.2, d.z);
+          const r = Math.max(4, sc * 0.65);
+          ctx.fillStyle = "#ef7d57";
+          ctx.beginPath();
+          ctx.arc(px, py, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        const [shipPx, shipPy] = project(state.shipX, 1.5, 2.2);
+        ctx.fillStyle = "#73eff7";
+        ctx.beginPath();
+        ctx.moveTo(shipPx, shipPy - 12);
+        ctx.lineTo(shipPx - 14, shipPy + 10);
+        ctx.lineTo(shipPx + 14, shipPy + 10);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = "#f4f4f4";
+        ctx.font = "13px monospace";
+        ctx.fillText(`SCORE: ${state.score}   SHIELD: ${state.shield}%`, 16, 24);
+
+        requestAnimationFrame(tick);
+      }
+
+      window.__meowaPlaytest = {
+        getState: () => ({
+          score: state.score,
+          shield: state.shield,
+          shipX: state.shipX,
+        }),
+      };
+
+      requestAnimationFrame(tick);
+    </script>
+  </body>
+</html>

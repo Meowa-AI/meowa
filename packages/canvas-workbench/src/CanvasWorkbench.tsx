@@ -13,6 +13,7 @@ import type {
   CanvasWorkbenchCopy,
 } from "./types.js";
 import { InfiniteCanvas, type OpenWorkshopRequest } from "./viewport/InfiniteCanvas.js";
+import { AdvancedWebNodeModal } from "./workshops/AdvancedWebNodeModal.js";
 import { AudioStudioModal } from "./workshops/AudioStudioModal.js";
 import { PixelEditorModal } from "./workshops/PixelEditorModal.js";
 import { SpineWorkshopModal } from "./workshops/SpineWorkshopModal.js";
@@ -271,6 +272,27 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
                 ),
               });
             }
+          }}
+          onClose={() => setActiveWorkshop(null)}
+        />
+      ) : null}
+
+      {activeWorkshop?.kind === "web-node" &&
+      activeWorkshop.node.type !== "image" &&
+      activeWorkshop.node.type !== "document" &&
+      activeWorkshop.node.type !== "table" &&
+      activeWorkshop.node.type !== "scene-entry" ? (
+        <AdvancedWebNodeModal
+          node={activeWorkshop.node}
+          onSavePayload={(nextPayload) => {
+            handleBoardEdited({
+              ...activeBoard,
+              elements: activeBoard.elements.map((el) =>
+                el.id === activeWorkshop.node.id && "payload" in el
+                  ? { ...el, payload: nextPayload }
+                  : el,
+              ),
+            });
           }}
           onClose={() => setActiveWorkshop(null)}
         />

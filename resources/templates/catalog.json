@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "templates": [
+    {
+      "id": "godot-2d-survivor",
+      "engineKind": "godot",
+      "genre": "survivor-roguelike",
+      "bundledDirName": "godot-2d-survivor",
+      "previewAccentHex": "#41a6f6",
+      "recommendedSkills": ["godot-game", "meowa-v2-assets", "game-sdk"],
+      "title": {
+        "zh-CN": "像素割草幸存者 (Godot 4.6)",
+        "en": "Pixel Arena Survivor (Godot 4.6)"
+      },
+      "summary": {
+        "zh-CN": "开箱即玩的 2D 俯视角肉鸽弹幕生存工程，内置波次刷怪、自动环绕飞刃、经验升级与数值表驱动。",
+        "en": "Ready-to-play 2D top-down survivor roguelike with wave spawning, orbiting blades, XP leveling, and data-table balance."
+      },
+      "highlights": [
+        { "zh-CN": "WASD 移动 + 自动索敌飞刃", "en": "WASD move + auto-orbiting blades" },
+        { "zh-CN": "画布预置怪物数值配表", "en": "Pre-wired enemy balance table on Canvas" }
+      ]
+    },
+    {
+      "id": "godot-2d-platformer",
+      "engineKind": "godot",
+      "genre": "action-platformer",
+      "bundledDirName": "godot-2d-platformer",
+      "previewAccentHex": "#38b764",
+      "recommendedSkills": ["godot-game", "meowa-v2-assets", "game-sdk"],
+      "title": {
+        "zh-CN": "2D 横版平台动作 (Godot 4.6)",
+        "en": "2D Action Platformer (Godot 4.6)"
+      },
+      "summary": {
+        "zh-CN": "含土狼时间跳跃手感、冲刺、金币收集与终点旗帜判定的经典 2D 平台跳跃起步工程。",
+        "en": "2D platformer starter featuring crisp coyote-time jump physics, dash, coin pickups, and goal flag progression."
+      },
+      "highlights": [
+        { "zh-CN": "土狼时间 + 可变高度跳跃", "en": "Coyote-time & variable jump height" },
+        { "zh-CN": "内置自动化试玩状态快照接口", "en": "Built-in playtest snapshot hook" }
+      ]
+    },
+    {
+      "id": "web-roguelike-deckbuilder",
+      "engineKind": "web",
+      "genre": "deckbuilder-roguelike",
+      "bundledDirName": "web-roguelike-deckbuilder",
+      "previewAccentHex": "#ef7d57",
+      "recommendedSkills": ["web-game", "meowa-v2-assets", "game-sdk"],
+      "title": {
+        "zh-CN": "地牢卡牌构筑肉鸽 (Web HTML5)",
+        "en": "Dungeon Card Deckbuilder (Web HTML5)"
+      },
+      "summary": {
+        "zh-CN": "零构建秒开的回合制策略卡牌战斗模板，含费用能量、护甲格挡、敌人意图预告与卡牌配表。",
+        "en": "Zero-build tactical turn-based card battler with energy cost, block/armor, enemy intent telegraphing, and card data table."
+      },
+      "highlights": [
+        { "zh-CN": "完整抽牌/出牌/弃牌回合循环", "en": "Full draw/play/discard turn combat loop" },
+        { "zh-CN": "支持 game_use 自动化点击试玩", "en": "Ready for game_use automated playtest" }
+      ]
+    },
+    {
+      "id": "web-3d-cyber-arena",
+      "engineKind": "web",
+      "genre": "3d-arena",
+      "bundledDirName": "web-3d-cyber-arena",
+      "previewAccentHex": "#b13e53",
+      "recommendedSkills": ["web-game", "meowa-v2-assets", "game-sdk"],
+      "title": {
+        "zh-CN": "3D 霓虹赛博竞技场 (Web 3D)",
+        "en": "3D Neon Cyber Arena (Web 3D)"
+      },
+      "summary": {
+        "zh-CN": "轻量化透视 3D 赛博空间闪避射击游戏，包含透视网格渲染、粒子脉冲与连击计分系统。",
+        "en": "Lightweight 3D perspective neon arena shooter with grid projection, pulse projectiles, and combo scoring."
+      },
+      "highlights": [
+        { "zh-CN": "60FPS 透视 3D 空间渲染", "en": "60FPS 3D perspective arena rendering" },
+        { "zh-CN": "零外部 CDN 离线即跑", "en": "Zero external CDN, instant offline run" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "format": "meowa-game-table",
+  "schemaVersion": 1,
+  "revision": 1,
+  "title": "Platformer Stages",
+  "columns": [
+    { "id": "col_stage", "name": "stage", "valueType": "text" },
+    { "id": "col_coins", "name": "coinCount", "valueType": "number" },
+    { "id": "col_gravity", "name": "gravity", "valueType": "number" }
+  ],
+  "rows": [
+    { "id": "s1", "cells": { "col_stage": "1-1 Emerald Ridge", "col_coins": 3, "col_gravity": 760 } },
+    { "id": "s2", "cells": { "col_stage": "1-2 Sky Ruins", "col_coins": 5, "col_gravity": 720 } }
+  ]
+}

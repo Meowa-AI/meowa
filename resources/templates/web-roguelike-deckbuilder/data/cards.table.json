@@ -1,0 +1,17 @@
+{
+  "format": "meowa-game-table",
+  "schemaVersion": 1,
+  "revision": 1,
+  "title": "Starter Card Pool",
+  "columns": [
+    { "id": "col_id", "name": "id", "valueType": "text" },
+    { "id": "col_cost", "name": "cost", "valueType": "number" },
+    { "id": "col_dmg", "name": "damage", "valueType": "number" },
+    { "id": "col_block", "name": "block", "valueType": "number" }
+  ],
+  "rows": [
+    { "id": "c1", "cells": { "col_id": "strike", "col_cost": 1, "col_dmg": 8, "col_block": 0 } },
+    { "id": "c2", "cells": { "col_id": "defend", "col_cost": 1, "col_dmg": 0, "col_block": 7 } },
+    { "id": "c3", "cells": { "col_id": "flare", "col_cost": 2, "col_dmg": 17, "col_block": 0 } }
+  ]
+}

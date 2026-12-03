@@ -27,7 +27,16 @@ import type {
 } from "../types.js";
 
 export interface OpenWorkshopRequest {
-  readonly kind: "document" | "table" | "pixel" | "anim" | "spine" | "audio" | "ui" | "map";
+  readonly kind:
+    | "document"
+    | "table"
+    | "pixel"
+    | "anim"
+    | "spine"
+    | "audio"
+    | "ui"
+    | "map"
+    | "web-node";
   readonly node: CanonicalCanvasElement;
 }
 
@@ -291,6 +300,8 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
       onOpenWorkshop({ kind: "map", node: el });
     } else if (el.type === "scene-entry") {
       adapter.onJumpToSceneEntry?.(el.sceneEntry.engine, el.sceneEntry.targetPath);
+    } else if (el.type !== "group") {
+      onOpenWorkshop({ kind: "web-node", node: el });
     }
   };
 

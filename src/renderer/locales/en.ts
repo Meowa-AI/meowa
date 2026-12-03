@@ -150,6 +150,18 @@ export const enUS: TranslationDictionary = {
     cancel: "Keep Current Files",
     confirmOverwrite: "Overwrite & Undo",
   },
+  templatesPage: {
+    title: "Official Meowa Game Genre Starter Templates",
+    subtitle:
+      "Ready-to-play Godot 4.6 and Web starter projects with pre-wired SKILL.md packs, GDD docs, and Canvas balance tables.",
+    filterAll: "All Genres",
+    filterGodot: "Godot 4.6",
+    filterWeb: "Web / HTML5",
+    customNamePlaceholder: "Optional: custom game title...",
+    useTemplateBtn: "Create from Template",
+    creatingBtn: "Creating Project...",
+    skillsLabel: "Bundled Skills:",
+  },
   placeholderPages: {
     templatesDesc:
       "Official Meowa game genre starter templates (Survivor Roguelike, 2D Platformer, HD-2D, Deckbuilder) arrive in M5.",

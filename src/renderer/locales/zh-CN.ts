@@ -144,6 +144,18 @@ export const zhCN = {
     cancel: "保留当前状态",
     confirmOverwrite: "确认覆盖并回滚",
   },
+  templatesPage: {
+    title: "Meowa 官方热门品类游戏模板库",
+    subtitle:
+      "开箱即跑的 Godot 4.6 与 Web 标杆游戏起步工程，自动装配专属技能包 (SKILL.md)、GDD 策划案与数值策划表。",
+    filterAll: "全部品类",
+    filterGodot: "Godot 4.6",
+    filterWeb: "Web / HTML5",
+    customNamePlaceholder: "可选：输入你的新游戏名称...",
+    useTemplateBtn: "基于此模板创建工程",
+    creatingBtn: "正在装配工程...",
+    skillsLabel: "预装技能：",
+  },
   placeholderPages: {
     templatesDesc:
       "官方专供热门游戏类型模板库（幸存者肉鸽、2D 平台动作、HD-2D、卡牌构筑等）将在 M5 阶段挂载。",

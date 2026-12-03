@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Dungeon Card Deckbuilder</title>
+    <style>
+      body {
+        margin: 0;
+        background: #121521;
+        color: #f4f4f4;
+        font-family: system-ui, sans-serif;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        height: 100vh;
+        user-select: none;
+      }
+      .arena {
+        width: 620px;
+        background: #1b2032;
+        border: 2px solid #333c57;
+        border-radius: 12px;
+        padding: 20px;
+      }
+      .combatants {
+        display: flex;
+        justify-content: space-between;
+        margin-bottom: 20px;
+      }
+      .box {
+        background: #242b42;
+        padding: 14px 18px;
+        border-radius: 8px;
+        width: 44%;
+      }
+      .cards {
+        display: flex;
+        gap: 10px;
+        margin-top: 16px;
+      }
+      button.card {
+        flex: 1;
+        background: #29366f;
+        color: #fff;
+        border: 1px solid #41a6f6;
+        border-radius: 8px;
+        padding: 12px 8px;
+        cursor: pointer;
+        font-weight: 600;
+      }
+      button.card:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+      button.end-turn {
+        margin-top: 14px;
+        width: 100%;
+        padding: 10px;
+        background: #ef7d57;
+        border: none;
+        border-radius: 6px;
+        color: #fff;
+        font-weight: 700;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="arena">
+      <div class="combatants">
+        <div class="box">
+          <div>HERO</div>
+          <div id="heroStats">HP: 60 | Block: 0 | Energy: 3</div>
+        </div>
+        <div class="box">
+          <div id="enemyTitle">DUNGEON GOLEM (Floor 1)</div>
+          <div id="enemyStats">HP: 45 | Intent: Attack 9</div>
+        </div>
+      </div>
+      <div class="cards" id="handRow"></div>
+      <button class="end-turn" id="endTurnBtn">End Turn</button>
+    </div>
+
+    <script>
+      // 地牢卡牌构筑肉鸽核心回合战斗逻辑（暴露 window.__meowaPlaytest 供自动化试玩断言）
+      const state = {
+        floor: 1,
+        heroHp: 60,
+        heroBlock: 0,
+        energy: 3,
+        enemyHp: 45,
+        enemyIntentDmg: 9,
+        cardsPlayed: 0,
+      };
+
+      const deckSpecs = [
+        { id: "strike", label: "Strike (1E · 8 DMG)", cost: 1, dmg: 8, block: 0, heal: 0 },
+        { id: "defend", label: "Defend (1E · +7 BLK)", cost: 1, dmg: 0, block: 7, heal: 0 },
+        { id: "flare", label: "Pyro Flare (2E · 17 DMG)", cost: 2, dmg: 17, block: 0, heal: 0 },
+        { id: "mend", label: "Mend (1E · +5 HP)", cost: 1, dmg: 0, block: 0, heal: 5 },
+      ];
+
+      function render() {
+        document.getElementById("heroStats").textContent =
+          `HP: ${state.heroHp} | Block: ${state.heroBlock} | Energy: ${state.energy}`;
+        document.getElementById("enemyTitle").textContent =
+          `DUNGEON GOLEM (Floor ${state.floor})`;
+        document.getElementById("enemyStats").textContent =
+          `HP: ${state.enemyHp} | Intent: Attack ${state.enemyIntentDmg}`;
+
+        const row = document.getElementById("handRow");
+        row.innerHTML = "";
+        for (const card of deckSpecs) {
+          const btn = document.createElement("button");
+          btn.className = "card";
+          btn.id = `card-${card.id}`;
+          btn.textContent = card.label;
+          btn.disabled = state.energy < card.cost || state.heroHp <= 0;
+          btn.onclick = () => playCard(card);
+          row.appendChild(btn);
+        }
+      }
+
+      function playCard(card) {
+        if (state.energy < card.cost) return;
+        state.energy -= card.cost;
+        state.cardsPlayed += 1;
+        state.heroBlock += card.block;
+        state.heroHp = Math.min(60, state.heroHp + card.heal);
+        state.enemyHp -= card.dmg;
+        if (state.enemyHp <= 0) {
+          state.floor += 1;
+          state.enemyHp = 40 + state.floor * 12;
+          state.enemyIntentDmg = 8 + state.floor * 2;
+          state.energy = 3;
+        }
+        render();
+      }
+
+      document.getElementById("endTurnBtn").onclick = () => {
+        const netDmg = Math.max(0, state.enemyIntentDmg - state.heroBlock);
+        state.heroHp = Math.max(0, state.heroHp - netDmg);
+        state.heroBlock = 0;
+        state.energy = 3;
+        render();
+      };
+
+      window.__meowaPlaytest = {
+        getState: () => ({ ...state }),
+      };
+
+      render();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,18 @@
+{
+  "format": "meowa-game-table",
+  "schemaVersion": 1,
+  "revision": 1,
+  "title": "Survivor Enemy Waves",
+  "columns": [
+    { "id": "col_id", "name": "id", "valueType": "text" },
+    { "id": "col_name", "name": "name", "valueType": "text" },
+    { "id": "col_hp", "name": "hp", "valueType": "number" },
+    { "id": "col_speed", "name": "speed", "valueType": "number" },
+    { "id": "col_boss", "name": "boss", "valueType": "boolean" }
+  ],
+  "rows": [
+    { "id": "r1", "cells": { "col_id": "slime", "col_name": "Cave Slime", "col_hp": 20, "col_speed": 54, "col_boss": false } },
+    { "id": "r2", "cells": { "col_id": "bat", "col_name": "Shadow Bat", "col_hp": 15, "col_speed": 88, "col_boss": false } },
+    { "id": "r3", "cells": { "col_id": "warden", "col_name": "Abyss Warden", "col_hp": 280, "col_speed": 42, "col_boss": true } }
+  ]
+}

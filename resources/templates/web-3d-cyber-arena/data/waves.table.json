@@ -1,0 +1,15 @@
+{
+  "format": "meowa-game-table",
+  "schemaVersion": 1,
+  "revision": 1,
+  "title": "Cyber Drone Waves",
+  "columns": [
+    { "id": "col_wave", "name": "wave", "valueType": "number" },
+    { "id": "col_speed", "name": "zSpeed", "valueType": "number" },
+    { "id": "col_pts", "name": "points", "valueType": "number" }
+  ],
+  "rows": [
+    { "id": "w1", "cells": { "col_wave": 1, "col_speed": 0.18, "col_pts": 25 } },
+    { "id": "w2", "cells": { "col_wave": 2, "col_speed": 0.26, "col_pts": 40 } }
+  ]
+}

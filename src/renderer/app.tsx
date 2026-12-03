@@ -32,6 +32,7 @@ import {
 } from "../shared/contracts.js";
 import { studioApi } from "./api.js";
 import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
+import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
 import { WorkbenchPanel } from "./components/WorkbenchPanel.js";
 import { useStudioPreferences } from "./i18n.js";
@@ -454,11 +455,19 @@ export function StudioApp(): React.ReactElement {
                 )}
               </section>
             </div>
+          ) : navSection === "templates" ? (
+            <TemplateGalleryView
+              onCreatedProject={(proj, initialConv) => {
+                void refreshProjects();
+                setActiveProject(proj);
+                setConversations([initialConv]);
+                setActiveConversation(initialConv);
+                setNavSection("projects");
+              }}
+            />
           ) : (
             <div className="flex h-full items-center justify-center text-sm" style={{ color: "var(--ui-text-muted)" }}>
-              {navSection === "templates"
-                ? dict.placeholderPages.templatesDesc
-                : dict.placeholderPages.communityDesc}
+              {dict.placeholderPages.communityDesc}
             </div>
           )}
         </main>

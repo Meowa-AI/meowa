@@ -48,6 +48,11 @@ import type {
   GodotProjectCandidate,
 } from "../shared/godot.js";
 import type {
+  CreateFromTemplateRequest,
+  CreateFromTemplateResponse,
+  StarterTemplateDescriptor,
+} from "../shared/templates.js";
+import type {
   StartWebPreviewRequest,
   WebPlaytestResult,
   WebPlaytestStep,
@@ -514,6 +519,29 @@ export const studioApi = {
 
   listProjects: () =>
     daemonFetch<{ readonly projects: readonly ProjectState[] }>("/projects"),
+
+  listTemplates: () =>
+    daemonFetch<{ readonly templates: readonly StarterTemplateDescriptor[] }>("/templates"),
+
+  createProjectFromTemplate: (
+    templateId: string,
+    payload: CreateFromTemplateRequest = {},
+  ) =>
+    daemonFetch<
+      CreateFromTemplateResponse & { readonly initialConversation: ConversationDetail }
+    >(`/templates/${encodeURIComponent(templateId)}/create`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  trustProject: (projectId: string) =>
+    daemonFetch<{ readonly project: ProjectState }>(
+      `/projects/${encodeURIComponent(projectId)}/trust`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
 
   createProject: (payload: {
     readonly name?: string;

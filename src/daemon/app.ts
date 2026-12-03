@@ -45,6 +45,8 @@ import { WebPreviewManager } from "./web-preview/web-preview-service.js";
 import { createWebPreviewRegisteredTools } from "./web-preview/web-preview-tools.js";
 import { WorkspaceCheckpointStore } from "./workspace/checkpoints.js";
 import { ProjectRegistry } from "./workspace/projects.js";
+import { registerTemplateRoutes } from "./workspace/template-routes.js";
+import { StarterTemplateService } from "./workspace/templates.js";
 import { WorkspaceWriteCoordinator } from "./workspace/write-coordinator.js";
 
 export interface CreateMeowaDaemonOptions {
@@ -63,6 +65,7 @@ export interface MeowaDaemonApp {
   readonly coordinator: WorkspaceWriteCoordinator;
   readonly checkpoints: WorkspaceCheckpointStore;
   readonly projects: ProjectRegistry;
+  readonly templates: StarterTemplateService;
   readonly models: ModelCatalogService;
   readonly runtimes: AgentRuntimeManager;
   readonly mcpHub: MeowaMcpHub;
@@ -110,6 +113,7 @@ export async function createMeowaDaemonApp(
   const coordinator = new WorkspaceWriteCoordinator();
   const checkpoints = new WorkspaceCheckpointStore(coordinator);
   const projects = new ProjectRegistry(options.dataDirectory);
+  const templates = new StarterTemplateService(repositoryRoot, projects, coordinator);
   const models = new ModelCatalogService(options.dataDirectory, piAgentDir);
   const runtimes = new AgentRuntimeManager(options.dataDirectory);
   const mcpHub = new MeowaMcpHub(options.dataDirectory);
@@ -184,6 +188,7 @@ export async function createMeowaDaemonApp(
 
   await Promise.all([
     projects.load(),
+    templates.load(),
     models.initialize(),
     runtimes.load(),
     mcpHub.load(),
@@ -412,6 +417,7 @@ export async function createMeowaDaemonApp(
     imageRouter,
   });
   registerCanvasRoutes(fastify, { projects, canvasService });
+  registerTemplateRoutes(fastify, { templates, projects, conversations });
 
   // 7. 游戏工程、会话与安全 Undo 路由
   fastify.get("/projects", async () => ({ projects: projects.list() }));
@@ -536,6 +542,7 @@ export async function createMeowaDaemonApp(
     coordinator,
     checkpoints,
     projects,
+    templates,
     models,
     runtimes,
     mcpHub,
