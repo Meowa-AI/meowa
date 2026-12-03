@@ -1,0 +1,88 @@
+// 注册项目级 Web / HTML5 / Godot WebGL 实时预览与自动化试玩 REST 路由
+import type { FastifyInstance } from "fastify";
+import type { StartWebPreviewRequest, WebPlaytestStep } from "../../shared/web-preview.js";
+import type { ProjectRegistry } from "../workspace/projects.js";
+import type { WebPreviewManager } from "./web-preview-service.js";
+
+export interface RegisterWebPreviewRoutesOptions {
+  readonly projects: ProjectRegistry;
+  readonly webPreviews: WebPreviewManager;
+}
+
+export function registerWebPreviewRoutes(
+  app: FastifyInstance,
+  options: RegisterWebPreviewRoutesOptions,
+): void {
+  const { projects, webPreviews } = options;
+
+  app.get<{ Params: { projectId: string } }>(
+    "/projects/:projectId/web-preview/status",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      return webPreviews.getStatus(project.id);
+    },
+  );
+
+  app.post<{
+    Params: { projectId: string };
+    Body?: StartWebPreviewRequest;
+  }>("/projects/:projectId/web-preview/start", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      if (request.body?.trustUntrustedScripts || project.origin !== "imported") {
+        await projects.markEngaged(project.id);
+      }
+      const latestProject = projects.get(project.id) ?? project;
+      return await webPreviews.startPreview(latestProject, request.body ?? {});
+    } catch (err) {
+      return reply
+        .code(409)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{ Params: { projectId: string } }>(
+    "/projects/:projectId/web-preview/stop",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      return webPreviews.stopPreview(project.id);
+    },
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    "/projects/:projectId/web-preview/reload",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      return webPreviews.reloadPreview(project.id);
+    },
+  );
+
+  app.get<{
+    Params: { projectId: string };
+    Querystring: { limit?: string };
+  }>("/projects/:projectId/web-preview/diagnostics", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    const limit = Number(request.query.limit ?? 80) || 80;
+    return { diagnostics: webPreviews.getDiagnostics(project.id, limit) };
+  });
+
+  app.post<{
+    Params: { projectId: string };
+    Body?: { steps?: readonly WebPlaytestStep[] };
+  }>("/projects/:projectId/web-preview/playtest", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      return await webPreviews.runPlaytest(project, request.body?.steps ?? []);
+    } catch (err) {
+      return reply
+        .code(409)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+}

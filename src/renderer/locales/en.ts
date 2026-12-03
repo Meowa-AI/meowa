@@ -21,7 +21,8 @@ export const enUS: TranslationDictionary = {
   },
   home: {
     welcomeTitle: "Build Games with AI & Dual Engines",
-    welcomeSubtitle: "Godot 4.6 native preview, Web game HMR, multi-model BYOS/BYOK agents, and Meowa Canonical Infinite Canvas.",
+    welcomeSubtitle:
+      "Godot 4.6 native preview, Web game HMR, multi-model BYOS/BYOK agents, and Meowa Canonical Infinite Canvas.",
     projectNamePlaceholder: "Enter new game project name (e.g. Pixel Survivor)...",
     createButton: "Create Project",
     recentProjects: "Local Projects",
@@ -35,7 +36,8 @@ export const enUS: TranslationDictionary = {
   chat: {
     conversationsTitle: "Threads",
     newConversation: "New Thread",
-    emptyTimeline: "Describe mechanics, scene nodes, or data tables. The agent edits workspace files with automatic undo checkpoints.",
+    emptyTimeline:
+      "Describe mechanics, scene nodes, or data tables. The agent edits workspace files with automatic undo checkpoints.",
     inputPlaceholder: "Type instructions (Enter to send, Shift+Enter for newline)...",
     send: "Send",
     cancel: "Stop",
@@ -58,15 +60,46 @@ export const enUS: TranslationDictionary = {
     emptyFileSelect: "Select a file from the tree on the left to inspect its source.",
     truncatedNotice: "Large file: showing the first 256 KB.",
     canvasReadyTitle: "Meowa Canonical Canvas Foundation Ready",
-    canvasReadyDesc: "Workspace .meowa/canvas and .gdignore isolation initialized. Canonical InfiniteCanvas, GDD (.md), Data Tables (.table.json), and studio workshops attach in M4.",
-    previewReadyTitle: "Dual-Engine Live Preview Slot Ready",
-    previewReadyDesc: "Engine profile detected. Godot 4.6 native HWND viewport and Web game playtest proxy attach here in M2.",
+    canvasReadyDesc:
+      "Workspace .meowa/canvas and .gdignore isolation initialized. Canonical InfiniteCanvas, GDD (.md), Data Tables (.table.json), and studio workshops attach in M4.",
+  },
+  preview: {
+    engineGodot: "Godot 4.6",
+    engineWeb: "Web / WebGL",
+    modeStream: "Frame Stream",
+    modeNativeHwnd: "Win32 Native",
+    modeDetached: "Floating Window",
+    runBtn: "Run Preview",
+    stopBtn: "Stop",
+    reloadBtn: "Reload",
+    smokeCheckBtn: "60f Smoke Check",
+    openGodotEditorBtn: "Open Godot Editor",
+    initGodotBtn: "Init Godot 4.6 Starter",
+    openExternalBrowserBtn: "Open in Browser",
+    coopCoepLabel: "COOP/COEP Isolation",
+    trustAndRunBtn: "Trust Project & Run Scripts",
+    diagnosticsTitle: "Live Diagnostics",
+    noDiagnostics: "No errors or diagnostics recorded.",
+    godotMissingBinary:
+      "Godot 4.6 executable not detected. Configure its path in Models & Settings -> Engines.",
+    godotStoppedHint:
+      "Click Run Preview above to launch the interactive Godot 4.6 viewport, or initialize a starter scene.",
+    godotDetachedRunning: "Godot preview is running in a standalone OS window.",
+    godotConnecting: "Connecting to Godot 4.6 frame stream...",
+    godotAttachingNative: "Attaching native Godot child window...",
+    godotClickToControl: "Click viewport to play · Press Esc to release focus",
+    godotClickToCaptureMouse: "Click viewport to lock mouse · Press Esc to release",
+    godotAgentControlling: "Agent is playtesting the game...",
+    webStoppedHint:
+      "Click Run Preview above to launch the local loopback static/HMR server and diagnostic bridge.",
+    smokeCheckPassed: "Headless smoke check passed (60 frames, 0 errors).",
   },
   providers: {
-    modalTitle: "Coding Agents, Model Providers & MCP",
+    modalTitle: "Coding Agents, Providers, MCP & Engines",
     tabAgents: "Local Agents (BYOS)",
     tabProviders: "API Providers (BYOK)",
     tabMcp: "External MCP",
+    tabEngines: "Game Engine (Godot)",
     close: "Close",
     rescanBtn: "Rescan Local CLIs",
     detectedLabel: "Detected",
@@ -74,6 +107,12 @@ export const enUS: TranslationDictionary = {
     enableToggle: "Enable Agent",
     manualPathPlaceholder: "Optional: manual executable path...",
     savePathBtn: "Save Path",
+    browseBtn: "Browse...",
+    godotSectionTitle: "Godot 4.6 Executable (Stock or .NET Mono Override)",
+    godotDetectedPathLabel: "Active binary:",
+    godotPathPlaceholder:
+      "Leave empty for auto-detection, or paste custom Godot 4.6 executable path...",
+    godotClearOverrideBtn: "Use Auto-Detect",
     mcpNamePlaceholder: "MCP Name (e.g. filesystem / blender)",
     mcpCmdOrUrlPlaceholder: "Command (e.g. npx) or HTTP MCP URL",
     mcpArgsPlaceholder: "Arguments separated by space",
@@ -101,7 +140,9 @@ export const enUS: TranslationDictionary = {
     confirmOverwrite: "Overwrite & Undo",
   },
   placeholderPages: {
-    templatesDesc: "Official Meowa game genre starter templates (Survivor Roguelike, 2D Platformer, HD-2D, Deckbuilder) arrive in M5.",
-    communityDesc: "Isolated sandbox-domain game hosting and the dual-end Community Showcase arrive in M6.",
+    templatesDesc:
+      "Official Meowa game genre starter templates (Survivor Roguelike, 2D Platformer, HD-2D, Deckbuilder) arrive in M5.",
+    communityDesc:
+      "Isolated sandbox-domain game hosting and the dual-end Community Showcase arrive in M6.",
   },
 };

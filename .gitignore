@@ -2,6 +2,8 @@
 node_modules/
 dist/
 release/
+resources/godot/
+resources/win32-host/*.exe
 .data/
 .runtime/
 *.tsbuildinfo

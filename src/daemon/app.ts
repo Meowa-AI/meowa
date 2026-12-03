@@ -1,5 +1,6 @@
-// 模块化本地 Fastify 守护进程应用组装器（集成 BYOK、四大 BYOS CLI 运行时与统一本地 MCP 中心）
+// 模块化本地 Fastify 守护进程应用组装器（集成 BYOK、四大 BYOS CLI、本地 MCP 中心与 Godot 4.6 + Web 双引擎预览试玩）
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
 import {
   isAgentRuntimeId,
@@ -19,19 +20,27 @@ import { RuntimeEventBus } from "../shared/events.js";
 import {
   extractBearerToken,
   isAllowedLoopbackHost,
+  isAllowedOriginHeader,
   verifyIncomingRequestAuth,
   type DaemonAuthPolicy,
 } from "./access.js";
 import { ConversationService } from "./agent/conversation-service.js";
 import { ModelCatalogService } from "./agent/model-service.js";
 import { AgentRuntimeManager } from "./agent-runtimes/runtime-service.js";
+import { createGodotRegisteredTools } from "./godot/godot-agent-tools.js";
+import { registerGodotRoutes } from "./godot/godot-routes.js";
+import { GodotPreviewManager } from "./godot/godot-service.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
+import { registerWebPreviewRoutes } from "./web-preview/web-preview-routes.js";
+import { WebPreviewManager } from "./web-preview/web-preview-service.js";
+import { createWebPreviewRegisteredTools } from "./web-preview/web-preview-tools.js";
 import { WorkspaceCheckpointStore } from "./workspace/checkpoints.js";
 import { ProjectRegistry } from "./workspace/projects.js";
 import { WorkspaceWriteCoordinator } from "./workspace/write-coordinator.js";
 
 export interface CreateMeowaDaemonOptions {
   readonly dataDirectory: string;
+  readonly repositoryRoot?: string;
   readonly piAgentDirectory?: string;
   readonly accessToken: string;
   readonly development?: boolean;
@@ -48,10 +57,14 @@ export interface MeowaDaemonApp {
   readonly models: ModelCatalogService;
   readonly runtimes: AgentRuntimeManager;
   readonly mcpHub: MeowaMcpHub;
+  readonly godotPreviews: GodotPreviewManager;
+  readonly webPreviews: WebPreviewManager;
   readonly conversations: ConversationService;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
 }
+
+const defaultRepoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 export async function createMeowaDaemonApp(
   options: CreateMeowaDaemonOptions,
@@ -74,6 +87,9 @@ export async function createMeowaDaemonApp(
     allowedOrigins: new Set([...defaultDevOrigins, ...(options.allowedOrigins ?? [])]),
   };
 
+  let boundLoopbackPort = 0;
+
+  const repositoryRoot = options.repositoryRoot ?? defaultRepoRoot;
   const piAgentDir =
     options.piAgentDirectory ?? path.join(options.dataDirectory, "pi-agent");
   const events = new RuntimeEventBus();
@@ -83,6 +99,25 @@ export async function createMeowaDaemonApp(
   const models = new ModelCatalogService(options.dataDirectory, piAgentDir);
   const runtimes = new AgentRuntimeManager(options.dataDirectory);
   const mcpHub = new MeowaMcpHub(options.dataDirectory);
+  const godotPreviews = new GodotPreviewManager({
+    repositoryRoot,
+    dataDirectory: options.dataDirectory,
+    coordinator,
+    getDaemonPort: () => boundLoopbackPort,
+  });
+  const webPreviews = new WebPreviewManager();
+
+  // 注册外部 Godot 编辑器未保存脏场景检查探针，参与三方安全 Undo 协商
+  checkpoints.registerDirtyInspector((projectId, affectedPaths) =>
+    godotPreviews.inspectUndoDirtyHazards(projectId, affectedPaths),
+  );
+
+  // 将 Godot 4.6 与 Web / game_use 预览试玩工具统一注册进 MeowaMcpHub（内置 Pi 与全部 BYOS CLI 同步获得）
+  mcpHub.registerToolProvider((project) => [
+    ...createGodotRegisteredTools(project, godotPreviews),
+    ...createWebPreviewRegisteredTools(project, webPreviews),
+  ]);
+
   const conversations = new ConversationService(
     projects,
     models,
@@ -98,6 +133,7 @@ export async function createMeowaDaemonApp(
     models.initialize(),
     runtimes.load(),
     mcpHub.load(),
+    godotPreviews.load(),
   ]);
 
   const fastify = Fastify({
@@ -106,7 +142,7 @@ export async function createMeowaDaemonApp(
   });
 
   // 1. 统一安全门禁：
-  // - /mcp/session/:sessionId 使用每回合独立短生命周期租约票据鉴权（仅允许本机回环 Host 访问），绝不共享主访问令牌；
+  // - /mcp/session/:sessionId 使用每回合独立短生命周期租约票据鉴权（仅允许本机回环 Host 访问）；
   // - 其余全部管理接口校验主访问令牌 + Host + Origin。
   fastify.addHook("onRequest", async (request, reply) => {
     const urlPath = request.url.split("?")[0] ?? "/";
@@ -139,12 +175,30 @@ export async function createMeowaDaemonApp(
     }
   });
 
-  fastify.server.on("upgrade", (req, socket) => {
+  // WebSocket Upgrade 统一安全分发：先校验回环 Host 与 Origin，随后交由 Godot 会话随机令牌通道或主访问令牌校验
+  fastify.server.on("upgrade", (req, socket, head) => {
+    const hostHeader = typeof req.headers.host === "string" ? req.headers.host : undefined;
+    const originHeader = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    if (
+      !isAllowedLoopbackHost(hostHeader, development) ||
+      !isAllowedOriginHeader(originHeader, authPolicy)
+    ) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    if (godotPreviews.handleUpgrade(req, socket, head)) {
+      return;
+    }
+
     const check = verifyIncomingRequestAuth(req, authPolicy, { allowQueryToken: true });
     if (!check.ok) {
       socket.write(`HTTP/1.1 ${check.statusCode} Forbidden\r\nConnection: close\r\n\r\n`);
       socket.destroy();
+      return;
     }
+    socket.destroy();
   });
 
   // 2. 健康探针与实时事件流
@@ -252,7 +306,7 @@ export async function createMeowaDaemonApp(
     },
   );
 
-  // 5. BYOK 模型服务商与合并模型目录路由（聚合内置/自定义 API 模型与已启用的本地 CLI 模型）
+  // 5. BYOK 模型服务商与合并模型目录路由
   fastify.get("/providers", async () => ({
     providers: await models.listProviders(),
   }));
@@ -290,7 +344,11 @@ export async function createMeowaDaemonApp(
     return { models: combined, defaultModel };
   });
 
-  // 6. 游戏工程、会话与安全 Undo 路由
+  // 6. 挂载 Godot 4.6 与 Web / WebGL 双引擎预览路由族
+  registerGodotRoutes(fastify, { projects, godotPreviews });
+  registerWebPreviewRoutes(fastify, { projects, webPreviews });
+
+  // 7. 游戏工程、会话与安全 Undo 路由
   fastify.get("/projects", async () => ({ projects: projects.list() }));
 
   fastify.post<{
@@ -384,11 +442,18 @@ export async function createMeowaDaemonApp(
       request.body,
     );
     if (result.status === "applied") {
-      await conversations.markTurnCheckpointUndone(
-        project.id,
-        request.params.conversationId,
-        request.body.afterCommitId,
-      );
+      await Promise.all([
+        conversations.markTurnCheckpointUndone(
+          project.id,
+          request.params.conversationId,
+          request.body.afterCommitId,
+        ),
+        godotPreviews.reloadScenesAfterUndo(
+          project.id,
+          result.changedPaths,
+          request.body.forceOverwrite === true,
+        ),
+      ]);
       events.publish({
         type: "workspace.changed",
         projectId: project.id,
@@ -409,13 +474,18 @@ export async function createMeowaDaemonApp(
     models,
     runtimes,
     mcpHub,
+    godotPreviews,
+    webPreviews,
     conversations,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
+      const addr = fastify.server.address();
+      boundLoopbackPort = addr && typeof addr === "object" ? addr.port : port;
       conversations.setDaemonLoopbackOrigin(bound);
       return bound;
     },
     close: async () => {
+      await Promise.allSettled([godotPreviews.dispose(), webPreviews.dispose()]);
       await fastify.close();
     },
   };

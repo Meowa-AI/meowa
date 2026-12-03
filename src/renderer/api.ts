@@ -1,6 +1,5 @@
-// 前端与本地 Fastify 守护进程的强鉴权 HTTP + SSE 实时通信客户端
-// 自动兼容 Electron 桌面宿主注入令牌与纯浏览器 Vite /api 开发代理模式
-
+// 前端与本地 Fastify 守护进程的强鉴权 HTTP + SSE + 双引擎预览实时通信客户端
+import type { MeowaDesktopBridge } from "../desktop/preload.cjs";
 import type {
   AgentRuntimeStatus,
   ExternalMcpServerConfig,
@@ -24,7 +23,21 @@ import type {
   UndoTurnResponse,
   WorkspaceFileNode,
 } from "../shared/contracts.js";
-import type { MeowaDesktopBridge } from "../desktop/preload.cjs";
+import type {
+  GodotDiagnosticEntry,
+  GodotEngineSettingsStatus,
+  GodotHeadlessSmokeResult,
+  GodotPreviewBounds,
+  GodotPreviewMode,
+  GodotPreviewStatus,
+  GodotProjectCandidate,
+} from "../shared/godot.js";
+import type {
+  StartWebPreviewRequest,
+  WebPlaytestResult,
+  WebPlaytestStep,
+  WebPreviewStatus,
+} from "../shared/web-preview.js";
 
 declare global {
   interface Window {
@@ -32,24 +45,28 @@ declare global {
   }
 }
 
-function getRuntimeConnection(): { readonly baseUrl: string; readonly token: string } {
+export function getRuntimeConnection(): { readonly baseUrl: string; readonly token: string } {
   if (typeof window !== "undefined" && window.meowaDesktop?.runtime) {
     return {
       baseUrl: window.meowaDesktop.runtime.daemonUrl.replace(/\/+$/u, ""),
       token: window.meowaDesktop.runtime.token,
     };
   }
-  // 浏览器开发模式下通过 Vite /api 代理转发至本地 43210 守护进程
   return {
     baseUrl: "/api",
     token: LOCAL_DEV_FALLBACK_TOKEN,
   };
 }
 
-async function daemonFetch<T>(
-  endpointPath: string,
-  init?: RequestInit,
-): Promise<T> {
+/** 将守护进程返回的相对 streamWsPath 解析为浏览器可直接握手的 ws:// 地址 */
+export function resolveGodotStreamWsUrl(status: GodotPreviewStatus): string | null {
+  if (status.streamWsUrl) return status.streamWsUrl;
+  if (!status.streamWsPath || typeof window === "undefined") return null;
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/api${status.streamWsPath}`;
+}
+
+async function daemonFetch<T>(endpointPath: string, init?: RequestInit): Promise<T> {
   const { baseUrl, token } = getRuntimeConnection();
   const headers = new Headers(init?.headers);
   headers.set("Authorization", `Bearer ${token}`);
@@ -63,7 +80,10 @@ async function daemonFetch<T>(
   });
 
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { error?: string; message?: string } | null;
+    const body = (await response.json().catch(() => null)) as {
+      error?: string;
+      message?: string;
+    } | null;
     throw new Error(body?.error || body?.message || `请求失败 (${response.status})`);
   }
 
@@ -101,6 +121,124 @@ export const studioApi = {
     daemonFetch<{ readonly servers: readonly ExternalMcpServerStatus[] }>(
       `/mcp-servers/${encodeURIComponent(serverId)}`,
       { method: "DELETE" },
+    ),
+
+  getGodotEngineSettings: () => daemonFetch<GodotEngineSettingsStatus>("/engines/godot"),
+
+  updateGodotEngineSettings: (configuredPath: string | null) =>
+    daemonFetch<GodotEngineSettingsStatus>("/engines/godot", {
+      method: "PUT",
+      body: JSON.stringify({ configuredPath }),
+    }),
+
+  getGodotStatus: (projectId: string) =>
+    daemonFetch<GodotPreviewStatus>(`/projects/${encodeURIComponent(projectId)}/godot/status`),
+
+  listGodotProjects: (projectId: string) =>
+    daemonFetch<{ readonly projects: readonly GodotProjectCandidate[] }>(
+      `/projects/${encodeURIComponent(projectId)}/godot/projects`,
+    ),
+
+  initGodotProject: (projectId: string) =>
+    daemonFetch<GodotProjectCandidate>(`/projects/${encodeURIComponent(projectId)}/godot/init`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  startGodotPreview: (
+    projectId: string,
+    payload: {
+      readonly projectRoot?: string;
+      readonly scenePath?: string;
+      readonly bounds?: GodotPreviewBounds;
+      readonly mode?: GodotPreviewMode;
+      readonly detached?: boolean;
+      readonly locale?: string;
+    } = {},
+  ) =>
+    daemonFetch<GodotPreviewStatus>(`/projects/${encodeURIComponent(projectId)}/godot/run`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  stopGodotPreview: (projectId: string) =>
+    daemonFetch<GodotPreviewStatus>(`/projects/${encodeURIComponent(projectId)}/godot/stop`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  runGodotSmokeCheck: (projectId: string, frames = 60) =>
+    daemonFetch<GodotHeadlessSmokeResult>(
+      `/projects/${encodeURIComponent(projectId)}/godot/smoke-check`,
+      {
+        method: "POST",
+        body: JSON.stringify({ frames }),
+      },
+    ),
+
+  getGodotDiagnostics: (projectId: string, limit = 100) =>
+    daemonFetch<{ readonly entries: readonly GodotDiagnosticEntry[] }>(
+      `/projects/${encodeURIComponent(projectId)}/godot/diagnostics?limit=${limit}`,
+    ),
+
+  openExternalGodotEditor: (
+    projectId: string,
+    payload: { readonly scenePath?: string; readonly scriptPath?: string } = {},
+  ) =>
+    daemonFetch<{ readonly mode: "focused-existing" | "spawned-new" }>(
+      `/projects/${encodeURIComponent(projectId)}/godot/open-editor`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  captureGodotStillDataUrl: async (projectId: string): Promise<string | null> => {
+    const { baseUrl, token } = getRuntimeConnection();
+    const res = await fetch(
+      `${baseUrl}/projects/${encodeURIComponent(projectId)}/godot/capture-jpeg`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
+    if (!res.ok || res.status === 204) return null;
+    const blob = await res.blob();
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : "");
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  },
+
+  getWebPreviewStatus: (projectId: string) =>
+    daemonFetch<WebPreviewStatus>(`/projects/${encodeURIComponent(projectId)}/web-preview/status`),
+
+  startWebPreview: (projectId: string, payload: StartWebPreviewRequest = {}) =>
+    daemonFetch<WebPreviewStatus>(`/projects/${encodeURIComponent(projectId)}/web-preview/start`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  stopWebPreview: (projectId: string) =>
+    daemonFetch<WebPreviewStatus>(`/projects/${encodeURIComponent(projectId)}/web-preview/stop`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  reloadWebPreview: (projectId: string) =>
+    daemonFetch<WebPreviewStatus>(`/projects/${encodeURIComponent(projectId)}/web-preview/reload`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  runWebPlaytest: (projectId: string, steps: readonly WebPlaytestStep[]) =>
+    daemonFetch<WebPlaytestResult>(
+      `/projects/${encodeURIComponent(projectId)}/web-preview/playtest`,
+      {
+        method: "POST",
+        body: JSON.stringify({ steps }),
+      },
     ),
 
   listProviders: () =>
@@ -222,7 +360,6 @@ export const studioApi = {
       },
     ),
 
-  /** 订阅实时 SSE 事件流（支持断线后基于 lastEventId 自动续传） */
   subscribeEvents(onEvent: (evt: RuntimeSseEvent) => void): () => void {
     const { baseUrl, token } = getRuntimeConnection();
     const url = `${baseUrl}/events?token=${encodeURIComponent(token)}`;
@@ -233,7 +370,7 @@ export const studioApi = {
         const parsed = JSON.parse(msg.data) as RuntimeSseEvent;
         onEvent(parsed);
       } catch {
-        // 忽略心跳注释或非标准帧
+        // 忽略心跳帧
       }
     };
 

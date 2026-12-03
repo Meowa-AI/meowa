@@ -13,6 +13,7 @@ import {
 import type { ProjectState, WorkspaceFileNode } from "../../shared/contracts.js";
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
+import { LivePreviewPanel } from "./LivePreviewPanel.js";
 
 export type WorkbenchTabId = "canvas" | "preview" | "code";
 
@@ -27,7 +28,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
   const { project, workspaceRevision, maximized, onToggleMaximize } = props;
   const { dict } = useStudioPreferences();
 
-  const [activeTab, setActiveTab] = useState<WorkbenchTabId>("code");
+  const [activeTab, setActiveTab] = useState<WorkbenchTabId>("preview");
   const [tree, setTree] = useState<readonly WorkspaceFileNode[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<string>("");
@@ -136,8 +137,16 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
         </div>
       </header>
 
-      {/* 工作台主体内容区 */}
-      <div className="flex-1 overflow-hidden">
+      {/* 工作台主体内容区（保持 LivePreviewPanel 常驻挂载，切换页签时不中断运行中的游戏预览进程） */}
+      <div className="relative flex-1 overflow-hidden">
+        <div className={activeTab === "preview" ? "h-full w-full" : "hidden"}>
+          <LivePreviewPanel
+            project={project}
+            visible={activeTab === "preview"}
+            workspaceRevision={workspaceRevision}
+          />
+        </div>
+
         {activeTab === "code" ? (
           <div className="flex h-full">
             <aside
@@ -201,18 +210,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
               {dict.workbench.canvasReadyDesc}
             </p>
           </div>
-        ) : (
-          <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-            <Gamepad2 className="h-8 w-8" style={{ color: "var(--ui-text-muted)" }} />
-            <h3 className="mt-3 text-sm font-semibold">{dict.workbench.previewReadyTitle}</h3>
-            <p
-              className="mt-1.5 max-w-md text-xs leading-relaxed"
-              style={{ color: "var(--ui-text-secondary)" }}
-            >
-              {dict.workbench.previewReadyDesc}
-            </p>
-          </div>
-        )}
+        ) : null}
       </div>
     </section>
   );

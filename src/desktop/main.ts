@@ -1,13 +1,25 @@
-// Electron 主进程入口：管理主窗口生命周期、顶层 Frame 权限校验、加密凭证库与本地守护进程监督
+// Electron 主进程入口：管理主窗口生命周期、顶层 Frame 权限校验、加密凭证库、Godot 原生 HWND 宿主与本地守护进程监督
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, screen, shell, type IpcMainEvent, type IpcMainInvokeEvent } from "electron";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  screen,
+  shell,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent,
+} from "electron";
 import {
   APP_DISPLAY_NAME,
   DEFAULT_RENDERER_PORT,
   DESKTOP_IPC_CHANNELS,
 } from "../shared/brand.js";
+import type { GodotNativeWindowLayout } from "../shared/godot.js";
 import { DaemonSupervisor } from "./daemon-supervisor.js";
+import { GodotNativeWindowHost } from "./godot-window-host.js";
+import { handleStudioWindowOpen } from "./meowa-game-sign-in.js";
 import { DesktopSafeCredentialVault } from "./safe-credentials.js";
 
 const desktopDir = path.dirname(fileURLToPath(import.meta.url));
@@ -18,6 +30,8 @@ const devRendererOrigin = `http://127.0.0.1:${DEFAULT_RENDERER_PORT}`;
 let mainWindow: BrowserWindow | null = null;
 let supervisor: DaemonSupervisor | null = null;
 let vault: DesktopSafeCredentialVault | null = null;
+let godotWindowHost: GodotNativeWindowHost | null = null;
+let gameKeyboardLocked = false;
 
 /** 严格校验 IPC 消息发送方必须为主窗口的顶层主 Frame，拒绝任何内嵌子 Frame 调用特权接口 */
 function assertTrustedMainFrame(event: IpcMainEvent | IpcMainInvokeEvent): void {
@@ -34,7 +48,13 @@ function registerIpcHandlers(): void {
     try {
       assertTrustedMainFrame(event);
       const state = supervisor?.getState();
-      event.returnValue = state ? { url: state.url, token: state.token } : null;
+      event.returnValue = state
+        ? {
+            url: state.url,
+            token: state.token,
+            godotHwndSupported: Boolean(godotWindowHost?.supported),
+          }
+        : null;
     } catch {
       event.returnValue = null;
     }
@@ -48,6 +68,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(DESKTOP_IPC_CHANNELS.restartRuntime, async (event) => {
     assertTrustedMainFrame(event);
     if (!supervisor) throw new Error("守护进程监督器尚未初始化");
+    godotWindowHost?.disposeAllSlots();
     return supervisor.start();
   });
 
@@ -61,10 +82,78 @@ function registerIpcHandlers(): void {
     return result.filePaths[0] ?? null;
   });
 
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.pickExecutable, async (event) => {
+    assertTrustedMainFrame(event);
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      properties: ["openFile"],
+      ...(process.platform === "win32"
+        ? { filters: [{ name: "Executable", extensions: ["exe", "cmd", "bat"] }] }
+        : {}),
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return result.filePaths[0] ?? null;
+  });
+
   ipcMain.handle(DESKTOP_IPC_CHANNELS.openExternalPath, async (event, targetPath: string) => {
     assertTrustedMainFrame(event);
     if (typeof targetPath === "string" && targetPath.trim()) {
       await shell.openPath(path.resolve(targetPath));
+    }
+  });
+
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.openExternalUrl, async (event, url: string) => {
+    assertTrustedMainFrame(event);
+    if (typeof url === "string" && /^https?:\/\//iu.test(url.trim())) {
+      await shell.openExternal(url.trim());
+    }
+  });
+
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.setGameKeyboardLock, (event, locked: boolean) => {
+    assertTrustedMainFrame(event);
+    gameKeyboardLocked = Boolean(locked);
+  });
+
+  ipcMain.handle(
+    DESKTOP_IPC_CHANNELS.godotAttach,
+    async (
+      event,
+      projectId: string,
+      attachment: string,
+      target: { pid: number; windowHandle?: number | null },
+      layout: GodotNativeWindowLayout,
+    ) => {
+      assertTrustedMainFrame(event);
+      if (!mainWindow || !godotWindowHost) return false;
+      return godotWindowHost.attach(projectId, attachment, mainWindow, target, layout);
+    },
+  );
+
+  ipcMain.handle(
+    DESKTOP_IPC_CHANNELS.godotLayout,
+    async (event, projectId: string, attachment: string, layout: GodotNativeWindowLayout) => {
+      assertTrustedMainFrame(event);
+      await godotWindowHost?.layout(projectId, attachment, layout);
+    },
+  );
+
+  ipcMain.handle(
+    DESKTOP_IPC_CHANNELS.godotDetach,
+    async (event, projectId: string, attachment: string) => {
+      assertTrustedMainFrame(event);
+      await godotWindowHost?.detach(projectId, attachment);
+    },
+  );
+
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.godotFocusChild, async (event, projectId: string) => {
+    assertTrustedMainFrame(event);
+    await godotWindowHost?.focusChild(projectId);
+  });
+
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.godotFocusHost, async (event) => {
+    assertTrustedMainFrame(event);
+    if (mainWindow) {
+      await godotWindowHost?.focusParent(mainWindow);
     }
   });
 
@@ -108,13 +197,28 @@ async function createStudioWindow(): Promise<BrowserWindow> {
     },
   });
 
-  // 拦截意外的外部链接跳转，交由系统默认浏览器安全打开
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("https://") || url.startsWith("http://")) {
-      void shell.openExternal(url);
+  // 游戏视口独占键盘期间拦截 Electron 默认菜单快捷键（如 Ctrl+R / Ctrl+W 误杀工作台）
+  win.webContents.on("before-input-event", (event, input) => {
+    if (!gameKeyboardLocked) return;
+    const mod = input.control || input.meta;
+    if (mod && (input.code === "KeyR" || input.code === "KeyW" || input.code === "F5")) {
+      event.preventDefault();
     }
-    return { action: "deny" };
   });
+
+  win.webContents.setWindowOpenHandler(({ url, frameName }) =>
+    handleStudioWindowOpen({ url, frameName }),
+  );
+
+  const syncNativeWindow = () => {
+    godotWindowHost?.synchronize();
+  };
+  win.on("move", syncNativeWindow);
+  win.on("resize", syncNativeWindow);
+  win.on("minimize", syncNativeWindow);
+  win.on("restore", syncNativeWindow);
+  win.on("show", syncNativeWindow);
+  win.on("hide", syncNativeWindow);
 
   mainWindow = win;
 
@@ -125,6 +229,7 @@ async function createStudioWindow(): Promise<BrowserWindow> {
   }
 
   win.on("closed", () => {
+    godotWindowHost?.disposeAllSlots();
     if (mainWindow === win) {
       mainWindow = null;
     }
@@ -145,6 +250,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", (event) => {
+  godotWindowHost?.shutdown();
   if (supervisor && supervisor.getState().status === "ready") {
     event.preventDefault();
     const currentSupervisor = supervisor;
@@ -158,6 +264,7 @@ app.on("before-quit", (event) => {
 void app.whenReady().then(async () => {
   const userDataDir = app.getPath("userData");
   vault = new DesktopSafeCredentialVault(userDataDir);
+  godotWindowHost = new GodotNativeWindowHost();
   supervisor = new DaemonSupervisor({
     daemonEntryJs: path.join(desktopDir, "..", "daemon", "server.js"),
     dataDirectory: path.join(userDataDir, "studio-data"),

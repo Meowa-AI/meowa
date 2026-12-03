@@ -1,6 +1,6 @@
 // 统一设置中心弹窗：涵盖四大本地 BYOS 编程 Agent、BYOK 模型网关以及外部标准 MCP 连接配置
 import React, { useEffect, useState } from "react";
-import { Cpu, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { Cpu, Gamepad2, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import type {
   AgentRuntimeStatus,
   ExternalMcpServerStatus,
@@ -9,10 +9,11 @@ import type {
   ModelProviderSummary,
   SaveCustomProviderRequest,
 } from "../../shared/contracts.js";
+import type { GodotEngineSettingsStatus } from "../../shared/godot.js";
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
 
-type SettingsTab = "agents" | "providers" | "mcp";
+type SettingsTab = "agents" | "providers" | "mcp" | "engines";
 
 interface ProviderSettingsModalProps {
   readonly open: boolean;
@@ -50,10 +51,18 @@ export function ProviderSettingsModal(
   const [mcpCmdOrUrl, setMcpCmdOrUrl] = useState("");
   const [mcpArgs, setMcpArgs] = useState("");
 
+  // Godot 引擎路径状态
+  const [godotSettings, setGodotSettings] = useState<GodotEngineSettingsStatus | null>(null);
+  const [godotPathInput, setGodotPathInput] = useState("");
+
   useEffect(() => {
     if (!open) return;
-    void Promise.all([studioApi.listAgentRuntimes(false), studioApi.listMcpServers()])
-      .then(([rtRes, mcpRes]) => {
+    void Promise.all([
+      studioApi.listAgentRuntimes(false),
+      studioApi.listMcpServers(),
+      studioApi.getGodotEngineSettings(),
+    ])
+      .then(([rtRes, mcpRes, gRes]) => {
         setRuntimes(rtRes.runtimes);
         const drafts: Record<string, string> = {};
         for (const r of rtRes.runtimes) {
@@ -61,6 +70,8 @@ export function ProviderSettingsModal(
         }
         setPathDrafts(drafts);
         setMcpServers(mcpRes.servers);
+        setGodotSettings(gRes);
+        setGodotPathInput(gRes.configuredPath ?? "");
       })
       .catch(() => undefined);
   }, [open]);
@@ -263,6 +274,12 @@ export function ProviderSettingsModal(
             onClick={() => setTab("mcp")}
             icon={<Plug className="h-3.5 w-3.5" />}
             label={dict.providers.tabMcp}
+          />
+          <ModalTabBtn
+            active={tab === "engines"}
+            onClick={() => setTab("engines")}
+            icon={<Gamepad2 className="h-3.5 w-3.5" />}
+            label={dict.providers.tabEngines}
           />
         </div>
 
@@ -571,7 +588,7 @@ export function ProviderSettingsModal(
                 </div>
               </section>
             </div>
-          ) : (
+          ) : tab === "mcp" ? (
             <div className="space-y-4">
               <form
                 onSubmit={handleAddMcp}
@@ -687,6 +704,98 @@ export function ProviderSettingsModal(
                     </button>
                   </div>
                 ))}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div
+                className="space-y-3 rounded-md border p-4"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-border)",
+                }}
+              >
+                <div className="text-xs font-semibold">{dict.providers.godotSectionTitle}</div>
+                <div className="text-xs" style={{ color: "var(--ui-text-secondary)" }}>
+                  <span>{dict.providers.godotDetectedPathLabel}</span>
+                  <span className="font-mono">
+                    {godotSettings?.resolvedPath ?? dict.providers.notFoundLabel}
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={godotPathInput}
+                    onChange={(e) => setGodotPathInput(e.target.value)}
+                    placeholder={dict.providers.godotPathPlaceholder}
+                    className="flex-1 rounded border px-2.5 py-1.5 font-mono text-xs"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  />
+                  {window.meowaDesktop?.pickExecutable ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void window.meowaDesktop?.pickExecutable().then((picked) => {
+                          if (picked) setGodotPathInput(picked);
+                        });
+                      }}
+                      className="rounded border px-3 py-1.5 text-xs"
+                      style={{
+                        borderColor: "var(--ui-border-strong)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    >
+                      {dict.providers.browseBtn}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={busyId === "__godot__"}
+                    onClick={() => {
+                      setBusyId("__godot__");
+                      setErrorMsg(null);
+                      void studioApi
+                        .updateGodotEngineSettings(godotPathInput.trim() || null)
+                        .then((next) => {
+                          setGodotSettings(next);
+                          setGodotPathInput(next.configuredPath ?? "");
+                        })
+                        .catch((err) => {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        })
+                        .finally(() => setBusyId(null));
+                    }}
+                    className="rounded px-3 py-1.5 text-xs font-medium"
+                    style={{
+                      backgroundColor: "var(--ui-accent)",
+                      color: "var(--ui-accent-fg)",
+                    }}
+                  >
+                    {dict.providers.savePathBtn}
+                  </button>
+                  {godotSettings?.configuredPath ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void studioApi.updateGodotEngineSettings(null).then((next) => {
+                          setGodotSettings(next);
+                          setGodotPathInput("");
+                        });
+                      }}
+                      className="rounded border px-3 py-1.5 text-xs"
+                      style={{
+                        borderColor: "var(--ui-border-strong)",
+                        color: "var(--ui-text-secondary)",
+                      }}
+                    >
+                      {dict.providers.godotClearOverrideBtn}
+                    </button>
+                  ) : null}
+                </div>
               </div>
             </div>
           )}

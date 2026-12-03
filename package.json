@@ -12,8 +12,9 @@
   ],
   "scripts": {
     "build": "bun run build:host && bun run build:renderer",
-    "build:host": "bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json",
+    "build:host": "node scripts/build-win32-host.mjs && bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json",
     "build:renderer": "bun --bun node_modules/vite/bin/vite.js build",
+    "ensure:godot": "node scripts/ensure-bundled-godot.mjs",
     "dev": "bun --bun node_modules/concurrently/dist/bin/index.js --kill-others --names daemon,renderer --prefix-colors cyan,green \"bun run dev:daemon\" \"bun run dev:renderer\"",
     "dev:daemon": "node --conditions=meowa-source --import tsx --watch src/daemon/server.ts --dev",
     "dev:renderer": "bun --bun node_modules/vite/bin/vite.js --host 127.0.0.1 --port 43220",

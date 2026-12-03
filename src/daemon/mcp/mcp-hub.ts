@@ -28,6 +28,8 @@ export interface ProjectToolContribution {
   readonly readOnlySafe: boolean;
 }
 
+export type RegisteredMeowaTool = ProjectToolContribution;
+
 export type ProjectToolProvider = (
   project: ProjectState,
 ) => Promise<readonly ProjectToolContribution[]> | readonly ProjectToolContribution[];

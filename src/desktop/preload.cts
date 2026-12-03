@@ -1,6 +1,7 @@
-// Electron 预加载隔离桥：仅向主窗口顶层 frame 暴露受控桌面宿主接口，严禁嵌入子页面或外部预览获取令牌
+// Electron 预加载隔离桥：仅向主窗口顶层 frame 暴露受控桌面宿主接口与 Godot 原生子窗口挂载桥
 import { contextBridge, ipcRenderer } from "electron";
 import { DESKTOP_IPC_CHANNELS } from "../shared/brand.js";
+import type { DesktopGodotWindowBridge, GodotNativeWindowLayout } from "../shared/godot.js";
 import type { SupervisedDaemonState } from "./daemon-supervisor.js";
 
 export interface MeowaDesktopBridge {
@@ -9,11 +10,15 @@ export interface MeowaDesktopBridge {
     readonly daemonUrl: string;
     readonly token: string;
   };
+  readonly godotWindow: DesktopGodotWindowBridge;
   getRuntimeState(): Promise<SupervisedDaemonState>;
   restartRuntime(): Promise<SupervisedDaemonState>;
   onRuntimeStateChanged(listener: (state: SupervisedDaemonState) => void): () => void;
   pickDirectory(): Promise<string | null>;
+  pickExecutable(): Promise<string | null>;
   openExternalPath(targetPath: string): Promise<void>;
+  openExternalUrl(url: string): Promise<void>;
+  setGameKeyboardLock(locked: boolean): Promise<void>;
   vault: {
     saveSecret(key: string, secret: string): Promise<void>;
     readSecret(key: string): Promise<string | null>;
@@ -25,11 +30,42 @@ if (process.isMainFrame) {
   const initialRuntime = ipcRenderer.sendSync(DESKTOP_IPC_CHANNELS.getRuntimeSync) as {
     url?: string;
     token?: string;
+    godotHwndSupported?: boolean;
   } | null;
 
   if (!initialRuntime?.url || !initialRuntime?.token) {
     throw new Error("无法从桌面主进程获取受保护的本地守护进程连接信息");
   }
+
+  const godotWindow: DesktopGodotWindowBridge = Object.freeze({
+    supported: Boolean(initialRuntime.godotHwndSupported),
+    attach: (
+      projectId: string,
+      attachment: string,
+      target: { readonly pid: number; readonly windowHandle?: number | null },
+      layout: GodotNativeWindowLayout,
+    ) =>
+      ipcRenderer.invoke(
+        DESKTOP_IPC_CHANNELS.godotAttach,
+        projectId,
+        attachment,
+        target,
+        layout,
+      ) as Promise<boolean>,
+    layout: (projectId: string, attachment: string, layout: GodotNativeWindowLayout) =>
+      ipcRenderer.invoke(
+        DESKTOP_IPC_CHANNELS.godotLayout,
+        projectId,
+        attachment,
+        layout,
+      ) as Promise<void>,
+    detach: (projectId: string, attachment: string) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.godotDetach, projectId, attachment) as Promise<void>,
+    focusChild: (projectId: string) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.godotFocusChild, projectId) as Promise<void>,
+    focusHost: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.godotFocusHost) as Promise<void>,
+  });
 
   const bridge: MeowaDesktopBridge = Object.freeze({
     platform: process.platform,
@@ -37,6 +73,7 @@ if (process.isMainFrame) {
       daemonUrl: initialRuntime.url,
       token: initialRuntime.token,
     }),
+    godotWindow,
     getRuntimeState: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.getRuntimeState) as Promise<SupervisedDaemonState>,
     restartRuntime: () =>
@@ -51,8 +88,14 @@ if (process.isMainFrame) {
     },
     pickDirectory: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.pickDirectory) as Promise<string | null>,
+    pickExecutable: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.pickExecutable) as Promise<string | null>,
     openExternalPath: (targetPath: string) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalPath, targetPath) as Promise<void>,
+    openExternalUrl: (url: string) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalUrl, url) as Promise<void>,
+    setGameKeyboardLock: (locked: boolean) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.setGameKeyboardLock, locked) as Promise<void>,
     vault: Object.freeze({
       saveSecret: (key: string, secret: string) =>
         ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.saveSecret, key, secret) as Promise<void>,
