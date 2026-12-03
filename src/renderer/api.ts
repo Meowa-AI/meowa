@@ -1,6 +1,12 @@
 // 前端与本地 Fastify 守护进程的强鉴权 HTTP + SSE 实时通信客户端
 // 自动兼容 Electron 桌面宿主注入令牌与纯浏览器 Vite /api 开发代理模式
 
+import type {
+  AgentRuntimeStatus,
+  ExternalMcpServerConfig,
+  ExternalMcpServerStatus,
+  UpdateAgentRuntimeRequest,
+} from "../shared/agent-runtimes.js";
 import { LOCAL_DEV_FALLBACK_TOKEN } from "../shared/brand.js";
 import type {
   AgentModelRef,
@@ -65,6 +71,38 @@ async function daemonFetch<T>(
 }
 
 export const studioApi = {
+  listAgentRuntimes: (rescan = false) =>
+    daemonFetch<{ readonly runtimes: readonly AgentRuntimeStatus[] }>(
+      `/agent-runtimes${rescan ? "?rescan=1" : ""}`,
+    ),
+
+  updateAgentRuntime: (runtimeId: string, patch: UpdateAgentRuntimeRequest) =>
+    daemonFetch<{
+      readonly runtime: AgentRuntimeStatus;
+      readonly runtimes: readonly AgentRuntimeStatus[];
+    }>(`/agent-runtimes/${encodeURIComponent(runtimeId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  listMcpServers: () =>
+    daemonFetch<{ readonly servers: readonly ExternalMcpServerStatus[] }>("/mcp-servers"),
+
+  saveMcpServer: (payload: Omit<ExternalMcpServerConfig, "id"> & { readonly id?: string }) =>
+    daemonFetch<{
+      readonly server: ExternalMcpServerStatus;
+      readonly servers: readonly ExternalMcpServerStatus[];
+    }>("/mcp-servers", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMcpServer: (serverId: string) =>
+    daemonFetch<{ readonly servers: readonly ExternalMcpServerStatus[] }>(
+      `/mcp-servers/${encodeURIComponent(serverId)}`,
+      { method: "DELETE" },
+    ),
+
   listProviders: () =>
     daemonFetch<{ readonly providers: readonly ModelProviderSummary[] }>("/providers"),
 

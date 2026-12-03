@@ -1,12 +1,18 @@
-// BYOK 模型服务商连接与自定义兼容 API 网关配置弹窗（普通紧凑对话框 + 暗色遮罩 + 三配色自适配）
-import React, { useState } from "react";
-import { KeyRound, Plus, Trash2, X } from "lucide-react";
+// 统一设置中心弹窗：涵盖四大本地 BYOS 编程 Agent、BYOK 模型网关以及外部标准 MCP 连接配置
+import React, { useEffect, useState } from "react";
+import { Cpu, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import type {
+  AgentRuntimeStatus,
+  ExternalMcpServerStatus,
+} from "../../shared/agent-runtimes.js";
 import type {
   ModelProviderSummary,
   SaveCustomProviderRequest,
 } from "../../shared/contracts.js";
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
+
+type SettingsTab = "agents" | "providers" | "mcp";
 
 interface ProviderSettingsModalProps {
   readonly open: boolean;
@@ -15,9 +21,16 @@ interface ProviderSettingsModalProps {
   readonly onUpdated: (nextProviders: readonly ModelProviderSummary[]) => void;
 }
 
-export function ProviderSettingsModal(props: ProviderSettingsModalProps): React.ReactElement | null {
+export function ProviderSettingsModal(
+  props: ProviderSettingsModalProps,
+): React.ReactElement | null {
   const { open, providers, onClose, onUpdated } = props;
   const { dict, theme } = useStudioPreferences();
+
+  const [tab, setTab] = useState<SettingsTab>("agents");
+  const [runtimes, setRuntimes] = useState<readonly AgentRuntimeStatus[]>([]);
+  const [pathDrafts, setPathDrafts] = useState<Record<string, string>>({});
+  const [mcpServers, setMcpServers] = useState<readonly ExternalMcpServerStatus[]>([]);
 
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -31,7 +44,112 @@ export function ProviderSettingsModal(props: ProviderSettingsModalProps): React.
   const [customApiKey, setCustomApiKey] = useState("");
   const [customModels, setCustomModels] = useState("");
 
+  // 外部 MCP 表单状态
+  const [mcpName, setMcpName] = useState("");
+  const [mcpTransport, setMcpTransport] = useState<"stdio" | "http">("stdio");
+  const [mcpCmdOrUrl, setMcpCmdOrUrl] = useState("");
+  const [mcpArgs, setMcpArgs] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    void Promise.all([studioApi.listAgentRuntimes(false), studioApi.listMcpServers()])
+      .then(([rtRes, mcpRes]) => {
+        setRuntimes(rtRes.runtimes);
+        const drafts: Record<string, string> = {};
+        for (const r of rtRes.runtimes) {
+          drafts[r.id] = r.manualPathOverride ?? "";
+        }
+        setPathDrafts(drafts);
+        setMcpServers(mcpRes.servers);
+      })
+      .catch(() => undefined);
+  }, [open]);
+
   if (!open) return null;
+
+  const handleRescanAgents = async () => {
+    setBusyId("__rescan__");
+    setErrorMsg(null);
+    try {
+      const res = await studioApi.listAgentRuntimes(true);
+      setRuntimes(res.runtimes);
+      onUpdated(providers);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleRuntime = async (rt: AgentRuntimeStatus, enabled: boolean) => {
+    setBusyId(rt.id);
+    setErrorMsg(null);
+    try {
+      const res = await studioApi.updateAgentRuntime(rt.id, { enabled });
+      setRuntimes(res.runtimes);
+      onUpdated(providers);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveManualPath = async (rtId: string) => {
+    setBusyId(rtId);
+    setErrorMsg(null);
+    try {
+      const val = pathDrafts[rtId]?.trim() || null;
+      const res = await studioApi.updateAgentRuntime(rtId, { manualPathOverride: val });
+      setRuntimes(res.runtimes);
+      onUpdated(providers);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleAddMcp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusyId("__mcp__");
+    setErrorMsg(null);
+    try {
+      const parsedArgs = mcpArgs
+        .split(/\s+/u)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await studioApi.saveMcpServer({
+        name: mcpName,
+        enabled: true,
+        transport: mcpTransport,
+        ...(mcpTransport === "stdio"
+          ? { command: mcpCmdOrUrl, args: parsedArgs }
+          : { url: mcpCmdOrUrl }),
+      });
+      setMcpName("");
+      setMcpCmdOrUrl("");
+      setMcpArgs("");
+      setMcpServers(res.servers);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteMcp = async (serverId: string) => {
+    setBusyId(serverId);
+    setErrorMsg(null);
+    try {
+      const res = await studioApi.deleteMcpServer(serverId);
+      setMcpServers(res.servers);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleConnectKey = async (providerId: string) => {
     const rawKey = keyInputs[providerId]?.trim();
@@ -98,22 +216,18 @@ export function ProviderSettingsModal(props: ProviderSettingsModalProps): React.
       aria-modal="true"
     >
       <div
-        className="flex max-h-[84vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border shadow-xl"
+        className="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border shadow-xl"
         style={{
           backgroundColor: "var(--ui-bg-surface)",
           borderColor: "var(--ui-border-strong)",
           color: "var(--ui-text-primary)",
         }}
       >
-        {/* 紧凑弹窗标题栏 */}
         <div
           className="flex items-center justify-between border-b px-5 py-3.5"
           style={{ borderColor: "var(--ui-border)" }}
         >
-          <div className="flex items-center gap-2 text-sm font-semibold">
-            <KeyRound className="h-4 w-4" />
-            <span>{dict.providers.modalTitle}</span>
-          </div>
+          <span className="text-sm font-semibold">{dict.providers.modalTitle}</span>
           <button
             type="button"
             onClick={onClose}
@@ -124,7 +238,35 @@ export function ProviderSettingsModal(props: ProviderSettingsModalProps): React.
           </button>
         </div>
 
-        <div className="flex-1 space-y-6 overflow-y-auto p-5">
+        {/* 顶部三标签页切换栏 */}
+        <div
+          className="flex items-center gap-1 border-b px-4 py-2"
+          style={{
+            backgroundColor: "var(--ui-bg-muted)",
+            borderColor: "var(--ui-border)",
+          }}
+        >
+          <ModalTabBtn
+            active={tab === "agents"}
+            onClick={() => setTab("agents")}
+            icon={<Cpu className="h-3.5 w-3.5" />}
+            label={dict.providers.tabAgents}
+          />
+          <ModalTabBtn
+            active={tab === "providers"}
+            onClick={() => setTab("providers")}
+            icon={<KeyRound className="h-3.5 w-3.5" />}
+            label={dict.providers.tabProviders}
+          />
+          <ModalTabBtn
+            active={tab === "mcp"}
+            onClick={() => setTab("mcp")}
+            icon={<Plug className="h-3.5 w-3.5" />}
+            label={dict.providers.tabMcp}
+          />
+        </div>
+
+        <div className="flex-1 space-y-5 overflow-y-auto p-5">
           {errorMsg ? (
             <div
               className="rounded border px-3 py-2 text-xs"
@@ -137,151 +279,81 @@ export function ProviderSettingsModal(props: ProviderSettingsModalProps): React.
             </div>
           ) : null}
 
-          {/* 自定义兼容网关新增表单 */}
-          <section className="space-y-3">
-            <h3 className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--ui-text-muted)" }}>
-              {dict.providers.customSection}
-            </h3>
-            <form
-              onSubmit={handleSaveCustom}
-              className="space-y-2.5 rounded-md border p-3.5"
-              style={{
-                backgroundColor: "var(--ui-bg-elevated)",
-                borderColor: "var(--ui-border)",
-              }}
-            >
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <input
-                  type="text"
-                  value={customName}
-                  onChange={(e) => setCustomName(e.target.value)}
-                  placeholder={dict.providers.customNamePlaceholder}
-                  className="rounded border px-2.5 py-1.5 text-xs outline-none"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-border)",
-                    color: "var(--ui-text-primary)",
-                  }}
-                />
-                <select
-                  value={customProtocol}
-                  onChange={(e) =>
-                    setCustomProtocol(e.target.value as SaveCustomProviderRequest["protocol"])
-                  }
-                  className="rounded border px-2.5 py-1.5 text-xs outline-none"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-border)",
-                    color: "var(--ui-text-primary)",
-                  }}
-                >
-                  <option value="openai-completions">{dict.providers.protocolOpenAIChat}</option>
-                  <option value="openai-responses">{dict.providers.protocolOpenAIResponses}</option>
-                  <option value="anthropic-messages">{dict.providers.protocolAnthropic}</option>
-                  <option value="google-generative-ai">{dict.providers.protocolGoogle}</option>
-                </select>
-              </div>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <input
-                  type="text"
-                  value={customBaseUrl}
-                  onChange={(e) => setCustomBaseUrl(e.target.value)}
-                  placeholder={dict.providers.customBaseUrlPlaceholder}
-                  className="rounded border px-2.5 py-1.5 text-xs outline-none"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-border)",
-                    color: "var(--ui-text-primary)",
-                  }}
-                />
-                <input
-                  type="password"
-                  value={customApiKey}
-                  onChange={(e) => setCustomApiKey(e.target.value)}
-                  placeholder={dict.providers.apiKeyPlaceholder}
-                  className="rounded border px-2.5 py-1.5 text-xs outline-none"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-border)",
-                    color: "var(--ui-text-primary)",
-                  }}
-                />
-              </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={customModels}
-                  onChange={(e) => setCustomModels(e.target.value)}
-                  placeholder={dict.providers.customModelsPlaceholder}
-                  className="flex-1 rounded border px-2.5 py-1.5 text-xs outline-none"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-border)",
-                    color: "var(--ui-text-primary)",
-                  }}
-                />
+          {tab === "agents" ? (
+            <div className="space-y-3">
+              <div className="flex justify-end">
                 <button
-                  type="submit"
-                  disabled={busyId === "__custom__"}
-                  className="inline-flex items-center gap-1 rounded px-3 py-1.5 text-xs font-medium"
+                  type="button"
+                  disabled={busyId === "__rescan__"}
+                  onClick={() => void handleRescanAgents()}
+                  className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium"
                   style={{
-                    backgroundColor: "var(--ui-accent)",
-                    color: "var(--ui-accent-fg)",
+                    borderColor: "var(--ui-border-strong)",
+                    color: "var(--ui-text-primary)",
                   }}
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>{dict.providers.saveCustomBtn}</span>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{dict.providers.rescanBtn}</span>
                 </button>
               </div>
-            </form>
-          </section>
 
-          {/* 已注册与内置服务商列表 */}
-          <section className="space-y-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--ui-text-muted)" }}>
-              {dict.providers.builtInSection}
-            </h3>
-            <div className="space-y-2">
-              {providers.map((prov) => (
+              {runtimes.map((rt) => (
                 <div
-                  key={prov.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2.5"
+                  key={rt.id}
+                  className="space-y-2.5 rounded-md border p-3.5"
                   style={{
                     backgroundColor: "var(--ui-bg-elevated)",
                     borderColor: "var(--ui-border)",
                   }}
                 >
-                  <div className="min-w-[160px]">
-                    <div className="flex items-center gap-2 text-xs font-medium">
-                      <span>{prov.name}</span>
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold">{rt.name}</span>
                       <span
                         className="rounded px-1.5 py-0.5 text-[11px]"
                         style={{
                           backgroundColor: "var(--ui-bg-surface)",
-                          color: prov.configured ? "var(--ui-success)" : "var(--ui-text-muted)",
+                          color: rt.detected ? "var(--ui-success)" : "var(--ui-text-muted)",
                         }}
                       >
-                        {prov.configured
-                          ? dict.providers.configuredTag
-                          : dict.providers.unconfiguredTag}
+                        {rt.detected
+                          ? `${dict.providers.detectedLabel}${rt.version ? ` v${rt.version}` : ""}`
+                          : dict.providers.notFoundLabel}
                       </span>
                     </div>
-                    {prov.baseUrl ? (
-                      <div className="mt-0.5 text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
-                        {prov.baseUrl}
-                      </div>
-                    ) : null}
+
+                    <label className="flex cursor-pointer items-center gap-1.5 text-xs">
+                      <input
+                        type="checkbox"
+                        checked={rt.enabled}
+                        disabled={busyId === rt.id}
+                        onChange={(e) => void handleToggleRuntime(rt, e.target.checked)}
+                      />
+                      <span>{dict.providers.enableToggle}</span>
+                    </label>
                   </div>
 
-                  <div className="flex flex-1 items-center justify-end gap-2">
+                  {rt.binaryPath ? (
+                    <div className="truncate font-mono text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+                      {rt.binaryPath}
+                    </div>
+                  ) : null}
+
+                  {rt.diagnosticMessage ? (
+                    <div className="text-[11px]" style={{ color: "var(--ui-warning)" }}>
+                      {rt.diagnosticMessage}
+                    </div>
+                  ) : null}
+
+                  <div className="flex gap-2">
                     <input
-                      type="password"
-                      value={keyInputs[prov.id] ?? ""}
+                      type="text"
+                      value={pathDrafts[rt.id] ?? ""}
                       onChange={(e) =>
-                        setKeyInputs((prev) => ({ ...prev, [prov.id]: e.target.value }))
+                        setPathDrafts((prev) => ({ ...prev, [rt.id]: e.target.value }))
                       }
-                      placeholder={dict.providers.apiKeyPlaceholder}
-                      className="w-48 rounded border px-2 py-1 text-xs outline-none"
+                      placeholder={dict.providers.manualPathPlaceholder}
+                      className="flex-1 rounded border px-2.5 py-1 font-mono text-xs outline-none"
                       style={{
                         backgroundColor: "var(--ui-bg-surface)",
                         borderColor: "var(--ui-border)",
@@ -290,38 +362,358 @@ export function ProviderSettingsModal(props: ProviderSettingsModalProps): React.
                     />
                     <button
                       type="button"
-                      disabled={busyId === prov.id || !(keyInputs[prov.id]?.trim())}
-                      onClick={() => void handleConnectKey(prov.id)}
-                      className="rounded px-2.5 py-1 text-xs font-medium disabled:opacity-50"
+                      disabled={busyId === rt.id}
+                      onClick={() => void handleSaveManualPath(rt.id)}
+                      className="rounded border px-2.5 py-1 text-xs font-medium"
+                      style={{
+                        borderColor: "var(--ui-border-strong)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    >
+                      {dict.providers.savePathBtn}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : tab === "providers" ? (
+            <div className="space-y-6">
+              <section className="space-y-3">
+                <h3
+                  className="text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--ui-text-muted)" }}
+                >
+                  {dict.providers.customSection}
+                </h3>
+                <form
+                  onSubmit={handleSaveCustom}
+                  className="space-y-2.5 rounded-md border p-3.5"
+                  style={{
+                    backgroundColor: "var(--ui-bg-elevated)",
+                    borderColor: "var(--ui-border)",
+                  }}
+                >
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={customName}
+                      onChange={(e) => setCustomName(e.target.value)}
+                      placeholder={dict.providers.customNamePlaceholder}
+                      className="rounded border px-2.5 py-1.5 text-xs outline-none"
+                      style={{
+                        backgroundColor: "var(--ui-bg-surface)",
+                        borderColor: "var(--ui-border)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    />
+                    <select
+                      value={customProtocol}
+                      onChange={(e) =>
+                        setCustomProtocol(
+                          e.target.value as SaveCustomProviderRequest["protocol"],
+                        )
+                      }
+                      className="rounded border px-2.5 py-1.5 text-xs outline-none"
+                      style={{
+                        backgroundColor: "var(--ui-bg-surface)",
+                        borderColor: "var(--ui-border)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    >
+                      <option value="openai-completions">{dict.providers.protocolOpenAIChat}</option>
+                      <option value="openai-responses">{dict.providers.protocolOpenAIResponses}</option>
+                      <option value="anthropic-messages">{dict.providers.protocolAnthropic}</option>
+                      <option value="google-generative-ai">{dict.providers.protocolGoogle}</option>
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={customBaseUrl}
+                      onChange={(e) => setCustomBaseUrl(e.target.value)}
+                      placeholder={dict.providers.customBaseUrlPlaceholder}
+                      className="rounded border px-2.5 py-1.5 text-xs outline-none"
+                      style={{
+                        backgroundColor: "var(--ui-bg-surface)",
+                        borderColor: "var(--ui-border)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    />
+                    <input
+                      type="password"
+                      value={customApiKey}
+                      onChange={(e) => setCustomApiKey(e.target.value)}
+                      placeholder={dict.providers.apiKeyPlaceholder}
+                      className="rounded border px-2.5 py-1.5 text-xs outline-none"
+                      style={{
+                        backgroundColor: "var(--ui-bg-surface)",
+                        borderColor: "var(--ui-border)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={customModels}
+                      onChange={(e) => setCustomModels(e.target.value)}
+                      placeholder={dict.providers.customModelsPlaceholder}
+                      className="flex-1 rounded border px-2.5 py-1.5 text-xs outline-none"
+                      style={{
+                        backgroundColor: "var(--ui-bg-surface)",
+                        borderColor: "var(--ui-border)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      disabled={busyId === "__custom__"}
+                      className="inline-flex items-center gap-1 rounded px-3 py-1.5 text-xs font-medium"
                       style={{
                         backgroundColor: "var(--ui-accent)",
                         color: "var(--ui-accent-fg)",
                       }}
                     >
-                      {dict.providers.connectBtn}
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{dict.providers.saveCustomBtn}</span>
                     </button>
-                    {prov.configured ? (
-                      <button
-                        type="button"
-                        disabled={busyId === prov.id}
-                        onClick={() => void handleDisconnect(prov.id)}
-                        className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs"
-                        style={{
-                          borderColor: "var(--ui-border-strong)",
-                          color: "var(--ui-danger)",
-                        }}
-                        title={dict.providers.disconnectBtn}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    ) : null}
                   </div>
+                </form>
+              </section>
+
+              <section className="space-y-2.5">
+                <h3
+                  className="text-xs font-semibold uppercase tracking-wider"
+                  style={{ color: "var(--ui-text-muted)" }}
+                >
+                  {dict.providers.builtInSection}
+                </h3>
+                <div className="space-y-2">
+                  {providers.map((prov) => (
+                    <div
+                      key={prov.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2.5"
+                      style={{
+                        backgroundColor: "var(--ui-bg-elevated)",
+                        borderColor: "var(--ui-border)",
+                      }}
+                    >
+                      <div className="min-w-[160px]">
+                        <div className="flex items-center gap-2 text-xs font-medium">
+                          <span>{prov.name}</span>
+                          <span
+                            className="rounded px-1.5 py-0.5 text-[11px]"
+                            style={{
+                              backgroundColor: "var(--ui-bg-surface)",
+                              color: prov.configured ? "var(--ui-success)" : "var(--ui-text-muted)",
+                            }}
+                          >
+                            {prov.configured
+                              ? dict.providers.configuredTag
+                              : dict.providers.unconfiguredTag}
+                          </span>
+                        </div>
+                        {prov.baseUrl ? (
+                          <div
+                            className="mt-0.5 text-[11px]"
+                            style={{ color: "var(--ui-text-muted)" }}
+                          >
+                            {prov.baseUrl}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div className="flex flex-1 items-center justify-end gap-2">
+                        <input
+                          type="password"
+                          value={keyInputs[prov.id] ?? ""}
+                          onChange={(e) =>
+                            setKeyInputs((prev) => ({ ...prev, [prov.id]: e.target.value }))
+                          }
+                          placeholder={dict.providers.apiKeyPlaceholder}
+                          className="w-48 rounded border px-2 py-1 text-xs outline-none"
+                          style={{
+                            backgroundColor: "var(--ui-bg-surface)",
+                            borderColor: "var(--ui-border)",
+                            color: "var(--ui-text-primary)",
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={busyId === prov.id || !(keyInputs[prov.id]?.trim())}
+                          onClick={() => void handleConnectKey(prov.id)}
+                          className="rounded px-2.5 py-1 text-xs font-medium disabled:opacity-50"
+                          style={{
+                            backgroundColor: "var(--ui-accent)",
+                            color: "var(--ui-accent-fg)",
+                          }}
+                        >
+                          {dict.providers.connectBtn}
+                        </button>
+                        {prov.configured ? (
+                          <button
+                            type="button"
+                            disabled={busyId === prov.id}
+                            onClick={() => void handleDisconnect(prov.id)}
+                            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs"
+                            style={{
+                              borderColor: "var(--ui-border-strong)",
+                              color: "var(--ui-danger)",
+                            }}
+                            title={dict.providers.disconnectBtn}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              </section>
             </div>
-          </section>
+          ) : (
+            <div className="space-y-4">
+              <form
+                onSubmit={handleAddMcp}
+                className="space-y-2.5 rounded-md border p-3.5"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-border)",
+                }}
+              >
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <input
+                    type="text"
+                    value={mcpName}
+                    onChange={(e) => setMcpName(e.target.value)}
+                    placeholder={dict.providers.mcpNamePlaceholder}
+                    className="rounded border px-2.5 py-1.5 text-xs outline-none"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  />
+                  <select
+                    value={mcpTransport}
+                    onChange={(e) => setMcpTransport(e.target.value as "stdio" | "http")}
+                    className="rounded border px-2.5 py-1.5 text-xs outline-none"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  >
+                    <option value="stdio">stdio</option>
+                    <option value="http">Streamable HTTP</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={mcpCmdOrUrl}
+                    onChange={(e) => setMcpCmdOrUrl(e.target.value)}
+                    placeholder={dict.providers.mcpCmdOrUrlPlaceholder}
+                    className="rounded border px-2.5 py-1.5 font-mono text-xs outline-none"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={mcpArgs}
+                    disabled={mcpTransport !== "stdio"}
+                    onChange={(e) => setMcpArgs(e.target.value)}
+                    placeholder={dict.providers.mcpArgsPlaceholder}
+                    className="flex-1 rounded border px-2.5 py-1.5 font-mono text-xs outline-none disabled:opacity-40"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={busyId === "__mcp__"}
+                    className="inline-flex items-center gap-1 rounded px-3 py-1.5 text-xs font-medium"
+                    style={{
+                      backgroundColor: "var(--ui-accent)",
+                      color: "var(--ui-accent-fg)",
+                    }}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{dict.providers.addMcpBtn}</span>
+                  </button>
+                </div>
+              </form>
+
+              <div className="space-y-2">
+                {mcpServers.map((srv) => (
+                  <div
+                    key={srv.id}
+                    className="flex items-center justify-between rounded border px-3 py-2.5 text-xs"
+                    style={{
+                      backgroundColor: "var(--ui-bg-elevated)",
+                      borderColor: "var(--ui-border)",
+                    }}
+                  >
+                    <div>
+                      <div className="font-semibold">
+                        {srv.name} ({srv.transport}) · {srv.toolCount} tools
+                      </div>
+                      <div className="font-mono text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+                        {srv.transport === "stdio"
+                          ? `${srv.command} ${(srv.args ?? []).join(" ")}`
+                          : srv.url}
+                      </div>
+                      {srv.lastError ? (
+                        <div className="text-[11px]" style={{ color: "var(--ui-danger)" }}>
+                          {srv.lastError}
+                        </div>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteMcp(srv.id)}
+                      className="rounded border p-1.5"
+                      style={{
+                        borderColor: "var(--ui-border-strong)",
+                        color: "var(--ui-danger)",
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
+  );
+}
+
+function ModalTabBtn(props: {
+  readonly active: boolean;
+  readonly onClick: () => void;
+  readonly icon: React.ReactNode;
+  readonly label: string;
+}): React.ReactElement {
+  return (
+    <button
+      type="button"
+      onClick={props.onClick}
+      className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-colors"
+      style={{
+        backgroundColor: props.active ? "var(--ui-bg-surface)" : "transparent",
+        color: props.active ? "var(--ui-text-primary)" : "var(--ui-text-muted)",
+      }}
+    >
+      {props.icon}
+      <span>{props.label}</span>
+    </button>
   );
 }

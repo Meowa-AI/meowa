@@ -1,8 +1,11 @@
-// 模块化本地 Fastify 守护进程应用组装器（精简高内聚架构，严格控制在 ~280 行）
-// 集成全链路访问令牌、回环 Host 与 Origin 安全拦截（涵盖 HTTP、SSE 与 WebSocket Upgrade）
-
+// 模块化本地 Fastify 守护进程应用组装器（集成 BYOK、四大 BYOS CLI 运行时与统一本地 MCP 中心）
 import path from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
+import {
+  isAgentRuntimeId,
+  type ExternalMcpServerConfig,
+  type UpdateAgentRuntimeRequest,
+} from "../shared/agent-runtimes.js";
 import { APP_SLUG, DEFAULT_RENDERER_PORT } from "../shared/brand.js";
 import type {
   AgentModelRef,
@@ -13,9 +16,16 @@ import type {
   UndoTurnRequest,
 } from "../shared/contracts.js";
 import { RuntimeEventBus } from "../shared/events.js";
-import { type DaemonAuthPolicy, verifyIncomingRequestAuth } from "./access.js";
+import {
+  extractBearerToken,
+  isAllowedLoopbackHost,
+  verifyIncomingRequestAuth,
+  type DaemonAuthPolicy,
+} from "./access.js";
 import { ConversationService } from "./agent/conversation-service.js";
 import { ModelCatalogService } from "./agent/model-service.js";
+import { AgentRuntimeManager } from "./agent-runtimes/runtime-service.js";
+import { MeowaMcpHub } from "./mcp/mcp-hub.js";
 import { WorkspaceCheckpointStore } from "./workspace/checkpoints.js";
 import { ProjectRegistry } from "./workspace/projects.js";
 import { WorkspaceWriteCoordinator } from "./workspace/write-coordinator.js";
@@ -36,6 +46,8 @@ export interface MeowaDaemonApp {
   readonly checkpoints: WorkspaceCheckpointStore;
   readonly projects: ProjectRegistry;
   readonly models: ModelCatalogService;
+  readonly runtimes: AgentRuntimeManager;
+  readonly mcpHub: MeowaMcpHub;
   readonly conversations: ConversationService;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
@@ -69,25 +81,43 @@ export async function createMeowaDaemonApp(
   const checkpoints = new WorkspaceCheckpointStore(coordinator);
   const projects = new ProjectRegistry(options.dataDirectory);
   const models = new ModelCatalogService(options.dataDirectory, piAgentDir);
+  const runtimes = new AgentRuntimeManager(options.dataDirectory);
+  const mcpHub = new MeowaMcpHub(options.dataDirectory);
   const conversations = new ConversationService(
     projects,
     models,
+    runtimes,
+    mcpHub,
     checkpoints,
     events,
     piAgentDir,
   );
 
-  await projects.load();
-  await models.initialize();
+  await Promise.all([
+    projects.load(),
+    models.initialize(),
+    runtimes.load(),
+    mcpHub.load(),
+  ]);
 
   const fastify = Fastify({
     logger: options.logger ?? false,
     bodyLimit: 16 * 1024 * 1024,
   });
 
-  // 1. 统一拦截所有 HTTP 与 SSE 请求的 Host、Origin 与 Bearer Token
+  // 1. 统一安全门禁：
+  // - /mcp/session/:sessionId 使用每回合独立短生命周期租约票据鉴权（仅允许本机回环 Host 访问），绝不共享主访问令牌；
+  // - 其余全部管理接口校验主访问令牌 + Host + Origin。
   fastify.addHook("onRequest", async (request, reply) => {
-    const isSseRoute = request.url.startsWith("/events");
+    const urlPath = request.url.split("?")[0] ?? "/";
+    if (urlPath.startsWith("/mcp/session/")) {
+      if (!isAllowedLoopbackHost(request.headers.host, development)) {
+        return reply.code(403).send({ error: "Invalid loopback Host for MCP bridge" });
+      }
+      return;
+    }
+
+    const isSseRoute = urlPath === "/events";
     const check = verifyIncomingRequestAuth(request.raw, authPolicy, {
       allowQueryToken: isSseRoute,
     });
@@ -96,7 +126,7 @@ export async function createMeowaDaemonApp(
         error: check.reason ?? "Unauthorized",
       });
     }
-    // 为合法的渲染端 Origin 附加精确 CORS 响应头（绝不使用通配符 *）
+
     const origin = request.headers.origin;
     if (origin && authPolicy.allowedOrigins.has(origin)) {
       reply.header("Access-Control-Allow-Origin", origin);
@@ -109,7 +139,6 @@ export async function createMeowaDaemonApp(
     }
   });
 
-  // 2. 统一拦截底层 HTTP Server 的 WebSocket Upgrade 握手（修复三方评审指出的 Upgrade 漏鉴权漏洞）
   fastify.server.on("upgrade", (req, socket) => {
     const check = verifyIncomingRequestAuth(req, authPolicy, { allowQueryToken: true });
     if (!check.ok) {
@@ -118,14 +147,13 @@ export async function createMeowaDaemonApp(
     }
   });
 
-  // 3. 基础健康探针
+  // 2. 健康探针与实时事件流
   fastify.get("/health", async () => ({
     status: "ok",
     service: APP_SLUG,
     timestamp: Date.now(),
   }));
 
-  // 4. 实时事件流 SSE 端点（支持 after 游标断线补发）
   fastify.get<{ Querystring: { after?: string } }>("/events", async (request, reply) => {
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -168,7 +196,63 @@ export async function createMeowaDaemonApp(
     });
   });
 
-  // 5. 模型服务商与自定义兼容网关路由
+  // 3. 本地 BYOS CLI 专用隔离 MCP JSON-RPC 2.0 端点
+  fastify.post<{ Params: { sessionId: string } }>(
+    "/mcp/session/:sessionId",
+    async (request, reply) => {
+      const bearer = extractBearerToken(request.headers.authorization);
+      const outcome = await mcpHub.handleCliRpcRequest(
+        request.params.sessionId,
+        bearer,
+        request.body,
+      );
+      if (outcome.statusCode === 204) {
+        return reply.code(204).send();
+      }
+      return reply.code(outcome.statusCode).send(outcome.payload);
+    },
+  );
+
+  // 4. 四大本地 BYOS CLI 运行时与外部 MCP 服务器管理路由
+  fastify.get<{ Querystring: { rescan?: string } }>("/agent-runtimes", async (request) => ({
+    runtimes: await runtimes.listStatuses(request.query.rescan === "1"),
+  }));
+
+  fastify.patch<{ Params: { runtimeId: string }; Body: UpdateAgentRuntimeRequest }>(
+    "/agent-runtimes/:runtimeId",
+    async (request, reply) => {
+      if (!isAgentRuntimeId(request.params.runtimeId)) {
+        return reply.code(400).send({ error: "Unsupported agent runtime ID" });
+      }
+      const updated = await runtimes.updateRuntime(request.params.runtimeId, request.body);
+      return {
+        runtime: updated,
+        runtimes: await runtimes.listStatuses(false),
+      };
+    },
+  );
+
+  fastify.get("/mcp-servers", async () => ({
+    servers: mcpHub.listExternalServers(),
+  }));
+
+  fastify.post<{ Body: Omit<ExternalMcpServerConfig, "id"> & { id?: string } }>(
+    "/mcp-servers",
+    async (request) => {
+      const server = await mcpHub.saveExternalServer(request.body);
+      return { server, servers: mcpHub.listExternalServers() };
+    },
+  );
+
+  fastify.delete<{ Params: { serverId: string } }>(
+    "/mcp-servers/:serverId",
+    async (request) => {
+      await mcpHub.deleteExternalServer(request.params.serverId);
+      return { servers: mcpHub.listExternalServers() };
+    },
+  );
+
+  // 5. BYOK 模型服务商与合并模型目录路由（聚合内置/自定义 API 模型与已启用的本地 CLI 模型）
   fastify.get("/providers", async () => ({
     providers: await models.listProviders(),
   }));
@@ -194,12 +278,20 @@ export async function createMeowaDaemonApp(
     return { provider: saved, providers: await models.listProviders() };
   });
 
-  fastify.get("/models", async () => models.listAvailableModels());
+  fastify.get("/models", async () => {
+    const [piCatalog, cliModels] = await Promise.all([
+      models.listAvailableModels(),
+      runtimes.listEnabledModels(),
+    ]);
+    const combined = [...cliModels, ...piCatalog.models];
+    const defaultModel =
+      piCatalog.defaultModel ??
+      (combined[0] ? { provider: combined[0].provider, id: combined[0].id } : undefined);
+    return { models: combined, defaultModel };
+  });
 
-  // 6. 游戏项目管理与安全文件树路由
-  fastify.get("/projects", async () => ({
-    projects: projects.list(),
-  }));
+  // 6. 游戏工程、会话与安全 Undo 路由
+  fastify.get("/projects", async () => ({ projects: projects.list() }));
 
   fastify.post<{
     Body: { name?: string; workspacePath?: string; engineKind?: ProjectEngineKind };
@@ -222,7 +314,6 @@ export async function createMeowaDaemonApp(
       projects.readWorkspaceTextFile(request.params.projectId, request.query.path),
   );
 
-  // 7. 会话与流式对话路由
   fastify.get<{ Params: { projectId: string } }>(
     "/projects/:projectId/conversations",
     async (request) => ({
@@ -281,7 +372,6 @@ export async function createMeowaDaemonApp(
     }),
   );
 
-  // 8. 支持脏状态三方协商的安全 Checkpoint Undo 路由
   fastify.post<{
     Params: { projectId: string; conversationId: string };
     Body: UndoTurnRequest;
@@ -317,8 +407,14 @@ export async function createMeowaDaemonApp(
     checkpoints,
     projects,
     models,
+    runtimes,
+    mcpHub,
     conversations,
-    listen: async ({ host, port }) => fastify.listen({ host, port }),
+    listen: async ({ host, port }) => {
+      const bound = await fastify.listen({ host, port });
+      conversations.setDaemonLoopbackOrigin(bound);
+      return bound;
+    },
     close: async () => {
       await fastify.close();
     },

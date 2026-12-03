@@ -1,4 +1,4 @@
-// 对话会话生命周期、Pi Coding Agent 驱动、Plan 只读模式与每轮 Checkpoint 自动快照服务
+// 对话会话生命周期、Pi Coding Agent + 四大本地 BYOS CLI 统一驱动、Plan 只读模式与每轮 Checkpoint 自动快照服务
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -11,6 +11,7 @@ import {
   type AgentSessionEvent,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { isAgentRuntimeId, type AgentRuntimeId } from "../../shared/agent-runtimes.js";
 import { ENV_KEYS } from "../../shared/brand.js";
 import type {
   AgentModelRef,
@@ -22,6 +23,9 @@ import type {
   ThreadItem,
 } from "../../shared/contracts.js";
 import type { RuntimeEventBus } from "../../shared/events.js";
+import { runNativeCliTurn } from "../agent-runtimes/drivers.js";
+import type { AgentRuntimeManager } from "../agent-runtimes/runtime-service.js";
+import type { MeowaMcpHub } from "../mcp/mcp-hub.js";
 import type { WorkspaceCheckpointStore } from "../workspace/checkpoints.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
 import type { ModelCatalogService } from "./model-service.js";
@@ -39,6 +43,8 @@ interface StoredConversationRecord {
   title: string;
   model?: AgentModelRef;
   reasoningLevel: AgentReasoningLevel;
+  /** 按 CLI 运行时记录的外部原生会话续接 ID（用于 Claude --resume / Codex resume / ACP session/load） */
+  cliResumeIds?: Partial<Record<AgentRuntimeId, string>>;
   readonly createdAt: string;
   updatedAt: string;
   items: ThreadItem[];
@@ -48,15 +54,23 @@ export class ConversationService {
   readonly #piAgentDir: string;
   readonly #activeAbortControllers = new Map<string, AbortController>();
   readonly #conversationsByProject = new Map<string, Map<string, StoredConversationRecord>>();
+  #daemonLoopbackOrigin = "http://127.0.0.1:43210";
 
   constructor(
     private readonly projects: ProjectRegistry,
     private readonly models: ModelCatalogService,
+    private readonly runtimes: AgentRuntimeManager,
+    private readonly mcpHub: MeowaMcpHub,
     private readonly checkpoints: WorkspaceCheckpointStore,
     private readonly eventBus: RuntimeEventBus,
     piAgentDir: string,
   ) {
     this.#piAgentDir = piAgentDir;
+  }
+
+  /** 在守护进程成功绑定监听端口后同步真实回环地址（供本地 BYOS CLI 回调 /mcp/session/:id） */
+  setDaemonLoopbackOrigin(origin: string): void {
+    this.#daemonLoopbackOrigin = origin.replace(/\/+$/u, "");
   }
 
   /** 列出指定项目下的全部会话摘要 */
@@ -131,11 +145,8 @@ export class ConversationService {
   }
 
   /**
-   * 提交用户提示词并执行流式 Agent 回合：
-   * 1. 用户主动发消息视为已授权信任该工程（更新 engagedAt）；
-   * 2. 回合启动前创建 beforeCommitId 快照；
-   * 3. 根据 mode ("default" | "plan") 注入完整编码工具或只读探索工具；
-   * 4. 流式广播文本/思考增量，回合结束后创建 afterCommitId 快照并记录增删改文件明细。
+   * 提交用户提示词并执行流式 Agent 回合（自动路由至内置 Pi BYOK 或四大本地 BYOS CLI 驱动）：
+   * 无论使用哪种底层模型/CLI，统一自动挂载 MeowaMcpHub 工具集并创建前后 Checkpoint 快照！
    */
   async submitPrompt(input: {
     readonly projectId: string;
@@ -155,17 +166,28 @@ export class ConversationService {
     const project = await this.projects.markEngaged(input.projectId);
     const rec = await this.#requireRecord(input.projectId, input.conversationId);
     const mode: PromptMode = input.mode ?? "default";
-    const selectedModelRef =
-      input.modelOverride ?? rec.model ?? (await this.models.listAvailableModels()).defaultModel;
 
+    let selectedModelRef = input.modelOverride ?? rec.model;
     if (!selectedModelRef) {
-      throw new Error("尚未连接可用的模型，请先在「设置 -> 模型服务商」中配置 API Key 或自定义网关");
+      const piAvail = await this.models.listAvailableModels();
+      const cliModels = await this.runtimes.listEnabledModels();
+      selectedModelRef =
+        piAvail.defaultModel ??
+        (cliModels[0] ? { provider: cliModels[0].provider, id: cliModels[0].id } : undefined);
     }
 
-    const modelRuntime = await this.models.getRuntime();
-    const runtimeModel = modelRuntime.getModel(selectedModelRef.provider, selectedModelRef.id);
-    if (!runtimeModel) {
-      throw new Error(`未找到所选模型: ${selectedModelRef.provider}/${selectedModelRef.id}`);
+    if (!selectedModelRef) {
+      throw new Error("尚未启用可用的模型或本地编程 Agent，请先在设置中完成连接");
+    }
+
+    if (isAgentRuntimeId(selectedModelRef.provider)) {
+      // 提前同步验证 CLI 已启用且可执行文件存在
+      await this.runtimes.requireReadyExecutable(selectedModelRef.provider);
+    } else {
+      const modelRuntime = await this.models.getRuntime();
+      if (!modelRuntime.getModel(selectedModelRef.provider, selectedModelRef.id)) {
+        throw new Error(`未找到所选模型: ${selectedModelRef.provider}/${selectedModelRef.id}`);
+      }
     }
 
     rec.model = selectedModelRef;
@@ -202,15 +224,13 @@ export class ConversationService {
     this.#activeAbortControllers.set(rec.id, abortController);
     this.#publishStatus(project.id, rec.id, "running");
 
-    // 异步在后台驱动流式回合，立即向前端返回更新后的初始时间线快照
-    void this.#executeStreamingTurn({
+    void this.#executeUnifiedTurn({
       project,
       rec,
       assistantItemId,
       prompt: trimmedPrompt,
       mode,
-      modelRuntime,
-      runtimeModel,
+      selectedModelRef,
       abortController,
       onTextDelta: (delta) => {
         assistantText += delta;
@@ -270,106 +290,56 @@ export class ConversationService {
     });
     rec.updatedAt = new Date().toISOString();
     await this.#persistRecord(projectId, rec);
-    this.#publishStatus(projectId, conversationId, this.#isRunning(conversationId) ? "running" : "idle");
+    this.#publishStatus(
+      projectId,
+      conversationId,
+      this.#isRunning(conversationId) ? "running" : "idle",
+    );
   }
 
-  async #executeStreamingTurn(params: {
+  async #executeUnifiedTurn(params: {
     readonly project: ProjectState;
     readonly rec: StoredConversationRecord;
     readonly assistantItemId: string;
     readonly prompt: string;
     readonly mode: PromptMode;
-    readonly modelRuntime: Awaited<ReturnType<ModelCatalogService["getRuntime"]>>;
-    readonly runtimeModel: NonNullable<ReturnType<Awaited<ReturnType<ModelCatalogService["getRuntime"]>>["getModel"]>>;
+    readonly selectedModelRef: AgentModelRef;
     readonly abortController: AbortController;
     readonly onTextDelta: (delta: string) => void;
     readonly onThinkingDelta: (delta: string) => void;
   }): Promise<void> {
-    const { project, rec, assistantItemId, prompt, mode, modelRuntime, runtimeModel, abortController } = params;
-    let beforeCommitId: string | undefined;
-    let disposeSession: (() => void) | undefined;
+    const { project, rec, assistantItemId, prompt, mode, selectedModelRef, abortController } =
+      params;
 
     try {
-      beforeCommitId = await this.checkpoints.createSnapshot(
+      const beforeCommitId = await this.checkpoints.createSnapshot(
         project.storagePath,
         project.workspacePath,
       );
 
-      const sessionDir = path.join(project.storagePath, "pi-sessions", rec.id);
-      await mkdir(sessionDir, { recursive: true });
-      const piSessionFile = path.join(sessionDir, "session.jsonl");
-      const sessionManager = SessionManager.open(piSessionFile);
-
-      const persistedSettings = SettingsManager.create(project.workspacePath, this.#piAgentDir);
-      const sessionSettings = SettingsManager.inMemory(persistedSettings.getGlobalSettings());
-
-      const appendPrompts = [
-        `You are working inside Meowa Studio on game project "${project.name}" at ${project.workspacePath}.`,
-        ...(mode === "plan" ? [PLAN_MODE_SYSTEM_DIRECTIVE] : []),
-      ];
-
-      const resourceLoader = new DefaultResourceLoader({
-        cwd: project.workspacePath,
-        agentDir: this.#piAgentDir,
-        settingsManager: sessionSettings,
-        appendSystemPrompt: appendPrompts,
-        // 严格只读取当前游戏工程自身的 AGENTS.md / CLAUDE.md，避免误加载祖先目录规则
-        agentsFilesOverride: ({ agentsFiles }) => ({
-          agentsFiles: agentsFiles.filter((file) => {
-            const resolved = path.resolve(file.path);
-            const wsRoot = path.resolve(project.workspacePath);
-            return resolved === wsRoot || resolved.startsWith(`${wsRoot}${path.sep}`);
-          }),
-        }),
-      });
-      await resourceLoader.reload();
-
-      const allowedToolNames =
-        mode === "plan"
-          ? ["read", "grep", "find", "ls"]
-          : ["read", "write", "edit", "bash"];
-
-      const customTools: ToolDefinition[] =
-        mode === "plan"
-          ? []
-          : [
-              createBashToolDefinition(project.workspacePath, {
-                spawnHook: (ctx) => ({
-                  ...ctx,
-                  env: sanitizeChildProcessEnv(ctx.env),
-                }),
-              }) as ToolDefinition,
-            ];
-
-      const { session } = await createAgentSession({
-        cwd: project.workspacePath,
-        agentDir: this.#piAgentDir,
-        tools: allowedToolNames,
-        customTools,
-        model: runtimeModel,
-        modelRuntime,
-        resourceLoader,
-        sessionManager,
-        settingsManager: sessionSettings,
-      });
-
-      disposeSession = () => session.dispose();
-      abortController.signal.addEventListener(
-        "abort",
-        () => {
-          void session.abort().catch(() => undefined);
-        },
-        { once: true },
-      );
-
-      const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-        this.#handlePiEvent(rec, event, params.onTextDelta, params.onThinkingDelta);
-      });
-
-      try {
-        await session.prompt(prompt);
-      } finally {
-        unsubscribe();
+      if (isAgentRuntimeId(selectedModelRef.provider)) {
+        await this.#runViaNativeCli({
+          runtimeId: selectedModelRef.provider,
+          modelId: selectedModelRef.id,
+          project,
+          rec,
+          prompt,
+          mode,
+          abortController,
+          onTextDelta: params.onTextDelta,
+          onThinkingDelta: params.onThinkingDelta,
+        });
+      } else {
+        await this.#runViaPiSdk({
+          selectedModelRef,
+          project,
+          rec,
+          prompt,
+          mode,
+          abortController,
+          onTextDelta: params.onTextDelta,
+          onThinkingDelta: params.onThinkingDelta,
+        });
       }
 
       const afterCommitId = await this.checkpoints.createSnapshot(
@@ -413,12 +383,198 @@ export class ConversationService {
         ...(cancelled ? {} : { errorMessage: message }),
       });
     } finally {
-      disposeSession?.();
       this.#activeAbortControllers.delete(rec.id);
       rec.updatedAt = new Date().toISOString();
       await this.#persistRecord(project.id, rec).catch(() => undefined);
       await this.projects.touch(project.id).catch(() => undefined);
       this.#publishStatus(project.id, rec.id, "idle");
+    }
+  }
+
+  async #runViaNativeCli(params: {
+    readonly runtimeId: AgentRuntimeId;
+    readonly modelId: string;
+    readonly project: ProjectState;
+    readonly rec: StoredConversationRecord;
+    readonly prompt: string;
+    readonly mode: PromptMode;
+    readonly abortController: AbortController;
+    readonly onTextDelta: (delta: string) => void;
+    readonly onThinkingDelta: (delta: string) => void;
+  }): Promise<void> {
+    const executable = await this.runtimes.requireReadyExecutable(params.runtimeId);
+    const lease = this.mcpHub.openCliSessionLease({
+      project: params.project,
+      mode: params.mode,
+      signal: params.abortController.signal,
+      onToolStart: (toolName, args) => {
+        const callId = randomUUID();
+        params.rec.items.push({
+          id: `${callId}-mcp`,
+          type: "toolCall",
+          toolCallId: callId,
+          toolName: `mcp:${toolName}`,
+          status: "running",
+          inputSummary: summarizeToolArgs(args),
+          timestamp: Date.now(),
+        });
+        this.#publishStatus(params.project.id, params.rec.id, "running");
+      },
+    });
+
+    try {
+      const mcpEndpoint = `${this.#daemonLoopbackOrigin}/mcp/session/${encodeURIComponent(lease.sessionId)}`;
+      const result = await runNativeCliTurn({
+        runtimeId: params.runtimeId,
+        executable,
+        project: params.project,
+        prompt: params.prompt,
+        mode: params.mode,
+        modelId: params.modelId,
+        resumeSessionId: params.rec.cliResumeIds?.[params.runtimeId],
+        mcpHttpEndpoint: mcpEndpoint,
+        mcpSessionToken: lease.token,
+        signal: params.abortController.signal,
+        onTextDelta: params.onTextDelta,
+        onThinkingDelta: params.onThinkingDelta,
+        onToolStart: (toolCallId, toolName, summary) => {
+          params.rec.items.push({
+            id: `${toolCallId}-item`,
+            type: "toolCall",
+            toolCallId,
+            toolName,
+            status: "running",
+            inputSummary: summary,
+            timestamp: Date.now(),
+          });
+          this.#publishStatus(params.project.id, params.rec.id, "running");
+        },
+        onToolEnd: (toolCallId, isError, preview) => {
+          params.rec.items = params.rec.items.map((item) =>
+            item.type === "toolCall" && item.toolCallId === toolCallId
+              ? {
+                  ...item,
+                  status: isError ? "error" : "completed",
+                  ...(preview ? { outputPreview: preview } : {}),
+                }
+              : item,
+          );
+          this.#publishStatus(params.project.id, params.rec.id, "running");
+        },
+      });
+
+      if (result.externalSessionId) {
+        params.rec.cliResumeIds = {
+          ...(params.rec.cliResumeIds ?? {}),
+          [params.runtimeId]: result.externalSessionId,
+        };
+      }
+    } finally {
+      lease.close();
+    }
+  }
+
+  async #runViaPiSdk(params: {
+    readonly selectedModelRef: AgentModelRef;
+    readonly project: ProjectState;
+    readonly rec: StoredConversationRecord;
+    readonly prompt: string;
+    readonly mode: PromptMode;
+    readonly abortController: AbortController;
+    readonly onTextDelta: (delta: string) => void;
+    readonly onThinkingDelta: (delta: string) => void;
+  }): Promise<void> {
+    const modelRuntime = await this.models.getRuntime();
+    const runtimeModel = modelRuntime.getModel(
+      params.selectedModelRef.provider,
+      params.selectedModelRef.id,
+    );
+    if (!runtimeModel) {
+      throw new Error(
+        `模型不可用: ${params.selectedModelRef.provider}/${params.selectedModelRef.id}`,
+      );
+    }
+
+    const sessionDir = path.join(params.project.storagePath, "pi-sessions", params.rec.id);
+    await mkdir(sessionDir, { recursive: true });
+    const sessionManager = SessionManager.open(path.join(sessionDir, "session.jsonl"));
+
+    const persistedSettings = SettingsManager.create(
+      params.project.workspacePath,
+      this.#piAgentDir,
+    );
+    const sessionSettings = SettingsManager.inMemory(persistedSettings.getGlobalSettings());
+
+    const appendPrompts = [
+      `You are working inside Meowa Studio on game project "${params.project.name}" at ${params.project.workspacePath}.`,
+      ...(params.mode === "plan" ? [PLAN_MODE_SYSTEM_DIRECTIVE] : []),
+    ];
+
+    const resourceLoader = new DefaultResourceLoader({
+      cwd: params.project.workspacePath,
+      agentDir: this.#piAgentDir,
+      settingsManager: sessionSettings,
+      appendSystemPrompt: appendPrompts,
+      agentsFilesOverride: ({ agentsFiles }) => ({
+        agentsFiles: agentsFiles.filter((file) => {
+          const resolved = path.resolve(file.path);
+          const wsRoot = path.resolve(params.project.workspacePath);
+          return resolved === wsRoot || resolved.startsWith(`${wsRoot}${path.sep}`);
+        }),
+      }),
+    });
+    await resourceLoader.reload();
+
+    const hubTools = await this.mcpHub.collectProjectTools(params.project, params.mode);
+    const baseToolNames =
+      params.mode === "plan"
+        ? ["read", "grep", "find", "ls"]
+        : ["read", "write", "edit", "bash"];
+
+    const allowedToolNames = [...baseToolNames, ...hubTools.map((t) => t.name)];
+    const customTools: ToolDefinition[] = [
+      ...(params.mode === "plan"
+        ? []
+        : [
+            createBashToolDefinition(params.project.workspacePath, {
+              spawnHook: (ctx) => ({
+                ...ctx,
+                env: sanitizeChildProcessEnv(ctx.env),
+              }),
+            }) as ToolDefinition,
+          ]),
+      ...hubTools,
+    ];
+
+    const { session } = await createAgentSession({
+      cwd: params.project.workspacePath,
+      agentDir: this.#piAgentDir,
+      tools: allowedToolNames,
+      customTools,
+      model: runtimeModel,
+      modelRuntime,
+      resourceLoader,
+      sessionManager,
+      settingsManager: sessionSettings,
+    });
+
+    params.abortController.signal.addEventListener(
+      "abort",
+      () => {
+        void session.abort().catch(() => undefined);
+      },
+      { once: true },
+    );
+
+    const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+      this.#handlePiEvent(params.rec, event, params.onTextDelta, params.onThinkingDelta);
+    });
+
+    try {
+      await session.prompt(params.prompt);
+    } finally {
+      unsubscribe();
+      session.dispose();
     }
   }
 
@@ -538,7 +694,7 @@ export class ConversationService {
           map.set(parsed.id, parsed);
         }
       } catch {
-        // 跳过损坏的单会话备份文件，避免阻塞整个项目打开
+        // 跳过损坏的单会话备份文件
       }
     }
 
@@ -557,7 +713,6 @@ export class ConversationService {
   }
 }
 
-/** 清理传给工具子进程的敏感守护进程环境变量 */
 function sanitizeChildProcessEnv(
   baseEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
 ): Record<string, string | undefined> {
