@@ -562,6 +562,40 @@ export async function createMeowaDaemonApp(
     },
   );
 
+  fastify.post<{ Params: { providerId: string } }>(
+    "/providers/:providerId/oauth/start",
+    async (request) => ({
+      operation: await models.startProviderOAuthLogin(request.params.providerId),
+    }),
+  );
+
+  fastify.get<{ Params: { operationId: string } }>(
+    "/providers/oauth/:operationId",
+    async (request) => ({
+      operation: models.getOAuthOperation(request.params.operationId),
+      providers: await models.listProviders(),
+    }),
+  );
+
+  fastify.post<{
+    Params: { operationId: string };
+    Body: { promptId: string; value: string };
+  }>("/providers/oauth/:operationId/respond", async (request) => ({
+    operation: models.respondOAuthPrompt(
+      request.params.operationId,
+      request.body.promptId,
+      request.body.value,
+    ),
+  }));
+
+  fastify.delete<{ Params: { operationId: string } }>(
+    "/providers/oauth/:operationId",
+    async (request) => {
+      models.cancelOAuthLogin(request.params.operationId);
+      return { cancelled: true };
+    },
+  );
+
   fastify.delete<{ Params: { providerId: string } }>(
     "/providers/:providerId",
     async (request) => {
@@ -791,6 +825,7 @@ export async function createMeowaDaemonApp(
     },
     close: async () => {
       conversations.disposeAllWarmSessions();
+      models.dispose();
       cloudAuth.dispose();
       await Promise.allSettled([godotPreviews.dispose(), webPreviews.dispose()]);
       await fastify.close();

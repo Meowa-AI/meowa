@@ -22,6 +22,10 @@ import {
   saveAndVerifyVaultSecret,
   type CredentialVaultProvider,
 } from "../../shared/credential-vault.js";
+import type {
+  CliBridgedToolPart,
+  CliDynamicToolBridgeItem,
+} from "../agent-runtimes/drivers.js";
 import { constantTimeTokenEquals } from "../access.js";
 import { terminateProjectProcess } from "../process-lifecycle.js";
 import { createProgressiveToolBridgeDefinitions } from "./bm25-tool-deferral.js";
@@ -456,6 +460,81 @@ export class MeowaMcpHub {
     }
 
     return { tools, readOnlyToolNames };
+  }
+
+  /**
+   * 为原生支持动态工具回调的 CLI 驱动（如 Codex App Server `dynamicTools`）构造零子进程开销的内存工具列表
+   */
+  async collectDynamicToolsForCli(params: {
+    readonly project: ProjectState;
+    readonly trusted: boolean;
+    readonly mode: PromptMode;
+  }): Promise<readonly CliDynamicToolBridgeItem[]> {
+    const { tools, readOnlyToolNames } = await this.collectSessionStableTools({
+      project: params.project,
+      trusted: params.trusted,
+      getDynamicMode: () => params.mode,
+    });
+
+    return tools.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: normalizeSchemaObject(tool.parameters),
+      readOnlySafe: readOnlyToolNames.has(tool.name),
+      execute: async (callId, rawArgs, signal) => {
+        if (params.mode === "plan" && !readOnlyToolNames.has(tool.name)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text: `PLAN_MODE_READ_ONLY: Tool "${tool.name}" is blocked while conversation is in Plan mode.`,
+              },
+            ],
+          };
+        }
+        if (!Check(tool.parameters, rawArgs)) {
+          const issues = [...Errors(tool.parameters, rawArgs)]
+            .slice(0, 4)
+            .map((e) => `${e.instancePath || "/"} ${e.message}`)
+            .join("; ");
+          return {
+            isError: true,
+            content: [{ type: "text" as const, text: `Invalid arguments for ${tool.name}: ${issues}` }],
+          };
+        }
+        const out = (await tool.execute(
+          callId,
+          rawArgs as never,
+          signal,
+          undefined,
+          undefined as never,
+        )) as {
+          isError?: boolean;
+          content: ReadonlyArray<{ type: string; text?: string; data?: string; mimeType?: string }>;
+        };
+        const mappedParts: CliBridgedToolPart[] = out.content.flatMap((part): CliBridgedToolPart[] => {
+          if (part.type === "text" && typeof part.text === "string") {
+            return [{ type: "text", text: part.text }];
+          }
+          if (
+            part.type === "image" &&
+            typeof part.data === "string" &&
+            typeof part.mimeType === "string"
+          ) {
+            return [{ type: "image", data: part.data, mimeType: part.mimeType }];
+          }
+          return [];
+        });
+        return {
+          isError: out.isError === true,
+          content:
+            mappedParts.length > 0
+              ? mappedParts
+              : [{ type: "text", text: JSON.stringify(out ?? null) }],
+        };
+      },
+    }));
   }
 
   /** 汇总当前项目在指定对话模式（常规执行 vs Plan 只读）下可用的全部自定义工具（供 Pi 与 CLI 共用） */

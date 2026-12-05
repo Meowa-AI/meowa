@@ -1,15 +1,16 @@
-// BYOK 多模型目录与自定义兼容网关管理服务（基于 @earendil-works/pi-coding-agent）
-// 全链路凭据经 CredentialVaultProvider（桌面端主进程 safeStorage）加密托管，磁盘零明文密钥残留
+// BYOK & 内置 OAuth（Sign in with ChatGPT / Codex / Copilot / Claude）多模型目录管理服务
+// 全链路凭据（API Key 与 OAuth Refresh/Access Token）经 CredentialVaultProvider（桌面端主进程 safeStorage）加密托管，磁盘零明文密钥残留
 
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type {
   AgentModelRef,
   AgentModelSummary,
   AgentReasoningLevel,
+  ModelOAuthOperationStatus,
   ModelProviderSummary,
   SaveCustomProviderRequest,
 } from "../../shared/contracts.js";
@@ -35,9 +36,27 @@ interface StoredModelPreferences {
   readonly version: 1 | 2;
   readonly defaultModel?: AgentModelRef;
   readonly disabledProviders: readonly string[];
-  /** 记录已在安全凭据保险箱中配置了 API Key 的内置服务商 ID 列表 */
+  /** 记录已在安全凭据保险箱中配置了 API Key 或 OAuth 凭据的内置服务商 ID 列表 */
   readonly configuredBuiltInProviders: readonly string[];
   readonly customProviders: readonly StoredCustomProvider[];
+}
+
+interface ActiveOAuthOperation {
+  readonly operationId: string;
+  readonly providerId: string;
+  readonly controller: AbortController;
+  state: ModelOAuthOperationStatus["state"];
+  authUrl?: string;
+  userCode?: string;
+  message?: string;
+  error?: string;
+  pendingPrompt?: {
+    readonly promptId: string;
+    readonly promptMeta: NonNullable<ModelOAuthOperationStatus["pendingPrompt"]>;
+    readonly resolve: (val: string) => void;
+    readonly reject: (err: Error) => void;
+  };
+  readonly createdAt: number;
 }
 
 const DEFAULT_PREFERENCES: StoredModelPreferences = {
@@ -51,36 +70,12 @@ function builtInProviderVaultKey(providerId: string): string {
   return `model-provider:${providerId}:api-key`;
 }
 
-function customProviderVaultKey(providerId: string): string {
-  return `custom-provider:${providerId}:api-key`;
+function builtInProviderCredentialVaultKey(providerId: string): string {
+  return `model-provider:${providerId}:credential-json`;
 }
 
-/** 构造零落盘的纯内存 Pi CredentialStore，彻底阻断 ModelRuntime 在磁盘自动生成明文 auth.json */
-function createZeroDiskPiCredentialStore(): CredentialStore {
-  const mem = new Map<string, Credential>();
-  return {
-    async read(providerId) {
-      return mem.get(providerId);
-    },
-    async list(): Promise<readonly CredentialInfo[]> {
-      return [...mem.entries()].map(([providerId, cred]) => ({
-        providerId,
-        type: cred.type,
-      }));
-    },
-    async modify(providerId, fn) {
-      const current = mem.get(providerId);
-      const next = await fn(current);
-      if (next !== undefined) {
-        mem.set(providerId, next);
-        return next;
-      }
-      return current;
-    },
-    async delete(providerId) {
-      mem.delete(providerId);
-    },
-  };
+function customProviderVaultKey(providerId: string): string {
+  return `custom-provider:${providerId}:api-key`;
 }
 
 export class ModelCatalogService {
@@ -88,6 +83,7 @@ export class ModelCatalogService {
   readonly #prefsFile: string;
   readonly #vault: CredentialVaultProvider;
   readonly #customApiKeys = new Map<string, string>();
+  readonly #oauthOperations = new Map<string, ActiveOAuthOperation>();
   #runtime?: ModelRuntime;
   #prefs: StoredModelPreferences = DEFAULT_PREFERENCES;
 
@@ -101,7 +97,45 @@ export class ModelCatalogService {
     this.#vault = vault;
   }
 
-  /** 初始化底层 ModelRuntime、执行旧版磁盘明文凭据安全迁移，并从保险箱注入内存态密钥 */
+  /** 构造与 safeStorage 保险箱实时双向加密同步的内存态 CredentialStore（支持 OAuth 自动刷新 Token 持久化且磁盘零 auth.json） */
+  #createVaultBackedPiCredentialStore(initialCredentials: Map<string, Credential>): CredentialStore {
+    const mem = new Map<string, Credential>(initialCredentials);
+    return {
+      read: async (providerId) => mem.get(providerId),
+      list: async (): Promise<readonly CredentialInfo[]> =>
+        [...mem.entries()].map(([providerId, cred]) => ({
+          providerId,
+          type: cred.type,
+        })),
+      modify: async (providerId, fn) => {
+        const current = mem.get(providerId);
+        const next = await fn(current);
+        if (next !== undefined) {
+          mem.set(providerId, next);
+          await saveAndVerifyVaultSecret(
+            this.#vault,
+            builtInProviderCredentialVaultKey(providerId),
+            JSON.stringify(next),
+          );
+          if (!this.#prefs.configuredBuiltInProviders.includes(providerId)) {
+            this.#prefs = {
+              ...this.#prefs,
+              configuredBuiltInProviders: [...this.#prefs.configuredBuiltInProviders, providerId],
+            };
+            await this.#savePreferences();
+          }
+          return next;
+        }
+        return current;
+      },
+      delete: async (providerId) => {
+        mem.delete(providerId);
+        await this.#vault.deleteSecret(builtInProviderCredentialVaultKey(providerId)).catch(() => undefined);
+      },
+    };
+  }
+
+  /** 初始化底层 ModelRuntime、执行旧版磁盘明文凭据安全迁移，并从保险箱注入内存态 OAuth 与 API Key 凭据 */
   async initialize(): Promise<ModelRuntime> {
     if (this.#runtime) return this.#runtime;
 
@@ -109,18 +143,36 @@ export class ModelCatalogService {
     await this.#loadAndMigratePreferences();
     await this.#migrateLegacyAuthJson();
 
+    const initialCreds = new Map<string, Credential>();
+    const legacyPlainApiKeys = new Map<string, string>();
+
+    for (const providerId of this.#prefs.configuredBuiltInProviders) {
+      const credJson = await this.#vault.readSecret(builtInProviderCredentialVaultKey(providerId));
+      if (credJson?.trim()) {
+        try {
+          const parsed = JSON.parse(credJson) as Credential;
+          if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
+            initialCreds.set(providerId, parsed);
+            continue;
+          }
+        } catch {
+          // 回退读取纯文本 API Key 槽位
+        }
+      }
+      const secret = await this.#vault.readSecret(builtInProviderVaultKey(providerId));
+      if (secret?.trim()) {
+        legacyPlainApiKeys.set(providerId, secret.trim());
+      }
+    }
+
     const runtime = await ModelRuntime.create({
-      credentials: createZeroDiskPiCredentialStore(),
+      credentials: this.#createVaultBackedPiCredentialStore(initialCreds),
       modelsPath: path.join(this.#piAgentDir, "models.json"),
       allowModelNetwork: false,
     });
 
-    // 从安全保险箱恢复内置服务商内存态 API Key（不写 pi-agent/auth.json）
-    for (const providerId of this.#prefs.configuredBuiltInProviders) {
-      const secret = await this.#vault.readSecret(builtInProviderVaultKey(providerId));
-      if (secret?.trim()) {
-        await runtime.setRuntimeApiKey(providerId, secret.trim());
-      }
+    for (const [providerId, apiKey] of legacyPlainApiKeys.entries()) {
+      await runtime.setRuntimeApiKey(providerId, apiKey);
     }
 
     // 从安全保险箱恢复自定义兼容网关内存态 API Key 并注册至运行时
@@ -155,9 +207,7 @@ export class ModelCatalogService {
   }
 
   /**
-   * 从已启用模型列表中挑选轻量辅助模型（Auxiliary Slot）：
-   * 默认严格限制在同一供应商内匹配 haiku / flash / mini / nano 等轻量型号，防止跨供应商静默外发上下文与截图；
-   * 若同供应商无轻量型号（且未显式开启 allowCrossProvider），安全回退至当前主模型。
+   * 从已启用模型列表中挑选轻量辅助模型（Auxiliary Slot）
    */
   selectAuxiliaryCandidateFromList(
     primaryModel: AgentModelRef,
@@ -204,16 +254,16 @@ export class ModelCatalogService {
       const hasCustomKey = Boolean(custom && (this.#customApiKeys.has(custom.id) || custom.hasApiKey));
       const authMethods: Array<{ type: "api_key" | "oauth"; label: string }> = [];
 
-      if (provider.auth.apiKey?.login || custom) {
-        authMethods.push({
-          type: "api_key",
-          label: provider.auth.apiKey?.name ?? "API Key",
-        });
-      }
       if (provider.auth.oauth) {
         authMethods.push({
           type: "oauth",
           label: provider.auth.oauth.loginLabel ?? provider.auth.oauth.name,
+        });
+      }
+      if (provider.auth.apiKey?.login || custom) {
+        authMethods.push({
+          type: "api_key",
+          label: provider.auth.apiKey?.name ?? "API Key",
         });
       }
 
@@ -289,6 +339,190 @@ export class ModelCatalogService {
     };
   }
 
+  /** 启动内置模型服务商的 OAuth 授权登录（如 OpenAI Sign in with ChatGPT / Codex、Anthropic、GitHub Copilot、OpenRouter） */
+  async startProviderOAuthLogin(providerId: string): Promise<ModelOAuthOperationStatus> {
+    this.#pruneFinishedOAuthOperations();
+    const runtime = await this.initialize();
+    const provider = runtime.getProvider(providerId);
+    if (!provider) {
+      throw new Error(`未找到模型服务商: ${providerId}`);
+    }
+    if (!provider.auth.oauth) {
+      throw new Error(`服务商 ${provider.name} 不支持 OAuth 登录`);
+    }
+
+    const operationId = randomUUID();
+    const controller = new AbortController();
+    const op: ActiveOAuthOperation = {
+      operationId,
+      providerId,
+      controller,
+      state: "pending",
+      createdAt: Date.now(),
+    };
+    this.#oauthOperations.set(operationId, op);
+
+    let notifyFirstReady: (() => void) | null = null;
+    const firstSignalReady = new Promise<void>((resolve) => {
+      notifyFirstReady = resolve;
+      setTimeout(resolve, 450).unref?.();
+    });
+
+    const getDeviceId = () =>
+      SettingsManager.create(this.#piAgentDir, this.#piAgentDir).getOrCreateDeviceId();
+
+    void runtime
+      .login(
+        providerId,
+        "oauth",
+        {
+          signal: controller.signal,
+          notify: (notification) => {
+            if (notification.type === "auth_url") {
+              op.authUrl = notification.url;
+              if (notification.instructions) op.message = notification.instructions;
+            } else if (notification.type === "device_code") {
+              op.authUrl = notification.verificationUri;
+              op.userCode = notification.userCode;
+              op.message = `请在授权页面输入设备验证码：${notification.userCode}`;
+            } else if (notification.type === "info") {
+              op.message = notification.message;
+              if (!op.authUrl && notification.links?.[0]?.url) {
+                op.authUrl = notification.links[0].url;
+              }
+            } else if (notification.type === "progress") {
+              op.message = notification.message;
+            }
+            notifyFirstReady?.();
+          },
+          prompt: (promptReq) => {
+            if (op.state !== "pending" || controller.signal.aborted) {
+              return Promise.reject(new Error("OAuth authentication cancelled"));
+            }
+            const promptId = randomUUID();
+            const promptMeta: NonNullable<ModelOAuthOperationStatus["pendingPrompt"]> =
+              promptReq.type === "select"
+                ? {
+                    promptId,
+                    type: "select",
+                    message: promptReq.message,
+                    options: promptReq.options.map((o) => ({ value: o.id, label: o.label })),
+                  }
+                : {
+                    promptId,
+                    type: promptReq.type,
+                    message: promptReq.message,
+                    ...(promptReq.placeholder ? { placeholder: promptReq.placeholder } : {}),
+                  };
+
+            return new Promise<string>((resolve, reject) => {
+              op.pendingPrompt = { promptId, promptMeta, resolve, reject };
+              notifyFirstReady?.();
+              promptReq.signal?.addEventListener(
+                "abort",
+                () => {
+                  if (op.pendingPrompt?.promptId === promptId) {
+                    op.pendingPrompt = undefined;
+                    reject(new Error("OAuth prompt aborted"));
+                  }
+                },
+                { once: true },
+              );
+            });
+          },
+        },
+        { getDeviceId },
+      )
+      .then(
+        async () => {
+          op.pendingPrompt = undefined;
+          op.state = "completed";
+          if (!this.#prefs.configuredBuiltInProviders.includes(providerId)) {
+            this.#prefs = {
+              ...this.#prefs,
+              configuredBuiltInProviders: [...this.#prefs.configuredBuiltInProviders, providerId],
+            };
+            await this.#savePreferences();
+          }
+          notifyFirstReady?.();
+        },
+        (err) => {
+          op.pendingPrompt = undefined;
+          if (controller.signal.aborted) {
+            op.state = "cancelled";
+          } else {
+            op.state = "error";
+            op.error = err instanceof Error ? err.message : String(err);
+          }
+          notifyFirstReady?.();
+        },
+      );
+
+    await firstSignalReady;
+    return this.getOAuthOperation(operationId);
+  }
+
+  /** 查询单个正在进行或已结束的内置服务商 OAuth 操作状态 */
+  getOAuthOperation(operationId: string): ModelOAuthOperationStatus {
+    const op = this.#oauthOperations.get(operationId);
+    if (!op) {
+      throw new Error("未找到指定的 OAuth 登录会话或已过期");
+    }
+    return {
+      operationId: op.operationId,
+      providerId: op.providerId,
+      state: op.state,
+      ...(op.authUrl ? { authUrl: op.authUrl } : {}),
+      ...(op.userCode ? { userCode: op.userCode } : {}),
+      ...(op.message ? { message: op.message } : {}),
+      ...(op.pendingPrompt ? { pendingPrompt: op.pendingPrompt.promptMeta } : {}),
+      ...(op.error ? { error: op.error } : {}),
+    };
+  }
+
+  /** 向挂起中的 OAuth 授权提示（如粘贴回调 URL 或授权码）提交用户输入 */
+  respondOAuthPrompt(
+    operationId: string,
+    promptId: string,
+    value: string,
+  ): ModelOAuthOperationStatus {
+    const op = this.#oauthOperations.get(operationId);
+    if (!op || !op.pendingPrompt || op.pendingPrompt.promptId !== promptId) {
+      throw new Error("当前没有待响应的授权输入提示");
+    }
+    const activePrompt = op.pendingPrompt;
+    op.pendingPrompt = undefined;
+    activePrompt.resolve(value.trim());
+    return this.getOAuthOperation(operationId);
+  }
+
+  /** 取消正在进行的 OAuth 登录流程 */
+  cancelOAuthLogin(operationId: string): void {
+    const op = this.#oauthOperations.get(operationId);
+    if (!op || op.state !== "pending") return;
+    op.state = "cancelled";
+    op.controller.abort(new Error("OAuth login cancelled by user"));
+    op.pendingPrompt?.reject(new Error("OAuth login cancelled by user"));
+    op.pendingPrompt = undefined;
+  }
+
+  dispose(): void {
+    for (const op of this.#oauthOperations.values()) {
+      if (op.state === "pending") {
+        this.cancelOAuthLogin(op.operationId);
+      }
+    }
+  }
+
+  #pruneFinishedOAuthOperations(): void {
+    if (this.#oauthOperations.size < 24) return;
+    for (const [id, op] of this.#oauthOperations.entries()) {
+      if (op.state !== "pending" || Date.now() - op.createdAt > 15 * 60_000) {
+        this.#oauthOperations.delete(id);
+      }
+    }
+  }
+
   /** 为内置服务商保存或更新 API Key（加密持久化至 safeStorage 保险箱，严禁落盘明文 auth.json） */
   async connectBuiltInApiKey(providerId: string, apiKey: string): Promise<void> {
     const trimmedKey = apiKey.trim();
@@ -334,6 +568,7 @@ export class ModelCatalogService {
     }
 
     await this.#vault.deleteSecret(builtInProviderVaultKey(providerId));
+    await this.#vault.deleteSecret(builtInProviderCredentialVaultKey(providerId));
     await runtime.logout(providerId).catch(() => undefined);
     await runtime.removeRuntimeApiKey(providerId).catch(() => undefined);
     this.#prefs = {
@@ -509,7 +744,7 @@ export class ModelCatalogService {
     }
   }
 
-  /** 检测并迁移历史遗留的 pi-agent/auth.json 明文密钥至保险箱，校验无误后彻底删除明文文件 */
+  /** 检测并迁移历史遗留的 pi-agent/auth.json 明文凭据（含 OAuth 对象与 API Key）至保险箱，校验无误后彻底删除明文文件 */
   async #migrateLegacyAuthJson(): Promise<void> {
     const authJsonPath = path.join(this.#piAgentDir, "auth.json");
     let rawObj: Record<string, unknown>;
@@ -522,6 +757,15 @@ export class ModelCatalogService {
 
     const migratedProviders = new Set(this.#prefs.configuredBuiltInProviders);
     for (const [providerId, entry] of Object.entries(rawObj)) {
+      if (entry && typeof entry === "object" && (entry as { type?: unknown }).type === "oauth") {
+        await saveAndVerifyVaultSecret(
+          this.#vault,
+          builtInProviderCredentialVaultKey(providerId),
+          JSON.stringify(entry),
+        );
+        migratedProviders.add(providerId);
+        continue;
+      }
       const extracted =
         typeof entry === "string"
           ? entry

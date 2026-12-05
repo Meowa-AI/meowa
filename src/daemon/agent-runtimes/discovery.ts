@@ -1,18 +1,82 @@
-// 四大本地 BYOS 编程 Agent 二进制路径自动发现与版本号比对器（M1b）
-// 兼容 Windows 多版本安装目录（如 OpenAI/Codex/bin/<hash>/codex.exe 自动选最新版）、安全解析 npm .cmd 垫片与手动路径覆盖
+// 四大本地 BYOS 编程 Agent 二进制路径自动发现、语义版本比对、账号状态与动态模型目录探测器（M1b）
+// 完整支持：
+// 1. Windows Microsoft Store 官方桌面包（OpenAI.Codex_* 注册表 PackageRootFolder -> app/resources/codex.exe）；
+// 2. Windows npm 平台原生包（@openai/codex-win32-* vendor/codex.exe）与安全 .cmd 垫片解析；
+// 3. 干净白名单环境变量构造（保护用户 ~/.codex 与 ~/.claude 原生订阅登录态，严禁泄露守护进程主令牌）；
+// 4. Codex App Server 实时动态模型列表（model/list）与登录状态（account/read / login status）无损探测。
 
-import { execFile } from "node:child_process";
-import { access, constants, readdir, readFile, stat } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { access, constants, readdir, readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
 import { promisify } from "node:util";
 import type {
   AgentRuntimeId,
   AgentRuntimeStatus,
   BinaryDiscoverySource,
 } from "../../shared/agent-runtimes.js";
+import { APP_DISPLAY_NAME, APP_SLUG, ENV_KEYS } from "../../shared/brand.js";
 
 const execFileAsync = promisify(execFile);
+
+/** 允许本地编程 Agent CLI 继承的系统与代理环境变量白名单（隔离未知密钥与守护进程主令牌） */
+const ALLOWED_INHERITED_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LANGUAGE",
+  "TZ",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_RUNTIME_DIR",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  // Windows 用户配置、注册表与系统程序定位必需变量
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "USERNAME",
+]);
+
+const RUNTIME_SPECIFIC_ENV_KEYS: Readonly<Record<AgentRuntimeId, readonly string[]>> = {
+  "claude-code-cli": ["CLAUDE_CODE_OAUTH_TOKEN"],
+  "codex-cli": [],
+  "antigravity-cli": [],
+  "opencode-cli": ["OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG"],
+};
+
+const WINDOWS_APPMODEL_PACKAGES_REG_KEY =
+  "HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+
+const storePackageCache = new Map<string, Promise<readonly string[]>>();
 
 export interface RuntimeCatalogMetadata {
   readonly id: AgentRuntimeId;
@@ -42,15 +106,14 @@ export const RUNTIME_METADATA: Readonly<Record<AgentRuntimeId, RuntimeCatalogMet
   "codex-cli": {
     id: "codex-cli",
     name: "OpenAI Codex",
-    protocol: "codex-jsonl",
+    protocol: "codex-app-server",
     binaries: ["codex"],
     versionArgs: ["--version"],
     installHintUrl: "https://github.com/openai/codex",
     loginHintCommand: "codex login",
     defaultModels: [
+      { id: "gpt-6.2-sol", name: "GPT-6.2-Sol" },
       { id: "default", name: "Codex Default (config.toml)" },
-      { id: "gpt-6.2-sol", name: "GPT-6.2 Sol (Codex)" },
-      { id: "o3", name: "o3 (Codex)" },
     ],
   },
   "antigravity-cli": {
@@ -86,19 +149,79 @@ export interface DiscoveredExecutable {
   readonly version: string | null;
 }
 
+export interface RuntimeAuthAndModelProbe {
+  readonly authStatus: "signed-in" | "signed-out" | "unknown";
+  readonly accountLabel?: string;
+  readonly models: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+}
+
 interface CandidateEntry {
   readonly filePath: string;
   readonly source: BinaryDiscoverySource;
 }
 
 /**
+ * 为本地 CLI 子进程构造干净、保留用户本机订阅凭证的环境变量集合：
+ * 1. 绝不继承或注入空 CODEX_HOME / CLAUDE_CONFIG_DIR，保证 CLI 正常读取 ~/.codex 与 ~/.claude 登录态；
+ * 2. 剔除守护进程主令牌及一切可能使订阅制退化为按量计费的散落 API Key。
+ */
+export function buildAgentProcessEnv(
+  runtimeId: AgentRuntimeId,
+  binaryDisplayPath: string,
+  extra?: Readonly<Record<string, string>>,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const keep = new Set([
+    ...ALLOWED_INHERITED_ENV_KEYS,
+    ...RUNTIME_SPECIFIC_ENV_KEYS[runtimeId],
+  ]);
+
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (keep.has(key) || keep.has(upper) || upper.startsWith("LC_")) {
+      result[key] = value;
+    }
+  }
+
+  // 将二进制所在目录与常见安装目录补入 PATH 头部，确保 npm 垫片旁边的 node 可被找到
+  const pathKey = Object.keys(result).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  const pathParts = [
+    path.dirname(binaryDisplayPath),
+    result[pathKey] ?? "",
+    ...commonUserBinaryDirs(),
+  ]
+    .flatMap((chunk) => chunk.split(path.delimiter))
+    .filter(Boolean);
+  result[pathKey] = [...new Set(pathParts)].join(path.delimiter);
+
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) {
+      // 严禁外部覆盖用户默认 CODEX_HOME 与 CLAUDE_CONFIG_DIR，避免屏蔽用户已登录账号
+      if (k === "CODEX_HOME" || k === "CLAUDE_CONFIG_DIR") continue;
+      result[k] = v;
+    }
+  }
+
+  delete result[ENV_KEYS.daemonToken];
+  delete result[ENV_KEYS.daemonTokenStdin];
+  if (extra?.ELECTRON_RUN_AS_NODE === undefined && process.versions.electron) {
+    delete result.ELECTRON_RUN_AS_NODE;
+  }
+
+  return result;
+}
+
+/**
  * 探测指定本地 CLI Agent 的最优可执行文件：
- * 若设置了 manualPathOverride 则严格验证该路径（绝不静默回退到其他路径掩盖错误）；
- * 否则汇总 PATH、用户本地目录与应用内置目录，探测版本号后自动选择语义版本最新的一份。
+ * 若设置了 manualPathOverride 则严格验证该路径（支持手动选择 codex.exe 或 npm codex.cmd）；
+ * 否则汇总 PATH、用户本地目录、npm 原生包目录以及 Microsoft Store / macOS 内置应用包目录，自动选择语义版本最新的一份。
  */
 export async function discoverRuntimeExecutable(
   id: AgentRuntimeId,
   manualPathOverride?: string,
+  forceRescan = false,
 ): Promise<{
   readonly executable: DiscoveredExecutable | null;
   readonly diagnosticMessage?: string;
@@ -107,6 +230,23 @@ export async function discoverRuntimeExecutable(
 
   if (manualPathOverride?.trim()) {
     const manual = path.resolve(manualPathOverride.trim());
+    // 若用户在 Windows 上手动选择了 codex.cmd / codex.ps1，优先解析同级 npm vendor 下的原生 codex.exe
+    if (
+      id === "codex-cli" &&
+      process.platform === "win32" &&
+      /^codex\.(?:cmd|ps1)$/iu.test(path.basename(manual))
+    ) {
+      const manualStat = await stat(manual).catch(() => null);
+      if (manualStat?.isFile()) {
+        for (const vendorCandidate of windowsNpmCodexCandidates(path.dirname(manual), "manual")) {
+          const resolvedVendor = await inspectCandidate(id, vendorCandidate, meta);
+          if (resolvedVendor) {
+            return { executable: resolvedVendor };
+          }
+        }
+      }
+    }
+
     const resolved = await inspectCandidate(id, { filePath: manual, source: "manual" }, meta);
     if (!resolved) {
       return {
@@ -117,12 +257,19 @@ export async function discoverRuntimeExecutable(
     return { executable: resolved };
   }
 
-  const candidates = await collectCandidates(id, meta.binaries);
+  const candidates = await collectCandidates(id, meta.binaries, forceRescan);
   const validResults: DiscoveredExecutable[] = [];
+  const seenRealPaths = new Set<string>();
 
   for (const candidate of candidates) {
+    const realTarget = await realpath(candidate.filePath).catch(() => null);
+    if (!realTarget) continue;
+    const dedupeKey = process.platform === "win32" ? realTarget.toLowerCase() : realTarget;
+    if (seenRealPaths.has(dedupeKey)) continue;
+
     const inspected = await inspectCandidate(id, candidate, meta);
     if (inspected) {
+      seenRealPaths.add(dedupeKey);
       validResults.push(inspected);
     }
   }
@@ -131,9 +278,253 @@ export async function discoverRuntimeExecutable(
     return { executable: null };
   }
 
-  // 按语义版本号降序排列，确保如 Codex 0.171.0 优先于旧版 0.130.0
+  // 按语义版本号降序排列，确保新版（如 Microsoft Store 内置 Codex 0.171.0）优先于旧版全局安装
   validResults.sort((a, b) => compareSemverStrings(b.version, a.version));
   return { executable: validResults[0]! };
+}
+
+/**
+ * 探测已发现本地 CLI 的登录状态与当前账号下真实可用的模型列表（零密钥文件直读）
+ */
+export async function probeRuntimeAuthAndModels(
+  id: AgentRuntimeId,
+  executable: DiscoveredExecutable,
+): Promise<RuntimeAuthAndModelProbe> {
+  const meta = RUNTIME_METADATA[id];
+  const env = buildAgentProcessEnv(
+    id,
+    executable.displayPath,
+    executable.prefixArgs.length > 0 && process.versions.electron
+      ? { ELECTRON_RUN_AS_NODE: "1" }
+      : undefined,
+  );
+
+  if (id === "codex-cli") {
+    let authStatus: RuntimeAuthAndModelProbe["authStatus"] = "unknown";
+    let accountLabel: string | undefined;
+
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        executable.command,
+        [...executable.prefixArgs, "login", "status"],
+        { env, timeout: 6_000, windowsHide: true },
+      );
+      const combined = `${stdout}\n${stderr}`;
+      if (/not logged in/iu.test(combined)) {
+        authStatus = "signed-out";
+      } else if (/logged in using chatgpt/iu.test(combined)) {
+        authStatus = "signed-in";
+        accountLabel = "ChatGPT";
+      } else if (/logged in using an api key/iu.test(combined)) {
+        authStatus = "signed-in";
+        accountLabel = "API Key";
+      }
+    } catch (err) {
+      const errOut = `${String((err as { stdout?: unknown })?.stdout ?? "")}\n${String((err as { stderr?: unknown })?.stderr ?? "")}`;
+      if (/not logged in/iu.test(errOut)) {
+        authStatus = "signed-out";
+      }
+    }
+
+    if (authStatus === "signed-out") {
+      return {
+        authStatus: "signed-out",
+        models: meta.defaultModels,
+      };
+    }
+
+    const appServerProbe = await probeCodexAppServerCatalog(executable, env);
+    if (appServerProbe) {
+      return {
+        authStatus: appServerProbe.signedIn ? "signed-in" : authStatus,
+        ...(appServerProbe.accountLabel
+          ? { accountLabel: appServerProbe.accountLabel }
+          : accountLabel
+            ? { accountLabel }
+            : {}),
+        models: appServerProbe.models.length > 0 ? appServerProbe.models : meta.defaultModels,
+      };
+    }
+
+    return {
+      authStatus,
+      ...(accountLabel ? { accountLabel } : {}),
+      models: meta.defaultModels,
+    };
+  }
+
+  if (id === "claude-code-cli") {
+    try {
+      const { stdout } = await execFileAsync(
+        executable.command,
+        [...executable.prefixArgs, "auth", "status"],
+        { env, timeout: 6_000, windowsHide: true },
+      );
+      const parsed = JSON.parse(stdout) as {
+        loggedIn?: unknown;
+        authMethod?: unknown;
+        email?: unknown;
+      };
+      if (parsed.loggedIn === true) {
+        return {
+          authStatus: "signed-in",
+          ...(typeof parsed.email === "string" && parsed.email
+            ? { accountLabel: parsed.email }
+            : typeof parsed.authMethod === "string"
+              ? { accountLabel: parsed.authMethod }
+              : {}),
+          models: meta.defaultModels,
+        };
+      }
+      if (parsed.loggedIn === false) {
+        return { authStatus: "signed-out", models: meta.defaultModels };
+      }
+    } catch {
+      // 旧版或离线忽略
+    }
+  }
+
+  return {
+    authStatus: "unknown",
+    models: meta.defaultModels,
+  };
+}
+
+/** 通过 `codex app-server` 短命连接拉取用户真实订阅模型清单与账号层级 */
+async function probeCodexAppServerCatalog(
+  executable: DiscoveredExecutable,
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  readonly signedIn: boolean;
+  readonly accountLabel?: string;
+  readonly models: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+} | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (
+      val: {
+        readonly signedIn: boolean;
+        readonly accountLabel?: string;
+        readonly models: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+      } | null,
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rl.close();
+      try {
+        child.kill();
+      } catch {
+        // 忽略退出异常
+      }
+      resolve(val);
+    };
+
+    const child = spawn(
+      executable.command,
+      [...executable.prefixArgs, "app-server"],
+      {
+        cwd: os.tmpdir(),
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+
+    const rl = readline.createInterface({ input: child.stdout });
+    const timer = setTimeout(() => finish(null), 8_000);
+    timer.unref?.();
+
+    let gotModels: ReadonlyArray<{ readonly id: string; readonly name: string }> | null = null;
+    let gotAccount: { signedIn: boolean; label?: string } | null = null;
+
+    const sendRpc = (payload: Record<string, unknown>) => {
+      if (child.stdin.writable) {
+        child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8");
+      }
+    };
+
+    const maybeDone = () => {
+      if (gotModels !== null && gotAccount !== null) {
+        finish({
+          signedIn: gotAccount.signedIn,
+          ...(gotAccount.label ? { accountLabel: gotAccount.label } : {}),
+          models: gotModels,
+        });
+      }
+    };
+
+    child.once("error", () => finish(null));
+    child.once("exit", () => finish(null));
+
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      try {
+        const msg = JSON.parse(trimmed) as {
+          id?: number;
+          result?: Record<string, unknown>;
+          error?: unknown;
+        };
+        if (msg.id === 1) {
+          if (msg.error) {
+            finish(null);
+            return;
+          }
+          sendRpc({ jsonrpc: "2.0", method: "initialized" });
+          sendRpc({ jsonrpc: "2.0", id: 2, method: "model/list", params: { limit: 100 } });
+          sendRpc({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "account/read",
+            params: { refreshToken: false },
+          });
+        } else if (msg.id === 2) {
+          const data = Array.isArray(msg.result?.data)
+            ? (msg.result.data as Array<Record<string, unknown>>)
+            : [];
+          gotModels = data
+            .filter((entry) => entry.hidden !== true && typeof entry.id === "string")
+            .map((entry) => ({
+              id: String(entry.id),
+              name:
+                typeof entry.displayName === "string" && entry.displayName.trim()
+                  ? entry.displayName.trim()
+                  : String(entry.id),
+            }));
+          maybeDone();
+        } else if (msg.id === 3) {
+          const account =
+            msg.result?.account && typeof msg.result.account === "object"
+              ? (msg.result.account as Record<string, unknown>)
+              : null;
+          if (account) {
+            const plan = typeof account.planType === "string" ? account.planType : "";
+            const acctType = typeof account.type === "string" ? account.type : "ChatGPT";
+            gotAccount = {
+              signedIn: true,
+              label: plan ? `${acctType} (${plan})` : acctType,
+            };
+          } else {
+            gotAccount = { signedIn: false };
+          }
+          maybeDone();
+        }
+      } catch {
+        // 忽略非 JSON 输出
+      }
+    });
+
+    sendRpc({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        clientInfo: { name: APP_SLUG, title: APP_DISPLAY_NAME, version: "0.1.0" },
+        capabilities: { experimentalApi: true },
+      },
+    });
+  });
 }
 
 async function inspectCandidate(
@@ -147,17 +538,17 @@ async function inspectCandidate(
   let command = candidate.filePath;
   let prefixArgs: string[] = [];
 
-  // Windows 下安全解析 npm 生成的 .cmd 垫片：提取其指向的 .js 脚本并由当前 Node 进程执行，绝不调用 cmd.exe 执行任意批处理
+  // Windows 下安全解析 npm 生成的 .cmd 垫片：提取其指向的原生 .exe 或 .js 脚本，绝不调用 cmd.exe 执行任意批处理
   if (process.platform === "win32" && /\.(?:cmd|bat|ps1)$/iu.test(candidate.filePath)) {
     if (!/\.cmd$/iu.test(candidate.filePath)) {
       return null;
     }
-    const jsTarget = await resolveSafeNpmCmdShim(candidate.filePath);
-    if (!jsTarget) {
+    const shimResolved = await resolveSafeNpmCmdShim(candidate.filePath);
+    if (!shimResolved) {
       return null;
     }
-    command = process.execPath;
-    prefixArgs = [jsTarget];
+    command = shimResolved.command;
+    prefixArgs = [...shimResolved.prefixArgs];
   } else if (process.platform !== "win32") {
     const canExec = await access(candidate.filePath, constants.X_OK)
       .then(() => true)
@@ -165,8 +556,12 @@ async function inspectCandidate(
     if (!canExec) return null;
   }
 
-  const version = await probeCliVersion(command, [...prefixArgs, ...meta.versionArgs]);
-  // 若连 --version 均无法正常退出，则视为损坏或架构不兼容二进制
+  const version = await probeCliVersion(
+    id,
+    candidate.filePath,
+    command,
+    [...prefixArgs, ...meta.versionArgs],
+  );
   if (version === null) {
     return null;
   }
@@ -185,9 +580,118 @@ async function inspectCandidate(
   };
 }
 
+function commonUserBinaryDirs(home = os.homedir()): string[] {
+  if (process.platform === "win32") {
+    return [
+      ...(process.env.APPDATA ? [path.join(process.env.APPDATA, "npm")] : []),
+      ...(process.env.LOCALAPPDATA
+        ? [
+            path.join(process.env.LOCALAPPDATA, "Programs", "claude"),
+            path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links"),
+          ]
+        : []),
+      path.join(home, ".local", "bin"),
+      path.join(home, ".bun", "bin"),
+      path.join(home, ".opencode", "bin"),
+    ];
+  }
+  return [
+    path.join(home, ".local", "bin"),
+    path.join(home, ".claude", "local"),
+    path.join(home, ".bun", "bin"),
+    path.join(home, ".opencode", "bin"),
+    path.join(home, ".npm-global", "bin"),
+    path.join(home, ".volta", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+  ];
+}
+
+function windowsNpmCodexCandidates(
+  directory: string,
+  source: BinaryDiscoverySource,
+): CandidateEntry[] {
+  const arch = process.arch === "arm64" ? "arm64" : "x64";
+  const target = `${arch === "arm64" ? "aarch64" : "x86_64"}-pc-windows-msvc`;
+  const root = path.join(directory, "node_modules", "@openai", "codex");
+  const platformPkg = `codex-win32-${arch}`;
+  return [
+    path.join(root, "node_modules", "@openai", platformPkg),
+    path.join(directory, "node_modules", "@openai", platformPkg),
+    root,
+  ].flatMap((pkgRoot) =>
+    ["bin", "codex"].map((folder) => ({
+      filePath: path.join(pkgRoot, "vendor", target, folder, "codex.exe"),
+      source,
+    })),
+  );
+}
+
+/**
+ * 读取 Windows Microsoft Store 已安装的指定包前缀（如 OpenAI.Codex_）的 PackageRootFolder：
+ * 普通非特权进程无法直接枚举 WindowsApps 目录，通过 HKCU AppModel 注册表可精确定位真实安装目录。
+ */
+async function windowsStorePackageRoots(
+  packagePrefix: string,
+  forceRescan = false,
+): Promise<readonly string[]> {
+  if (process.platform !== "win32") return [];
+  if (!forceRescan && storePackageCache.has(packagePrefix)) {
+    return storePackageCache.get(packagePrefix)!;
+  }
+
+  const queryPromise = (async (): Promise<readonly string[]> => {
+    const subKeys = await queryRegistryLines([WINDOWS_APPMODEL_PACKAGES_REG_KEY], false);
+    const matchedKeys = subKeys.filter((key) => {
+      const leaf = key.split("\\").pop() ?? "";
+      return leaf.startsWith(packagePrefix);
+    });
+    const folderLists = await Promise.all(
+      matchedKeys.map((key) => queryRegistryLines([key, "/v", "PackageRootFolder"], true)),
+    );
+    return folderLists.flat();
+  })().catch(() => [] as readonly string[]);
+
+  storePackageCache.set(packagePrefix, queryPromise);
+  void queryPromise.then((items) => {
+    if (items.length === 0) {
+      storePackageCache.delete(packagePrefix);
+    }
+  });
+  return queryPromise;
+}
+
+function queryRegistryLines(args: readonly string[], extractStringValue: boolean): Promise<string[]> {
+  return new Promise((resolve) => {
+    execFile(
+      "reg.exe",
+      ["query", ...args],
+      { timeout: 8_000, encoding: "utf8", windowsHide: true },
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve([]);
+          return;
+        }
+        const lines = stdout.split(/\r?\n/u).map((l) => l.trim());
+        if (extractStringValue) {
+          resolve(
+            lines.flatMap((line) => {
+              const m = /\bREG_(?:EXPAND_)?SZ\s+(.*)$/iu.exec(line);
+              return m?.[1]?.trim() ? [m[1].trim()] : [];
+            }),
+          );
+        } else {
+          resolve(lines.filter((line) => /^HKEY_/iu.test(line)));
+        }
+      },
+    );
+  });
+}
+
 async function collectCandidates(
   id: AgentRuntimeId,
   binaryNames: readonly string[],
+  forceRescan = false,
 ): Promise<readonly CandidateEntry[]> {
   const seen = new Set<string>();
   const out: CandidateEntry[] = [];
@@ -198,7 +702,6 @@ async function collectCandidates(
     out.push({ filePath, source });
   };
 
-  const home = os.homedir();
   const isWin = process.platform === "win32";
   const suffixes = isWin ? [".exe", ".cmd"] : [""];
 
@@ -210,36 +713,50 @@ async function collectCandidates(
         pushUnique(path.join(dir, `${bin}${ext}`), "path");
       }
     }
+    if (isWin && id === "codex-cli") {
+      for (const item of windowsNpmCodexCandidates(dir, "path")) {
+        pushUnique(item.filePath, item.source);
+      }
+    }
   }
 
-  // 2. 扫描常见用户本地安装目录（~/.local/bin、~/.claude/local、~/.bun/bin、%APPDATA%/npm）
-  const userDirs = [
-    path.join(home, ".local", "bin"),
-    path.join(home, ".claude", "local"),
-    path.join(home, ".bun", "bin"),
-    path.join(home, ".opencode", "bin"),
-    ...(process.env.APPDATA ? [path.join(process.env.APPDATA, "npm")] : []),
-  ];
-  for (const dir of userDirs) {
+  // 2. 扫描常见用户本地安装目录
+  for (const dir of commonUserBinaryDirs()) {
     for (const bin of binaryNames) {
       for (const ext of suffixes) {
         pushUnique(path.join(dir, `${bin}${ext}`), "user-local");
       }
     }
+    if (isWin && id === "codex-cli") {
+      for (const item of windowsNpmCodexCandidates(dir, "user-local")) {
+        pushUnique(item.filePath, item.source);
+      }
+    }
+    if (isWin && id === "opencode-cli") {
+      for (const pkg of ["@opencode/cli", "opencode-ai"]) {
+        pushUnique(path.join(dir, "node_modules", pkg, "bin", "opencode.exe"), "user-local");
+      }
+    }
   }
 
-  // 3. 针对各 CLI 的官方桌面端内置安装目录专项扫描
+  // 3. 针对各 CLI 的官方桌面端与 Microsoft Store 内置安装目录专项扫描
   if (id === "codex-cli") {
-    if (isWin && process.env.LOCALAPPDATA) {
-      const codexBinRoot = path.join(process.env.LOCALAPPDATA, "OpenAI", "Codex", "bin");
-      // 扫描根级与版本哈希子目录（如 05cc0fd428644ef6/codex.exe）
-      const subEntries = await readdir(codexBinRoot, { withFileTypes: true }).catch(() => []);
-      for (const entry of subEntries) {
-        if (entry.isDirectory()) {
-          pushUnique(path.join(codexBinRoot, entry.name, "codex.exe"), "bundled-app");
+    if (isWin) {
+      if (process.env.LOCALAPPDATA) {
+        const codexBinRoot = path.join(process.env.LOCALAPPDATA, "OpenAI", "Codex", "bin");
+        const subEntries = await readdir(codexBinRoot, { withFileTypes: true }).catch(() => []);
+        for (const entry of subEntries) {
+          if (entry.isDirectory()) {
+            pushUnique(path.join(codexBinRoot, entry.name, "codex.exe"), "bundled-app");
+          }
         }
+        pushUnique(path.join(codexBinRoot, "codex.exe"), "bundled-app");
       }
-      pushUnique(path.join(codexBinRoot, "codex.exe"), "bundled-app");
+      // 扫描 Microsoft Store 安装的 OpenAI Codex 桌面端内置二进制（app/resources/codex.exe）
+      const storeRoots = await windowsStorePackageRoots("OpenAI.Codex_", forceRescan);
+      for (const pkgRoot of storeRoots) {
+        pushUnique(path.join(pkgRoot, "app", "resources", "codex.exe"), "bundled-app");
+      }
     } else if (process.platform === "darwin") {
       pushUnique(
         "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
@@ -266,23 +783,46 @@ async function collectCandidates(
   return out;
 }
 
-/** 从 npm 标准生成的 .cmd 文件中提取 "%~dp0\node_modules\...\cli.js" 目标脚本路径 */
-async function resolveSafeNpmCmdShim(cmdFilePath: string): Promise<string | null> {
+/**
+ * 从 npm 标准生成的 .cmd 文件中提取目标原生 .exe 或 .js 脚本（兼容 "%dp0%\..." 与 "%~dp0\..." 两种 npm 垫片写法）
+ */
+async function resolveSafeNpmCmdShim(
+  cmdFilePath: string,
+): Promise<{ readonly command: string; readonly prefixArgs: readonly string[] } | null> {
   try {
+    const st = await stat(cmdFilePath);
+    if (st.size > 8192) return null;
     const content = await readFile(cmdFilePath, "utf8");
-    const match = content.match(/"%~dp0\\([^"\r\n]+\.(?:c?js|mjs))"/iu);
+    const match = /"%~?dp0%?\\([^"%\r\n]+)"\s+%\*/iu.exec(content);
     if (!match?.[1]) return null;
-    const targetJs = path.resolve(path.dirname(cmdFilePath), match[1]);
-    const st = await stat(targetJs).catch(() => null);
-    return st?.isFile() ? targetJs : null;
+    const targetFile = path.resolve(path.dirname(cmdFilePath), ...match[1].split("\\"));
+    const targetStat = await stat(targetFile).catch(() => null);
+    if (!targetStat?.isFile()) return null;
+
+    if (/\.exe$/iu.test(targetFile)) {
+      return { command: targetFile, prefixArgs: [] };
+    }
+    if (/\.(?:c?js|mjs)$/iu.test(targetFile)) {
+      return { command: process.execPath, prefixArgs: [targetFile] };
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-async function probeCliVersion(command: string, args: readonly string[]): Promise<string | null> {
+async function probeCliVersion(
+  id: AgentRuntimeId,
+  displayPath: string,
+  command: string,
+  args: readonly string[],
+): Promise<string | null> {
   try {
-    const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+    const env = buildAgentProcessEnv(
+      id,
+      displayPath,
+      command === process.execPath ? { ELECTRON_RUN_AS_NODE: "1" } : undefined,
+    );
     const { stdout, stderr } = await execFileAsync(command, [...args], {
       env,
       timeout: 8_000,

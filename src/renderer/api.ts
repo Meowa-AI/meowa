@@ -28,6 +28,7 @@ import type {
   AgentReasoningLevel,
   ConversationDetail,
   ConversationSummary,
+  ModelOAuthOperationStatus,
   ModelProviderSummary,
   ProjectEngineKind,
   ProjectState,
@@ -531,6 +532,36 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify({ apiKey }),
       },
+    ),
+
+  startProviderOAuth: (providerId: string) =>
+    daemonFetch<{ readonly operation: ModelOAuthOperationStatus }>(
+      `/providers/${encodeURIComponent(providerId)}/oauth/start`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  getProviderOAuthStatus: (operationId: string) =>
+    daemonFetch<{
+      readonly operation: ModelOAuthOperationStatus;
+      readonly providers: readonly ModelProviderSummary[];
+    }>(`/providers/oauth/${encodeURIComponent(operationId)}`),
+
+  respondProviderOAuth: (operationId: string, promptId: string, value: string) =>
+    daemonFetch<{ readonly operation: ModelOAuthOperationStatus }>(
+      `/providers/oauth/${encodeURIComponent(operationId)}/respond`,
+      {
+        method: "POST",
+        body: JSON.stringify({ promptId, value }),
+      },
+    ),
+
+  cancelProviderOAuth: (operationId: string) =>
+    daemonFetch<{ readonly cancelled: boolean }>(
+      `/providers/oauth/${encodeURIComponent(operationId)}`,
+      { method: "DELETE" },
     ),
 
   disconnectProvider: (providerId: string) =>

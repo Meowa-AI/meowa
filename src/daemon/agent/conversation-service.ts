@@ -36,6 +36,7 @@ import type {
   ActiveCandidateTurnHandle,
   GameTurnOrchestrator,
 } from "../harness/game-turn-orchestrator.js";
+import type { GodotPreviewManager } from "../godot/godot-service.js";
 import {
   analyzePngBlankFrame,
   buildDeterministicConversationHandoff,
@@ -115,6 +116,12 @@ export class ConversationService {
   #imageOffloader: HysteresisImageOffloader | null = null;
   #daemonLoopbackOrigin = "http://127.0.0.1:43210";
   #turnOrchestrator: GameTurnOrchestrator | null = null;
+  #godotPreviews: GodotPreviewManager | null = null;
+  #beforeNetworkTurn: (() => Promise<unknown>) | null = null;
+  readonly #deferredMainPreviewByProject = new Map<
+    string,
+    { readonly projectRoot?: string; readonly scenePath?: string; readonly detached?: boolean }
+  >();
   #warmIdleTtlMs = WARM_PI_SESSION_IDLE_TTL_MS;
 
   constructor(
@@ -147,6 +154,30 @@ export class ConversationService {
   /** 挂载候选工作区事务回合编排器，使正式对话入口统一走工程外 candidateRoot 隔离与验证合回 */
   setTurnOrchestrator(orchestrator: GameTurnOrchestrator): void {
     this.#turnOrchestrator = orchestrator;
+  }
+
+  /** 挂载 Godot 预览管理器，以便候选回合合回主工作区后自动启动或热重启实时游戏预览 */
+  setGodotPreviewManager(godotPreviews: GodotPreviewManager): void {
+    this.#godotPreviews = godotPreviews;
+  }
+
+  /** 注册回合开始前的系统代理动态刷新钩子，避免用户在会话中途开启/切换 Windows 代理导致 Codex WebSocket 断连 */
+  setBeforeNetworkTurnHook(hook: () => Promise<unknown>): void {
+    this.#beforeNetworkTurn = hook;
+  }
+
+  /** 登记由候选工作区内 godot_run_preview 触发、待回合成功合回主工作区后立即执行的预览启动请求 */
+  requestDeferredMainGodotPreview(opts: {
+    readonly projectId: string;
+    readonly projectRoot?: string;
+    readonly scenePath?: string;
+    readonly detached?: boolean;
+  }): void {
+    this.#deferredMainPreviewByProject.set(opts.projectId, {
+      ...(opts.projectRoot ? { projectRoot: opts.projectRoot } : {}),
+      ...(opts.scenePath ? { scenePath: opts.scenePath } : {}),
+      ...(opts.detached !== undefined ? { detached: opts.detached } : {}),
+    });
   }
 
   setWarmSessionIdleTtlForTest(ttlMs: number): void {
@@ -748,6 +779,10 @@ export class ConversationService {
     };
 
     try {
+      // 在任意外网模型/CLI 回合启动前按需刷新自动系统代理，确保子进程与全局 fetch 拿到最新系统代理配置
+      if (this.#beforeNetworkTurn) {
+        await this.#beforeNetworkTurn().catch(() => undefined);
+      }
       if (shouldCaptureCheckpoint) {
         beforeCommitId = await this.checkpoints.createSnapshot(
           project.storagePath,
@@ -795,8 +830,10 @@ export class ConversationService {
         gameDesignIndex,
       });
 
+      this.#deferredMainPreviewByProject.delete(project.id);
+
       if (isAgentRuntimeId(selectedModelRef.provider)) {
-        await this.#runViaNativeCli({
+        turnUsage = await this.#runViaNativeCli({
           runtimeId: selectedModelRef.provider,
           modelId: selectedModelRef.id,
           project: executionProject,
@@ -826,6 +863,8 @@ export class ConversationService {
       }
 
       rec.lastExecutedProvider = currentProviderId;
+      const deferredPreviewReq = this.#deferredMainPreviewByProject.get(project.id);
+      this.#deferredMainPreviewByProject.delete(project.id);
 
       if (candidateTurn && this.#turnOrchestrator) {
         if (mode === "plan" || abortController.signal.aborted || params.didDegenerate()) {
@@ -839,6 +878,7 @@ export class ConversationService {
             project,
             runId: candidateTurn.runId,
             cleanupCandidateAfter: !this.hasWarmPiSession(rec.id),
+            reconcileDirectAgentWrites: true,
           });
           candidateTurn = undefined;
           if (committed.status === "conflict") {
@@ -847,6 +887,37 @@ export class ConversationService {
             );
           }
           committedProjectSeq = committed.commitOutcome.projectCommitSeq;
+
+          // 若 AI 在本轮调用了 godot_run_preview，或右侧主预览正处于运行态且本轮更新了可执行游戏代码，合回后自动在主工作区启动/重启预览
+          if (this.#godotPreviews && existsSync(path.join(project.workspacePath, "project.godot"))) {
+            const currentGodotStatus = await this.#godotPreviews.getStatus(project.id).catch(() => null);
+            const wasRunning =
+              currentGodotStatus?.lifecycleState === "embedded-active" ||
+              currentGodotStatus?.lifecycleState === "embedded-hwnd" ||
+              currentGodotStatus?.lifecycleState === "detached-floating";
+            const shouldStartOrRestart =
+              Boolean(deferredPreviewReq) ||
+              (wasRunning && committed.category === "executable_game_code");
+            if (shouldStartOrRestart && currentGodotStatus?.godotBinaryAvailable) {
+              await this.#godotPreviews
+                .startPreview({
+                  projectId: project.id,
+                  workspaceRoot: project.workspacePath,
+                  ...(deferredPreviewReq?.projectRoot
+                    ? { projectRoot: deferredPreviewReq.projectRoot }
+                    : {}),
+                  ...(deferredPreviewReq?.scenePath
+                    ? { scenePath: deferredPreviewReq.scenePath }
+                    : {}),
+                  ...(deferredPreviewReq?.detached !== undefined
+                    ? { detached: deferredPreviewReq.detached }
+                    : currentGodotStatus?.previewMode
+                      ? { mode: currentGodotStatus.previewMode }
+                      : {}),
+                })
+                .catch(() => undefined);
+            }
+          }
         }
       }
 
@@ -907,8 +978,18 @@ export class ConversationService {
     readonly abortController: AbortController;
     readonly onTextDelta: (delta: string) => void;
     readonly onThinkingDelta: (delta: string) => void;
-  }): Promise<void> {
+  }): Promise<TurnCacheTelemetry | undefined> {
     const executable = await this.runtimes.requireReadyExecutable(params.runtimeId);
+    const trusted = isProjectTrustedToRun(params.authProject);
+    const dynamicTools =
+      params.runtimeId === "codex-cli"
+        ? await this.mcpHub.collectDynamicToolsForCli({
+            project: params.project,
+            trusted,
+            mode: params.mode,
+          })
+        : undefined;
+
     const lease = this.mcpHub.openCliSessionLease({
       project: params.project,
       mode: params.mode,
@@ -923,7 +1004,7 @@ export class ConversationService {
           inputSummary: summarizeToolArgs(args),
           timestamp: Date.now(),
         });
-        this.#publishStatus(params.project.id, params.rec.id, "running");
+        this.#publishStatus(params.authProject.id, params.rec.id, "running");
       },
       onToolEnd: (callId, _toolName, isError, preview) => {
         params.rec.items = params.rec.items.map((item) =>
@@ -935,33 +1016,42 @@ export class ConversationService {
               }
             : item,
         );
-        this.#publishStatus(params.project.id, params.rec.id, "running");
+        this.#publishStatus(params.authProject.id, params.rec.id, "running");
       },
     });
 
     try {
       const mcpEndpoint = `${this.#daemonLoopbackOrigin}/mcp/session/${encodeURIComponent(lease.sessionId)}`;
       const resumeId = params.rec.cliResumeIds?.[params.runtimeId];
-      // 仅在首次创建 CLI 会话（无 resumeSessionId）时前置注入内置技能，根除续接轮次重复计费 Token 冗余！
-      const dynamicSkillPrompt = resumeId
-        ? null
-        : await this.#buildDynamicSkillGuidance(params.authProject);
-      const effectivePrompt = dynamicSkillPrompt
-        ? `${dynamicSkillPrompt}\n\n---\n\n${params.prompt}`
-        : params.prompt;
+      const dynamicSkillPrompt = await this.#buildDynamicSkillGuidance(params.authProject);
+      const developerInstructions = [
+        `You are working inside Meowa Studio on game project "${params.authProject.name}".`,
+        STATIC_COLLAB_DISCIPLINE,
+        ...(dynamicSkillPrompt ? [dynamicSkillPrompt] : []),
+      ].join("\n\n");
+
+      // 剔除会覆盖用户本机 ~/.codex 或 ~/.claude 登录凭证的隔离目录变量，仅保留安全的缓存/临时目录变量
+      const safeEnvOverrides: Record<string, string> = {};
+      for (const [k, v] of Object.entries(params.envOverrides ?? {})) {
+        if (k === "CODEX_HOME" || k === "CLAUDE_CONFIG_DIR") continue;
+        safeEnvOverrides[k] = v;
+      }
 
       const result = await runNativeCliTurn({
         runtimeId: params.runtimeId,
         executable,
         project: params.project,
         cwdOverride: params.cwdOverride,
-        envOverrides: params.envOverrides,
-        prompt: effectivePrompt,
+        envOverrides: safeEnvOverrides,
+        prompt: params.prompt,
+        developerInstructions,
+        reasoningLevel: params.rec.reasoningLevel,
         mode: params.mode,
         modelId: params.modelId,
         resumeSessionId: resumeId,
         mcpHttpEndpoint: mcpEndpoint,
         mcpSessionToken: lease.token,
+        ...(dynamicTools ? { dynamicTools } : {}),
         signal: params.abortController.signal,
         onTextDelta: params.onTextDelta,
         onThinkingDelta: params.onThinkingDelta,
@@ -975,7 +1065,7 @@ export class ConversationService {
             inputSummary: summary,
             timestamp: Date.now(),
           });
-          this.#publishStatus(params.project.id, params.rec.id, "running");
+          this.#publishStatus(params.authProject.id, params.rec.id, "running");
         },
         onToolEnd: (toolCallId, isError, preview) => {
           params.rec.items = params.rec.items.map((item) =>
@@ -987,7 +1077,7 @@ export class ConversationService {
                 }
               : item,
           );
-          this.#publishStatus(params.project.id, params.rec.id, "running");
+          this.#publishStatus(params.authProject.id, params.rec.id, "running");
         },
       });
 
@@ -997,6 +1087,10 @@ export class ConversationService {
           [params.runtimeId]: result.externalSessionId,
         };
       }
+      if (result.usage) {
+        return buildTurnCacheTelemetry(result.usage);
+      }
+      return undefined;
     } finally {
       lease.close();
     }

@@ -25,12 +25,21 @@ export type BinaryDiscoverySource = "manual" | "path" | "bundled-app" | "user-lo
 export interface AgentRuntimeStatus {
   readonly id: AgentRuntimeId;
   readonly name: string;
-  readonly protocol: "claude-stream-json" | "codex-jsonl" | "acp-v1" | "opencode-json";
+  readonly protocol:
+    | "claude-stream-json"
+    | "codex-app-server"
+    | "codex-jsonl"
+    | "acp-v1"
+    | "opencode-json";
   readonly enabled: boolean;
   readonly detected: boolean;
   readonly binaryPath: string | null;
   readonly source: BinaryDiscoverySource | null;
   readonly version: string | null;
+  /** 本地 CLI 当前登录状态（不直接读取隐私密钥文件，仅通过官方命令/RPC 查询） */
+  readonly authStatus?: "signed-in" | "signed-out" | "unknown";
+  /** 已登录账号或订阅层级可读摘要（如 ChatGPT · promax） */
+  readonly accountLabel?: string;
   readonly manualPathOverride?: string;
   readonly installHintUrl: string;
   readonly loginHintCommand: string;

@@ -94,6 +94,25 @@ export interface SaveCustomProviderRequest {
   readonly modelIds: readonly string[];
 }
 
+/** 内置模型服务商（如 OpenAI ChatGPT / Codex OAuth、GitHub Copilot 等）授权流程状态快照 */
+export interface ModelOAuthOperationStatus {
+  readonly operationId: string;
+  readonly providerId: string;
+  readonly state: "pending" | "completed" | "cancelled" | "error";
+  readonly authUrl?: string;
+  readonly userCode?: string;
+  readonly message?: string;
+  readonly pendingPrompt?: {
+    readonly promptId: string;
+    readonly type: "text" | "secret" | "select" | "manual_code";
+    readonly message: string;
+    readonly placeholder?: string;
+    readonly optional?: boolean;
+    readonly options?: ReadonlyArray<{ readonly value: string; readonly label: string }>;
+  };
+  readonly error?: string;
+}
+
 /** 单轮对话文件变更统计摘要 */
 export interface TurnFileChangeSummary {
   readonly path: string;

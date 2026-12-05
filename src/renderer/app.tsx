@@ -80,6 +80,7 @@ export function StudioApp(): React.ReactElement {
 
   const [promptInput, setPromptInput] = useState("");
   const [promptMode, setPromptMode] = useState<PromptMode>("default");
+  const [chatError, setChatError] = useState<string | null>(null);
   const [workbenchMaximized, setWorkbenchMaximized] = useState(false);
   const [workspaceRevision, setWorkspaceRevision] = useState(0);
 
@@ -270,13 +271,20 @@ export function StudioApp(): React.ReactElement {
       return;
     }
 
+    setChatError(null);
     setPromptInput("");
-    const res = await studioApi.submitTurn(activeProject.id, activeConversation.id, {
-      prompt: text,
-      mode: promptMode,
-      model: modelRef,
-    });
-    setActiveConversation(res.conversation);
+    try {
+      const res = await studioApi.submitTurn(activeProject.id, activeConversation.id, {
+        prompt: text,
+        mode: promptMode,
+        model: modelRef,
+      });
+      setActiveConversation(res.conversation);
+    } catch (err) {
+      // 提交被拦截或失败时恢复用户输入并清晰展示原因，绝不静默吞错
+      setPromptInput(text);
+      setChatError(err instanceof Error ? err.message : dict.chat.sendFailedFallback);
+    }
   };
 
   const handleRequestUndo = async (checkpoint: TurnCheckpointInfo, forceOverwrite = false) => {

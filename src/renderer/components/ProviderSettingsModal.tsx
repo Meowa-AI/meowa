@@ -35,6 +35,8 @@ export function ProviderSettingsModal(
   const [mcpServers, setMcpServers] = useState<readonly ExternalMcpServerStatus[]>([]);
 
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
+  const [activeOAuth, setActiveOAuth] = useState<ModelOAuthOperationStatus | null>(null);
+  const [oauthPromptInput, setOauthPromptInput] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -169,6 +171,51 @@ export function ProviderSettingsModal(
     try {
       const res = await studioApi.deleteMcpServer(serverId);
       setMcpServers(res.servers);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openExternalAuthLink = (url: string) => {
+    if (window.meowaDesktop?.openExternalUrl) {
+      void window.meowaDesktop.openExternalUrl(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+
+  const handleStartProviderOAuth = async (providerId: string) => {
+    setBusyId(providerId);
+    setErrorMsg(null);
+    setOauthPromptInput("");
+    try {
+      const res = await studioApi.startProviderOAuth(providerId);
+      setActiveOAuth(res.operation);
+      if (res.operation.authUrl) {
+        openExternalAuthLink(res.operation.authUrl);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSubmitOAuthPrompt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeOAuth?.pendingPrompt) return;
+    setBusyId(activeOAuth.providerId);
+    setErrorMsg(null);
+    try {
+      const res = await studioApi.respondProviderOAuth(
+        activeOAuth.operationId,
+        activeOAuth.pendingPrompt.promptId,
+        oauthPromptInput,
+      );
+      setOauthPromptInput("");
+      setActiveOAuth(res.operation);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -563,7 +610,7 @@ export function ProviderSettingsModal(
                   }}
                 >
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-semibold">{rt.name}</span>
                       <span
                         className="rounded px-1.5 py-0.5 text-[11px]"
@@ -576,6 +623,28 @@ export function ProviderSettingsModal(
                           ? `${dict.providers.detectedLabel}${rt.version ? ` v${rt.version}` : ""}`
                           : dict.providers.notFoundLabel}
                       </span>
+                      {rt.detected && rt.authStatus === "signed-in" ? (
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[11px]"
+                          style={{
+                            backgroundColor: "var(--ui-bg-surface)",
+                            color: "var(--ui-success)",
+                          }}
+                        >
+                          {dict.providers.signedInBadge}
+                          {rt.accountLabel ? ` · ${rt.accountLabel}` : ""}
+                        </span>
+                      ) : rt.detected && rt.authStatus === "signed-out" ? (
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[11px]"
+                          style={{
+                            backgroundColor: "var(--ui-bg-surface)",
+                            color: "var(--ui-warning)",
+                          }}
+                        >
+                          {dict.providers.signedOutBadge}
+                        </span>
+                      ) : null}
                     </div>
 
                     <label className="flex cursor-pointer items-center gap-1.5 text-xs">
@@ -616,6 +685,26 @@ export function ProviderSettingsModal(
                         color: "var(--ui-text-primary)",
                       }}
                     />
+                    {window.meowaDesktop?.pickExecutable ? (
+                      <button
+                        type="button"
+                        disabled={busyId === rt.id}
+                        onClick={() => {
+                          void window.meowaDesktop?.pickExecutable().then((picked) => {
+                            if (picked) {
+                              setPathDrafts((prev) => ({ ...prev, [rt.id]: picked }));
+                            }
+                          });
+                        }}
+                        className="rounded border px-2.5 py-1 text-xs"
+                        style={{
+                          borderColor: "var(--ui-border-strong)",
+                          color: "var(--ui-text-primary)",
+                        }}
+                      >
+                        {dict.providers.browseBtn}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       disabled={busyId === rt.id}
@@ -745,85 +834,210 @@ export function ProviderSettingsModal(
                   {dict.providers.builtInSection}
                 </h3>
                 <div className="space-y-2">
-                  {providers.map((prov) => (
-                    <div
-                      key={prov.id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2.5"
-                      style={{
-                        backgroundColor: "var(--ui-bg-elevated)",
-                        borderColor: "var(--ui-border)",
-                      }}
-                    >
-                      <div className="min-w-[160px]">
-                        <div className="flex items-center gap-2 text-xs font-medium">
-                          <span>{prov.name}</span>
-                          <span
-                            className="rounded px-1.5 py-0.5 text-[11px]"
+                  {providers.map((prov) => {
+                    const oauthMethod = prov.authMethods.find((m) => m.type === "oauth");
+                    const supportsApiKey =
+                      prov.isCustom || prov.authMethods.some((m) => m.type === "api_key");
+                    const isThisOAuthPending =
+                      activeOAuth?.providerId === prov.id && activeOAuth.state === "pending";
+
+                    return (
+                      <div
+                        key={prov.id}
+                        className="space-y-2 rounded border px-3 py-2.5"
+                        style={{
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          borderColor: "var(--ui-border)",
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-[160px]">
+                            <div className="flex items-center gap-2 text-xs font-medium">
+                              <span>{prov.name}</span>
+                              <span
+                                className="rounded px-1.5 py-0.5 text-[11px]"
+                                style={{
+                                  backgroundColor: "var(--ui-bg-surface)",
+                                  color: prov.configured
+                                    ? "var(--ui-success)"
+                                    : "var(--ui-text-muted)",
+                                }}
+                              >
+                                {prov.configured
+                                  ? dict.providers.configuredTag
+                                  : dict.providers.unconfiguredTag}
+                              </span>
+                            </div>
+                            {prov.baseUrl ? (
+                              <div
+                                className="mt-0.5 text-[11px]"
+                                style={{ color: "var(--ui-text-muted)" }}
+                              >
+                                {prov.baseUrl}
+                              </div>
+                            ) : null}
+                          </div>
+
+                          <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
+                            {oauthMethod ? (
+                              <button
+                                type="button"
+                                disabled={busyId === prov.id || isThisOAuthPending}
+                                onClick={() => void handleStartProviderOAuth(prov.id)}
+                                className="rounded px-2.5 py-1 text-xs font-medium disabled:opacity-50"
+                                style={{
+                                  backgroundColor: "var(--ui-accent)",
+                                  color: "var(--ui-accent-fg)",
+                                }}
+                              >
+                                {oauthMethod.label}
+                              </button>
+                            ) : null}
+
+                            {supportsApiKey ? (
+                              <>
+                                <input
+                                  type="password"
+                                  value={keyInputs[prov.id] ?? ""}
+                                  onChange={(e) =>
+                                    setKeyInputs((prev) => ({
+                                      ...prev,
+                                      [prov.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={dict.providers.apiKeyPlaceholder}
+                                  className="w-44 rounded border px-2 py-1 text-xs outline-none"
+                                  style={{
+                                    backgroundColor: "var(--ui-bg-surface)",
+                                    borderColor: "var(--ui-border)",
+                                    color: "var(--ui-text-primary)",
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={busyId === prov.id || !(keyInputs[prov.id]?.trim())}
+                                  onClick={() => void handleConnectKey(prov.id)}
+                                  className="rounded border px-2.5 py-1 text-xs font-medium disabled:opacity-50"
+                                  style={{
+                                    borderColor: "var(--ui-border-strong)",
+                                    backgroundColor: oauthMethod
+                                      ? "var(--ui-bg-surface)"
+                                      : "var(--ui-accent)",
+                                    color: oauthMethod
+                                      ? "var(--ui-text-primary)"
+                                      : "var(--ui-accent-fg)",
+                                  }}
+                                >
+                                  {dict.providers.connectBtn}
+                                </button>
+                              </>
+                            ) : null}
+
+                            {prov.configured ? (
+                              <button
+                                type="button"
+                                disabled={busyId === prov.id}
+                                onClick={() => void handleDisconnect(prov.id)}
+                                className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs"
+                                style={{
+                                  borderColor: "var(--ui-border-strong)",
+                                  color: "var(--ui-danger)",
+                                }}
+                                title={dict.providers.disconnectBtn}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {isThisOAuthPending ? (
+                          <div
+                            className="space-y-2 rounded border p-2.5 text-xs"
                             style={{
                               backgroundColor: "var(--ui-bg-surface)",
-                              color: prov.configured ? "var(--ui-success)" : "var(--ui-text-muted)",
+                              borderColor: "var(--ui-border-strong)",
                             }}
                           >
-                            {prov.configured
-                              ? dict.providers.configuredTag
-                              : dict.providers.unconfiguredTag}
-                          </span>
-                        </div>
-                        {prov.baseUrl ? (
-                          <div
-                            className="mt-0.5 text-[11px]"
-                            style={{ color: "var(--ui-text-muted)" }}
-                          >
-                            {prov.baseUrl}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span style={{ color: "var(--ui-text-secondary)" }}>
+                                {activeOAuth.message ?? dict.providers.oauthWaitingHint}
+                                {activeOAuth.userCode ? (
+                                  <strong className="ml-2 font-mono text-sm">
+                                    {activeOAuth.userCode}
+                                  </strong>
+                                ) : null}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {activeOAuth.authUrl ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => openExternalAuthLink(activeOAuth.authUrl!)}
+                                    className="rounded border px-2 py-0.5 text-[11px]"
+                                    style={{
+                                      borderColor: "var(--ui-border-strong)",
+                                      color: "var(--ui-text-primary)",
+                                    }}
+                                  >
+                                    {dict.providers.oauthOpenBrowserBtn}
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void studioApi
+                                      .cancelProviderOAuth(activeOAuth.operationId)
+                                      .finally(() => setActiveOAuth(null));
+                                  }}
+                                  className="rounded border px-2 py-0.5 text-[11px]"
+                                  style={{
+                                    borderColor: "var(--ui-danger)",
+                                    color: "var(--ui-danger)",
+                                  }}
+                                >
+                                  {dict.providers.oauthCancelBtn}
+                                </button>
+                              </div>
+                            </div>
+
+                            {activeOAuth.pendingPrompt ? (
+                              <form onSubmit={handleSubmitOAuthPrompt} className="flex gap-2">
+                                <input
+                                  type={
+                                    activeOAuth.pendingPrompt.type === "secret"
+                                      ? "password"
+                                      : "text"
+                                  }
+                                  value={oauthPromptInput}
+                                  onChange={(e) => setOauthPromptInput(e.target.value)}
+                                  placeholder={
+                                    activeOAuth.pendingPrompt.placeholder ??
+                                    activeOAuth.pendingPrompt.message
+                                  }
+                                  className="flex-1 rounded border px-2.5 py-1 font-mono text-xs outline-none"
+                                  style={{
+                                    backgroundColor: "var(--ui-bg-elevated)",
+                                    borderColor: "var(--ui-border)",
+                                    color: "var(--ui-text-primary)",
+                                  }}
+                                />
+                                <button
+                                  type="submit"
+                                  className="rounded px-3 py-1 text-xs font-medium"
+                                  style={{
+                                    backgroundColor: "var(--ui-accent)",
+                                    color: "var(--ui-accent-fg)",
+                                  }}
+                                >
+                                  {dict.providers.oauthSubmitBtn}
+                                </button>
+                              </form>
+                            ) : null}
                           </div>
                         ) : null}
                       </div>
-
-                      <div className="flex flex-1 items-center justify-end gap-2">
-                        <input
-                          type="password"
-                          value={keyInputs[prov.id] ?? ""}
-                          onChange={(e) =>
-                            setKeyInputs((prev) => ({ ...prev, [prov.id]: e.target.value }))
-                          }
-                          placeholder={dict.providers.apiKeyPlaceholder}
-                          className="w-48 rounded border px-2 py-1 text-xs outline-none"
-                          style={{
-                            backgroundColor: "var(--ui-bg-surface)",
-                            borderColor: "var(--ui-border)",
-                            color: "var(--ui-text-primary)",
-                          }}
-                        />
-                        <button
-                          type="button"
-                          disabled={busyId === prov.id || !(keyInputs[prov.id]?.trim())}
-                          onClick={() => void handleConnectKey(prov.id)}
-                          className="rounded px-2.5 py-1 text-xs font-medium disabled:opacity-50"
-                          style={{
-                            backgroundColor: "var(--ui-accent)",
-                            color: "var(--ui-accent-fg)",
-                          }}
-                        >
-                          {dict.providers.connectBtn}
-                        </button>
-                        {prov.configured ? (
-                          <button
-                            type="button"
-                            disabled={busyId === prov.id}
-                            onClick={() => void handleDisconnect(prov.id)}
-                            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs"
-                            style={{
-                              borderColor: "var(--ui-border-strong)",
-                              color: "var(--ui-danger)",
-                            }}
-                            title={dict.providers.disconnectBtn}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </section>
             </div>
