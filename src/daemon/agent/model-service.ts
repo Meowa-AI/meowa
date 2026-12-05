@@ -154,6 +154,43 @@ export class ModelCatalogService {
     await this.#savePreferences();
   }
 
+  /**
+   * 从已启用模型列表中挑选轻量辅助模型（Auxiliary Slot）：
+   * 默认严格限制在同一供应商内匹配 haiku / flash / mini / nano 等轻量型号，防止跨供应商静默外发上下文与截图；
+   * 若同供应商无轻量型号（且未显式开启 allowCrossProvider），安全回退至当前主模型。
+   */
+  selectAuxiliaryCandidateFromList(
+    primaryModel: AgentModelRef,
+    availableModels: readonly AgentModelRef[],
+    options?: { readonly allowCrossProvider?: boolean },
+  ): AgentModelRef {
+    const lightPattern = /\b(?:haiku|flash|mini|nano|lite|small)\b/iu;
+    const sameProviderLight = availableModels.find(
+      (m) => m.provider === primaryModel.provider && lightPattern.test(m.id),
+    );
+    if (sameProviderLight) {
+      return sameProviderLight;
+    }
+
+    if (options?.allowCrossProvider === true) {
+      const anyLight = availableModels.find((m) => lightPattern.test(m.id));
+      if (anyLight) {
+        return anyLight;
+      }
+    }
+
+    return primaryModel;
+  }
+
+  async resolveAuxiliaryModel(
+    primaryModel: AgentModelRef,
+    options?: { readonly allowCrossProvider?: boolean },
+  ): Promise<AgentModelRef> {
+    const catalog = await this.listAvailableModels();
+    const refs = catalog.models.map((m) => ({ provider: m.provider, id: m.id }));
+    return this.selectAuxiliaryCandidateFromList(primaryModel, refs, options);
+  }
+
   /** 列出所有内置及自定义模型服务商的连接状态 */
   async listProviders(): Promise<readonly ModelProviderSummary[]> {
     const runtime = await this.initialize();

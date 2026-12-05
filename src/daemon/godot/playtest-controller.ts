@@ -544,6 +544,17 @@ export class PlaytestController {
     }
   }
 
+  /** 向已连接的 Godot 预览探针推送实时手感标量字典（仅接受 number / boolean） */
+  async pushLiveTuning(values: Readonly<Record<string, number | boolean>>): Promise<boolean> {
+    if (!this.isConnected()) return false;
+    try {
+      await this.#sendProbeCommand("apply_tuning", { values }, 1500);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async inspectState(
     options: {
       readonly nodePath?: string;

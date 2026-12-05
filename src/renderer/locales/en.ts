@@ -93,6 +93,12 @@ export const enUS: TranslationDictionary = {
     webStoppedHint:
       "Click Run Preview above to launch the local loopback static/HMR server and diagnostic bridge.",
     smokeCheckPassed: "Headless smoke check passed (60 frames, 0 errors).",
+    tuningBtn: "Live Tuning",
+    tuningSaveBtn: "Save to Disk",
+    tuningDiscardBtn: "Reset Draft",
+    tuningEmptyHint:
+      "No tuning file declared yet (Godot: data/tuning.json · Web: public/tuning.json).",
+    tuningSavedNotice: "Tuning parameters saved atomically with Undo revision.",
   },
   providers: {
     modalTitle: "Coding Agents, Meowa Cloud, Providers & Engines",

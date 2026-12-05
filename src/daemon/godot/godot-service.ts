@@ -1134,6 +1134,16 @@ export class GodotPreviewManager {
     this.#sessions.delete(key);
   }
 
+  /** 仅向 "main" 主预览视口推送实时手感调参草稿（严禁流入 candidate:* 验证作用域） */
+  async pushLiveTuningToMainScope(
+    projectId: string,
+    values: Readonly<Record<string, number | boolean>>,
+  ): Promise<boolean> {
+    const mainSession = this.#sessions.get(this.#scopeKey(projectId, "main"));
+    if (!mainSession) return false;
+    return mainSession.playtestController.pushLiveTuning(values);
+  }
+
   async runPlaytestSteps(input: {
     readonly projectId: string;
     readonly steps: readonly GodotPlaytestStep[];

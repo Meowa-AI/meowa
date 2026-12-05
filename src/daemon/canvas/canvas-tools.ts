@@ -2,7 +2,10 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { SfxSynthPreset } from "@meowa/godot-exporters";
-import type { CanonicalCanvasElement } from "../../shared/canvas-contract.js";
+import type {
+  CanonicalCanvasElement,
+  GameDataTableDocument,
+} from "../../shared/canvas-contract.js";
 import type { ProjectState } from "../../shared/contracts.js";
 import type { RegisteredMeowaTool } from "../mcp/mcp-hub.js";
 import type { CanvasWorkspaceService } from "./canvas-service.js";
@@ -35,6 +38,98 @@ export function createCanvasRegisteredTools(
             readOnly: true,
           });
           return jsonResult(board);
+        },
+      }),
+    },
+    {
+      readOnlySafe: true,
+      definition: defineTool({
+        name: "canvas_read_document",
+        label: "Read Bound GDD Markdown Document",
+        description:
+          "Read a workspace-bound Markdown game design document (such as 'design/gdd.md') along with its SHA-256 revision.",
+        parameters: Type.Object({
+          relativePath: Type.String({
+            description: "Workspace-relative Markdown path, e.g. 'design/gdd.md'.",
+          }),
+        }),
+        execute: async (_callId, input, signal) => {
+          signal?.throwIfAborted();
+          return jsonResult(await canvasService.readBoundDocument(project, input.relativePath));
+        },
+      }),
+    },
+    {
+      readOnlySafe: false,
+      definition: defineTool({
+        name: "canvas_write_document",
+        label: "Write Bound GDD Markdown Document",
+        description:
+          "Atomically write a workspace-bound Markdown game design document and synchronize its InfiniteCanvas preview excerpt.",
+        parameters: Type.Object({
+          relativePath: Type.String({
+            description: "Workspace-relative Markdown path, e.g. 'design/gdd.md'.",
+          }),
+          content: Type.String({ description: "Full Markdown text." }),
+          expectedSha256: Type.Optional(Type.String()),
+        }),
+        execute: async (_callId, input, signal) => {
+          signal?.throwIfAborted();
+          return jsonResult(
+            await canvasService.writeBoundDocument({
+              project,
+              relativePath: input.relativePath,
+              content: input.content,
+              expectedSha256: input.expectedSha256,
+            }),
+          );
+        },
+      }),
+    },
+    {
+      readOnlySafe: true,
+      definition: defineTool({
+        name: "canvas_read_table",
+        label: "Read Bound Game Balance Table",
+        description:
+          "Read a structured game balance data table ('data/*.table.json') and its SHA-256 hash.",
+        parameters: Type.Object({
+          relativePath: Type.String({
+            description: "Workspace-relative table path, e.g. 'data/enemies.table.json'.",
+          }),
+        }),
+        execute: async (_callId, input, signal) => {
+          signal?.throwIfAborted();
+          return jsonResult(await canvasService.readBoundTable(project, input.relativePath));
+        },
+      }),
+    },
+    {
+      readOnlySafe: false,
+      definition: defineTool({
+        name: "canvas_write_table",
+        label: "Write Bound Game Balance Table & Derived CSV",
+        description:
+          "Atomically write a structured game balance table ('data/*.table.json') and optionally export its Godot keep-CSV companion.",
+        parameters: Type.Object({
+          relativePath: Type.String({
+            description: "Workspace-relative table path, e.g. 'data/enemies.table.json'.",
+          }),
+          table: Type.Record(Type.String(), Type.Unknown()),
+          derivedCsvPath: Type.Optional(Type.String()),
+          expectedSha256: Type.Optional(Type.String()),
+        }),
+        execute: async (_callId, input, signal) => {
+          signal?.throwIfAborted();
+          return jsonResult(
+            await canvasService.writeBoundTable({
+              project,
+              relativePath: input.relativePath,
+              table: input.table as unknown as GameDataTableDocument,
+              derivedCsvPath: input.derivedCsvPath,
+              expectedSha256: input.expectedSha256,
+            }),
+          );
         },
       }),
     },

@@ -24,6 +24,7 @@ import {
 } from "../../shared/credential-vault.js";
 import { constantTimeTokenEquals } from "../access.js";
 import { terminateProjectProcess } from "../process-lifecycle.js";
+import { createProgressiveToolBridgeDefinitions } from "./bm25-tool-deferral.js";
 
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 
@@ -439,6 +440,21 @@ export class MeowaMcpHub {
       }
     }
 
+    const baseToolsSnapshot = [...tools];
+    const baseReadOnlySnapshot = new Set(readOnlyToolNames);
+    const bridgeDefs = createProgressiveToolBridgeDefinitions({
+      getCatalog: async () => ({
+        tools: baseToolsSnapshot,
+        readOnlyToolNames: baseReadOnlySnapshot,
+      }),
+      getTrusted: () => params.trusted,
+      getDynamicMode: params.getDynamicMode,
+    });
+    for (const bTool of bridgeDefs) {
+      readOnlyToolNames.add(bTool.name);
+      tools.push(bTool);
+    }
+
     return { tools, readOnlyToolNames };
   }
 
@@ -448,9 +464,13 @@ export class MeowaMcpHub {
     mode: PromptMode,
   ): Promise<readonly ToolDefinition[]> {
     const collected: ToolDefinition[] = [];
+    const readOnlyNames = new Set<string>(["read", "grep", "find", "ls"]);
     for (const provider of this.#providers) {
       const items = await provider(project);
       for (const item of items) {
+        if (item.readOnlySafe) {
+          readOnlyNames.add(item.definition.name);
+        }
         if (mode === "plan" && !item.readOnlySafe) {
           continue;
         }
@@ -498,6 +518,18 @@ export class MeowaMcpHub {
         }
       }
     }
+
+    const baseSnapshot = [...collected];
+    const roSnapshot = new Set(readOnlyNames);
+    const bridgeTools = createProgressiveToolBridgeDefinitions({
+      getCatalog: async () => ({
+        tools: baseSnapshot,
+        readOnlyToolNames: roSnapshot,
+      }),
+      getTrusted: () => Boolean(project.trustedAt),
+      getDynamicMode: () => mode,
+    });
+    collected.push(...bridgeTools);
 
     return collected;
   }

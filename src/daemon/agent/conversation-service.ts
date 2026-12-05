@@ -239,6 +239,34 @@ export class ConversationService {
           reason: `PLAN_MODE_READ_ONLY: Tool "${params.toolName}" is blocked while conversation is in Plan mode.`,
         };
       }
+      // 纵深防御：若通过渐进桥 tool_call 间接调用工具，在外层钩子同步核验每一个被调用目标的只读与信任权限
+      if (params.toolName === "tool_call" && params.args && typeof params.args === "object") {
+        const argRec = params.args as {
+          name?: unknown;
+          calls?: ReadonlyArray<{ name?: unknown }>;
+        };
+        const targetNames: string[] = [];
+        if (typeof argRec.name === "string") targetNames.push(argRec.name);
+        if (Array.isArray(argRec.calls)) {
+          for (const item of argRec.calls) {
+            if (item && typeof item.name === "string") targetNames.push(item.name);
+          }
+        }
+        for (const targetName of targetNames) {
+          if (!params.trusted && !params.readOnlyToolNames.has(targetName)) {
+            return {
+              block: true,
+              reason: `UNTRUSTED_WORKSPACE_READ_ONLY: Underlying tool "${targetName}" via tool_call is blocked.`,
+            };
+          }
+          if (params.mode === "plan" && !params.readOnlyToolNames.has(targetName)) {
+            return {
+              block: true,
+              reason: `PLAN_MODE_READ_ONLY: Underlying tool "${targetName}" via tool_call is blocked in Plan mode.`,
+            };
+          }
+        }
+      }
       if (params.loopBreaker) {
         const check = params.loopBreaker.recordCall(params.toolName, params.args);
         if (check.action === "block") {

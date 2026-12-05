@@ -88,6 +88,11 @@ export const zhCN = {
     godotAgentControlling: "Agent 正在自动试玩验证中...",
     webStoppedHint: "点击上方「运行预览」启动本地回环静态/热重载服务器与诊断桥。",
     smokeCheckPassed: "无头冒烟检查通过（60 帧零异常）。",
+    tuningBtn: "实时手感调参",
+    tuningSaveBtn: "固化落盘",
+    tuningDiscardBtn: "还原默认",
+    tuningEmptyHint: "工程内尚未声明调参表（Godot: data/tuning.json · Web: public/tuning.json）。",
+    tuningSavedNotice: "已原子保存手感参数并记入可撤回修订序列。",
   },
   providers: {
     modalTitle: "Agent 运行时、Meowa 云账号、模型与引擎设置",

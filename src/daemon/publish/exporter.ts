@@ -198,9 +198,22 @@ export class GameExportPackager {
     );
     await writeFile(archivePath, zipBytes);
 
+    // 判定当前打包产物是否具备真实可运行构建产物（而非把原始 .tscn/.gd 源码包谎报为正式发布包）
+    const hasCompiledGodotArtifact = entries.some(
+      (e) => e.relativePath.endsWith(".pck") || e.relativePath.endsWith(".wasm"),
+    );
+    const hasRawGodotScenes = entries.some((e) => e.relativePath.endsWith(".tscn"));
+    const exportMode: "release_build" | "source_archive" =
+      target === "web-zip" && !hasRawGodotScenes && hasIndexHtml
+        ? "release_build"
+        : hasCompiledGodotArtifact
+          ? "release_build"
+          : "source_archive";
+
     return {
       ok: true,
       target,
+      exportMode,
       archivePath,
       archiveSizeBytes: zipBytes.byteLength,
       buildHash32,

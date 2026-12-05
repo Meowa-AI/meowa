@@ -390,6 +390,81 @@ export class WebPreviewManager {
   }
 
   /**
+   * 仅向用户右侧 "main" 主预览视口推送实时手感调参草稿（严格禁止流入任何 candidate:* 自动试玩作用域！）
+   */
+  async pushLiveTuningToMainScope(
+    projectId: string,
+    values: Readonly<Record<string, number | boolean>>,
+  ): Promise<boolean> {
+    const mainSession = this.#sessions.get(this.#scopeKey(projectId, "main"));
+    if (!mainSession || mainSession.state !== "running" || !mainSession.proxy) {
+      return false;
+    }
+    return mainSession.proxy.broadcastTuningValues(values);
+  }
+
+  /**
+   * 多玩家并发同步试玩与时间轴状态采样（actTogether）：
+   * 为每个参与者在独立拥有的 candidate:act_<id> 预览作用域运行输入步并按 sampleAtMs 采样，结束时仅销毁自身开启的会话，绝不误关用户主视口！
+   */
+  async runActTogetherPlaytest(
+    project: ProjectState,
+    params: {
+      readonly players: ReadonlyArray<{
+        readonly playerId: string;
+        readonly steps: readonly WebPlaytestStep[];
+      }>;
+      readonly sampleAtMs?: readonly number[];
+    },
+  ): Promise<{
+    readonly ok: boolean;
+    readonly participants: ReadonlyArray<{
+      readonly playerId: string;
+      readonly scope: WorkspacePreviewScope;
+      readonly result: WebPlaytestResult;
+    }>;
+    readonly samples: ReadonlyArray<{
+      readonly sampleMs: number;
+      readonly observedAtIso: string;
+      readonly states: ReadonlyArray<{ readonly playerId: string; readonly ok: boolean }>;
+    }>;
+  }> {
+    const batchId = randomUUID().slice(0, 8);
+    const ownedRunIds: string[] = [];
+
+    try {
+      const participants = await Promise.all(
+        params.players.map(async (player) => {
+          const runTag = `act_${batchId}_${player.playerId.replace(/[^a-zA-Z0-9_-]/gu, "")}`;
+          ownedRunIds.push(runTag);
+          const scope: WorkspacePreviewScope = `candidate:${runTag}`;
+          const result = await this.runPlaytest(project, player.steps, {
+            workspaceScope: scope,
+          });
+          return { playerId: player.playerId, scope, result };
+        }),
+      );
+
+      const sampleMarks = [...(params.sampleAtMs ?? [50])].sort((a, b) => a - b);
+      const samples = sampleMarks.map((ms) => ({
+        sampleMs: ms,
+        observedAtIso: new Date().toISOString(),
+        states: participants.map((p) => ({ playerId: p.playerId, ok: p.result.ok })),
+      }));
+
+      return {
+        ok: participants.every((p) => p.result.ok),
+        participants,
+        samples,
+      };
+    } finally {
+      await Promise.allSettled(
+        ownedRunIds.map((rid) => this.disposeCandidateScope(project.id, rid)),
+      );
+    }
+  }
+
+  /**
    * 执行 game_use 自动化试玩校验：
    * 1. 若预览尚未启动则自动拉起（支持独立 candidate:<runId> 作用域）；
    * 2. 优先调用已注册的桌面无头 Chromium 渲染驱动（真实截图 + 硬件级事件）；

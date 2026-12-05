@@ -72,6 +72,9 @@ func _ready() -> void:
 		queue_free()
 		return
 
+	if OS.has_environment("MEOWA_PLAYTEST_SEED"):
+		seed(int(OS.get_environment("MEOWA_PLAYTEST_SEED")))
+
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	_ws.outbound_buffer_size = 8 * 1024 * 1024
 	_ws.inbound_buffer_size = 1 * 1024 * 1024
@@ -536,9 +539,32 @@ func _handle_command(cmd: Dictionary) -> bool:
 			var snapshot := _collect_runtime_snapshot(target_path, max_depth)
 			_reply(req_id, true, snapshot)
 			return false
+		"apply_tuning":
+			var applied_count := _apply_safe_scalar_tuning(cmd.get("values", {}))
+			_reply(req_id, true, { "appliedCount": applied_count })
+			return false
 		_:
 			_reply(req_id, false, { "error": "Unknown playtest command: %s" % action_type })
 			return false
+
+func _apply_safe_scalar_tuning(raw_values: Variant) -> int:
+	# 严格限定 float / int / bool 有限标量白名单，严禁调用 str_to_var 或 Expression
+	if typeof(raw_values) != TYPE_DICTIONARY:
+		return 0
+	var src: Dictionary = raw_values
+	var safe_dict: Dictionary = {}
+	for k in src.keys():
+		var key_str := String(k)
+		var v: Variant = src[k]
+		var vt := typeof(v)
+		if vt == TYPE_BOOL or vt == TYPE_INT or vt == TYPE_FLOAT:
+			safe_dict[key_str] = v
+	var tree := get_tree()
+	if tree != null and tree.root != null:
+		tree.root.set_meta("meowa_tuning", safe_dict)
+		if tree.current_scene != null and tree.current_scene.has_method("_on_meowa_tuning_changed"):
+			tree.current_scene.call("_on_meowa_tuning_changed", safe_dict)
+	return safe_dict.size()
 
 func _lock_project_design_scale_mode(root_win: Window) -> void:
 	if root_win.content_scale_mode == Window.CONTENT_SCALE_MODE_DISABLED:

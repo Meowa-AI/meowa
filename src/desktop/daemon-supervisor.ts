@@ -2,6 +2,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { signalProcessTree } from "../daemon/process-lifecycle.js";
+import type {
+  DaemonOffscreenPlaytestIpcRequest,
+  DaemonOffscreenPlaytestIpcResponse,
+} from "../daemon/infra/offscreen-runner-client.js";
+import type { HeadlessBrowserPlaytestRunner } from "../daemon/web-preview/web-preview-service.js";
 import { DEFAULT_DAEMON_HOST, ENV_KEYS } from "../shared/brand.js";
 import type {
   CredentialVaultProvider,
@@ -36,6 +41,7 @@ export class DaemonSupervisor {
       readonly dataDirectory: string;
       readonly allowedOrigins: readonly string[];
       readonly vault?: CredentialVaultProvider;
+      readonly offscreenPlaytestRunner?: HeadlessBrowserPlaytestRunner;
     },
   ) {}
 
@@ -72,6 +78,7 @@ export class DaemonSupervisor {
       MEOWA_PROJECT_PROCESS_IPC: "1",
       // 显式声明父进程已挂载 safeStorage 凭据代理 IPC 通道（避免与 Vitest 等测试池的内部 process.send 冲突）
       ...(this.options.vault ? { MEOWA_VAULT_IPC: "1" } : {}),
+      ...(this.options.offscreenPlaytestRunner ? { MEOWA_OFFSCREEN_WEB_IPC: "1" } : {}),
       [ENV_KEYS.daemonHost]: DEFAULT_DAEMON_HOST,
       [ENV_KEYS.daemonPort]: "0",
       [ENV_KEYS.daemonTokenStdin]: "1",
@@ -107,6 +114,11 @@ export class DaemonSupervisor {
 
       if (rec.channel === "meowa:vault-op" && typeof rec.requestId === "string") {
         void this.#handleVaultIpcRequest(child, msg as DaemonVaultIpcRequest);
+        return;
+      }
+
+      if (rec.channel === "meowa:offscreen-playtest" && typeof rec.requestId === "string") {
+        void this.#handleOffscreenPlaytestRequest(child, msg as DaemonOffscreenPlaytestIpcRequest);
       }
     });
 
@@ -220,6 +232,42 @@ export class DaemonSupervisor {
       } else {
         reply({ ok: false, error: "未知凭据保险箱操作类型" });
       }
+    } catch (err) {
+      reply({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** 处理来自本地守护进程的沙箱离屏 Chromium 试玩与像素抓取请求 */
+  async #handleOffscreenPlaytestRequest(
+    child: ChildProcess,
+    req: DaemonOffscreenPlaytestIpcRequest,
+  ): Promise<void> {
+    const reply = (
+      res: Omit<DaemonOffscreenPlaytestIpcResponse, "channel" | "requestId">,
+    ) => {
+      if (child.connected && child.send) {
+        child.send({
+          channel: "meowa:offscreen-playtest-reply",
+          requestId: req.requestId,
+          ...res,
+        } satisfies DaemonOffscreenPlaytestIpcResponse);
+      }
+    };
+
+    if (!this.options.offscreenPlaytestRunner) {
+      reply({ ok: false, error: "桌面宿主尚未挂载离屏 Chromium 试玩执行器" });
+      return;
+    }
+
+    try {
+      const outcome = await this.options.offscreenPlaytestRunner({
+        proxyUrl: req.proxyUrl,
+        steps: req.steps,
+      });
+      reply({ ok: true, reply: outcome });
     } catch (err) {
       reply({
         ok: false,

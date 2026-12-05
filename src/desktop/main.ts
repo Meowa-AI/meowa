@@ -20,6 +20,7 @@ import type { GodotNativeWindowLayout } from "../shared/godot.js";
 import { DaemonSupervisor } from "./daemon-supervisor.js";
 import { GodotNativeWindowHost } from "./godot-window-host.js";
 import { handleStudioWindowOpen } from "./meowa-game-sign-in.js";
+import { runElectronOffscreenWebPlaytest } from "./offscreen-web-runner.js";
 import { DesktopSafeCredentialVault } from "./safe-credentials.js";
 
 const desktopDir = path.dirname(fileURLToPath(import.meta.url));
@@ -270,6 +271,7 @@ void app.whenReady().then(async () => {
     dataDirectory: path.join(userDataDir, "studio-data"),
     allowedOrigins: useBuiltRenderer ? ["file://", "null"] : [devRendererOrigin],
     vault,
+    offscreenPlaytestRunner: (params) => runElectronOffscreenWebPlaytest(params),
   });
 
   supervisor.onStateChanged((state) => {

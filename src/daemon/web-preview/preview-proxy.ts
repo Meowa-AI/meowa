@@ -35,6 +35,7 @@ export interface MeowaPreviewProxyHandle {
   readonly port: number;
   readonly hasConnectedPage: () => boolean;
   reload(): void;
+  broadcastTuningValues(values: Readonly<Record<string, number | boolean>>): boolean;
   dispatchBridgePlaytest(
     steps: readonly WebPlaytestStep[],
     timeoutMs?: number,
@@ -342,6 +343,16 @@ export async function createMeowaPreviewProxy(
         client.write(msg);
       }
     },
+    broadcastTuningValues(values) {
+      if (sseClients.size === 0) {
+        return false;
+      }
+      const msg = `data: ${JSON.stringify({ type: "tuning", values })}\n\n`;
+      for (const client of sseClients) {
+        client.write(msg);
+      }
+      return true;
+    },
     dispatchBridgePlaytest(steps, timeoutMs = 10_000) {
       const activeClient = [...sseClients][0];
       if (!activeClient) {
@@ -464,6 +475,24 @@ function buildClientBridgeScript(): string {
     return new Promise(function(r) { setTimeout(r, Math.max(0, Math.min(15000, ms || 0))); });
   }
 
+  // 维护实时手感热调参有限标量状态并派发 CustomEvent("meowa:tuning")
+  window.__meowaLiveTuning = window.__meowaLiveTuning || {};
+  function applyLiveTuning(values) {
+    if (!values || typeof values !== "object") return;
+    for (const k of Object.keys(values)) {
+      const v = values[k];
+      if (typeof v === "number" || typeof v === "boolean") {
+        window.__meowaLiveTuning[k] = v;
+      }
+    }
+    try {
+      if (window.__meowaPlaytest && typeof window.__meowaPlaytest.applyTuning === "function") {
+        window.__meowaPlaytest.applyTuning(Object.assign({}, window.__meowaLiveTuning));
+      }
+      window.dispatchEvent(new CustomEvent("meowa:tuning", { detail: Object.assign({}, window.__meowaLiveTuning) }));
+    } catch (_) {}
+  }
+
   async function executePlaytest(requestId, steps) {
     let executed = 0;
     let lastEval = undefined;
@@ -552,6 +581,8 @@ function buildClientBridgeScript(): string {
         currentReload = msg.reload;
       } else if (msg.type === "playtest") {
         executePlaytest(msg.requestId, msg.steps);
+      } else if (msg.type === "tuning" && msg.values) {
+        applyLiveTuning(msg.values);
       }
     } catch (_) {}
   };

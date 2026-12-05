@@ -7,12 +7,16 @@ import {
   Globe,
   Play,
   RefreshCw,
+  RotateCcw,
+  Save,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Terminal,
   Wrench,
 } from "lucide-react";
 import { isProjectTrustedToRun, type ProjectState } from "../../shared/contracts.js";
+import type { GameTuningStateView } from "../../shared/game-tuning.js";
 import type {
   GodotDiagnosticEntry,
   GodotPreviewMode,
@@ -57,6 +61,8 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
     readonly text: string;
   } | null>(null);
   const [showConsole, setShowConsole] = useState(false);
+  const [showTuning, setShowTuning] = useState(false);
+  const [tuningState, setTuningState] = useState<GameTuningStateView | null>(null);
 
   useEffect(() => {
     setEngineTab(project.engineKind === "web" ? "web" : "godot");
@@ -65,14 +71,18 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
 
   const refreshStatuses = useCallback(async () => {
     try {
-      const [gStatus, gDiag, wStatus] = await Promise.all([
+      const [gStatus, gDiag, wStatus, tState] = await Promise.all([
         studioApi.getGodotStatus(project.id),
         studioApi.getGodotDiagnostics(project.id, 80),
         studioApi.getWebPreviewStatus(project.id),
+        studioApi.getGameTuning(project.id).catch(() => null),
       ]);
       setGodotStatus(gStatus);
       setGodotDiagnostics(gDiag.entries);
       setWebStatus(wStatus);
+      if (tState) {
+        setTuningState(tState);
+      }
     } catch {
       // 忽略瞬时轮询波动
     }
@@ -212,6 +222,44 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
   const handleReloadWeb = async () => {
     const status = await studioApi.reloadWebPreview(project.id);
     setWebStatus(status);
+  };
+
+  const handleTuningPatch = async (paramId: string, nextVal: number | boolean) => {
+    try {
+      const res = await studioApi.pushLiveGameTuning(project.id, { [paramId]: nextVal });
+      setTuningState(res.state);
+    } catch (err) {
+      setBannerMsg({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleSaveTuning = async () => {
+    setBusy(true);
+    try {
+      const res = await studioApi.saveGameTuning(project.id);
+      setTuningState(res.state);
+      setBannerMsg({ kind: "success", text: dict.preview.tuningSavedNotice });
+    } catch (err) {
+      setBannerMsg({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDiscardTuning = async () => {
+    setBusy(true);
+    try {
+      const clean = await studioApi.discardGameTuning(project.id);
+      setTuningState(clean);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const godotStreamUrl = godotStatus ? resolveGodotStreamWsUrl(godotStatus) : null;
@@ -446,22 +494,44 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
           )}
         </div>
 
-        {/* 右侧诊断抽屉开关 */}
-        <button
-          type="button"
-          onClick={() => setShowConsole((v) => !v)}
-          className="inline-flex items-center gap-1 rounded border px-2 py-1"
-          style={{
-            borderColor: errorCount > 0 ? "var(--ui-danger)" : "var(--ui-border-strong)",
-            color: errorCount > 0 ? "var(--ui-danger)" : "var(--ui-text-secondary)",
-          }}
-        >
-          <Terminal className="h-3.5 w-3.5" />
-          <span>
-            {dict.preview.diagnosticsTitle}
-            {errorCount > 0 ? ` (${errorCount})` : ""}
-          </span>
-        </button>
+        {/* 右侧实时调参与诊断抽屉开关 */}
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowTuning((v) => !v)}
+            className="inline-flex items-center gap-1 rounded border px-2 py-1"
+            style={{
+              borderColor: tuningState?.hasDirtyDraft
+                ? "var(--ui-accent)"
+                : "var(--ui-border-strong)",
+              color: tuningState?.hasDirtyDraft
+                ? "var(--ui-accent)"
+                : "var(--ui-text-secondary)",
+            }}
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>
+              {dict.preview.tuningBtn}
+              {tuningState?.hasDirtyDraft ? " *" : ""}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowConsole((v) => !v)}
+            className="inline-flex items-center gap-1 rounded border px-2 py-1"
+            style={{
+              borderColor: errorCount > 0 ? "var(--ui-danger)" : "var(--ui-border-strong)",
+              color: errorCount > 0 ? "var(--ui-danger)" : "var(--ui-text-secondary)",
+            }}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            <span>
+              {dict.preview.diagnosticsTitle}
+              {errorCount > 0 ? ` (${errorCount})` : ""}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* 状态提示条 */}
@@ -567,6 +637,102 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
           </div>
         )}
       </div>
+
+      {/* 底部可折叠实时手感调参面板（免重启、零 Token 热推 + 一键原子落盘） */}
+      {showTuning ? (
+        <div
+          className="max-h-48 shrink-0 overflow-y-auto border-t p-3 text-xs"
+          style={{
+            backgroundColor: "var(--ui-bg-surface)",
+            borderColor: "var(--ui-border)",
+          }}
+        >
+          <div className="mb-2 flex items-center justify-between">
+            <span className="font-medium" style={{ color: "var(--ui-text-primary)" }}>
+              {dict.preview.tuningBtn}
+              {tuningState ? ` (${tuningState.relativePath})` : ""}
+            </span>
+            {tuningState && tuningState.parameters.length > 0 ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy || !tuningState.hasDirtyDraft}
+                  onClick={() => void handleDiscardTuning()}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-0.5 disabled:opacity-50"
+                  style={{
+                    borderColor: "var(--ui-border-strong)",
+                    color: "var(--ui-text-secondary)",
+                  }}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>{dict.preview.tuningDiscardBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !tuningState.hasDirtyDraft}
+                  onClick={() => void handleSaveTuning()}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium disabled:opacity-50"
+                  style={{
+                    backgroundColor: "var(--ui-accent)",
+                    color: "var(--ui-accent-fg)",
+                  }}
+                >
+                  <Save className="h-3 w-3" />
+                  <span>{dict.preview.tuningSaveBtn}</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {!tuningState || tuningState.parameters.length === 0 ? (
+            <div style={{ color: "var(--ui-text-muted)" }}>{dict.preview.tuningEmptyHint}</div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {tuningState.parameters.map((param) => (
+                <div
+                  key={param.id}
+                  className="flex items-center justify-between gap-3 rounded border px-2.5 py-1.5"
+                  style={{
+                    backgroundColor: "var(--ui-bg-muted)",
+                    borderColor: "var(--ui-border)",
+                  }}
+                >
+                  <span className="truncate" style={{ color: "var(--ui-text-primary)" }}>
+                    {param.label}
+                  </span>
+                  {param.type === "boolean" ? (
+                    <input
+                      type="checkbox"
+                      checked={param.value}
+                      onChange={(e) => void handleTuningPatch(param.id, e.target.checked)}
+                    />
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="range"
+                        min={param.min}
+                        max={param.max}
+                        step={param.step ?? 1}
+                        value={param.value}
+                        onChange={(e) =>
+                          void handleTuningPatch(param.id, Number(e.target.value))
+                        }
+                        className="w-24"
+                      />
+                      <span
+                        className="w-10 text-right font-mono text-[11px]"
+                        style={{ color: "var(--ui-text-secondary)" }}
+                      >
+                        {param.value}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
 
       {/* 底部可折叠实时诊断日志面板 */}
       {showConsole ? (

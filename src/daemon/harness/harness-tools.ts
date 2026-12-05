@@ -5,6 +5,8 @@ import { Type } from "typebox";
 import type { ProjectState } from "../../shared/contracts.js";
 import type { GodotAuthoritativeSceneOp } from "../../shared/harness-contracts.js";
 import type { RegisteredMeowaTool } from "../mcp/mcp-hub.js";
+import type { GameContextGraphService } from "./game-context-graph.js";
+import type { GamePtcRuntime } from "./game-ptc-runtime.js";
 import type { GameTurnOrchestrator } from "./game-turn-orchestrator.js";
 import {
   HysteresisImageOffloader,
@@ -24,6 +26,8 @@ export function createHarnessRegisteredTools(
   contextServices?: {
     readonly spillManager: ToolOutputSpillManager;
     readonly imageOffloader: HysteresisImageOffloader;
+    readonly contextGraph?: GameContextGraphService;
+    readonly ptcRuntime?: GamePtcRuntime;
   },
 ): RegisteredMeowaTool[] {
   return [
@@ -207,6 +211,71 @@ export function createHarnessRegisteredTools(
                   ],
                   details: { imageId: input.imageId, byteLength: recalled.byteLength },
                 };
+              },
+            }),
+          },
+        ]
+      : []),
+    ...(contextServices?.contextGraph
+      ? [
+          {
+            readOnlySafe: true,
+            definition: defineTool({
+              name: "meowa_query_context_graph",
+              label: "Query Game Context Lineage Graph",
+              description:
+                "Query cross-file game lineage (GDD <-> Data Tables <-> Scenes <-> GDScript/TS Scripts <-> Assets) and broken reference diagnostics.",
+              parameters: Type.Object({
+                query: Type.String({
+                  description:
+                    "Keyword, file path, node name, or resource path to inspect upstream/downstream edges.",
+                }),
+                limit: Type.Optional(Type.Number({ minimum: 1, maximum: 50 })),
+              }),
+              execute: async (_callId, input, signal) => {
+                signal?.throwIfAborted();
+                const res = await contextServices.contextGraph!.queryContextNeighborhood(
+                  project.workspacePath,
+                  input.query,
+                  input.limit,
+                );
+                return jsonToolResult(res);
+              },
+            }),
+          },
+        ]
+      : []),
+    ...(contextServices?.ptcRuntime
+      ? [
+          {
+            readOnlySafe: false,
+            definition: defineTool({
+              name: "run_game_script",
+              label: "Run Sandboxed Game Batch Script (PTC)",
+              description:
+                "Execute a short JavaScript batch script inside an isolated `--permission` process with access only to `ctx.inspectScene`, `ctx.sceneTxn`, `ctx.readTable`, `ctx.writeTable`, `ctx.queryGraph`, `ctx.checkPixelArt`, and `ctx.getTuning`.",
+              parameters: Type.Object({
+                code: Type.String({
+                  description:
+                    "Async JS body using `ctx.*` methods (e.g. `await ctx.sceneTxn('scenes/level.tscn', ops); return { ok: true };`).",
+                }),
+                runId: Type.Optional(Type.String()),
+                timeoutMs: Type.Optional(Type.Number({ minimum: 200, maximum: 20000 })),
+                maxToolCalls: Type.Optional(Type.Number({ minimum: 1, maximum: 200 })),
+              }),
+              execute: async (_callId, input, signal) => {
+                signal?.throwIfAborted();
+                const out = await contextServices.ptcRuntime!.executeGameScript({
+                  project,
+                  code: input.code,
+                  runId: input.runId,
+                  timeoutMs: input.timeoutMs,
+                  maxToolCalls: input.maxToolCalls,
+                });
+                if (!out.ok) {
+                  throw new Error(out.error ?? "Sandboxed PTC game script failed.");
+                }
+                return jsonToolResult(out);
               },
             }),
           },

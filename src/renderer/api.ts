@@ -67,6 +67,7 @@ import type {
   WebPlaytestStep,
   WebPreviewStatus,
 } from "../shared/web-preview.js";
+import type { GameTuningStateView } from "../shared/game-tuning.js";
 
 declare global {
   interface Window {
@@ -667,6 +668,39 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify(payload),
       },
+    ),
+
+  getGameTuning: (projectId: string) =>
+    daemonFetch<GameTuningStateView>(
+      `/projects/${encodeURIComponent(projectId)}/harness/tuning`,
+    ),
+
+  pushLiveGameTuning: (
+    projectId: string,
+    values: Readonly<Record<string, number | boolean>>,
+  ) =>
+    daemonFetch<{
+      readonly state: GameTuningStateView;
+      readonly deliveredToWebMain: boolean;
+      readonly deliveredToGodotMain: boolean;
+    }>(`/projects/${encodeURIComponent(projectId)}/harness/tuning/live`, {
+      method: "PATCH",
+      body: JSON.stringify({ values }),
+    }),
+
+  saveGameTuning: (projectId: string) =>
+    daemonFetch<{
+      readonly state: GameTuningStateView;
+      readonly projectCommitSeq: number;
+    }>(`/projects/${encodeURIComponent(projectId)}/harness/tuning/save`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  discardGameTuning: (projectId: string) =>
+    daemonFetch<GameTuningStateView>(
+      `/projects/${encodeURIComponent(projectId)}/harness/tuning/draft`,
+      { method: "DELETE" },
     ),
 
   subscribeEvents(onEvent: (evt: RuntimeSseEvent) => void): () => void {

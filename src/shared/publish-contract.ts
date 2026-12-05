@@ -14,6 +14,8 @@ export interface ExportPackageWarning {
 export interface ExportPackageResult {
   readonly ok: boolean;
   readonly target: ExportTargetKind;
+  /** 显式区分已编译可独立运行的正式构建包（release_build）与仅含未编译工程源文件的归档包（source_archive） */
+  readonly exportMode: "release_build" | "source_archive";
   readonly archivePath: string;
   readonly archiveSizeBytes: number;
   readonly buildHash32: string;

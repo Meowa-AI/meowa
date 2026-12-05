@@ -38,11 +38,15 @@ import { registerGodotRoutes } from "./godot/godot-routes.js";
 import { GodotPreviewManager } from "./godot/godot-service.js";
 import { CandidateWorkspaceManager } from "./harness/candidate-workspace.js";
 import { CommitAndUndoCoordinator } from "./harness/commit-and-undo-coordinator.js";
+import { GameContextGraphService } from "./harness/game-context-graph.js";
+import { GamePtcRuntime } from "./harness/game-ptc-runtime.js";
+import { GameTuningService } from "./harness/game-tuning-service.js";
 import { GameTurnOrchestrator } from "./harness/game-turn-orchestrator.js";
 import { GodotAuthoritativeSigner } from "./harness/godot-authoritative-signer.js";
 import { registerHarnessRoutes } from "./harness/harness-routes.js";
 import { createHarnessRegisteredTools } from "./harness/harness-tools.js";
 import { HysteresisImageOffloader } from "./harness/multimodal-context-engine.js";
+import { resolveDefaultOffscreenWebRunner } from "./infra/offscreen-runner-client.js";
 import { ImmutableCasStore } from "./infra/safe-fs.js";
 import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
@@ -104,6 +108,9 @@ export interface MeowaDaemonApp {
   readonly commitUndoCoordinator: CommitAndUndoCoordinator;
   readonly turnOrchestrator: GameTurnOrchestrator;
   readonly imageOffloader: HysteresisImageOffloader;
+  readonly contextGraph: GameContextGraphService;
+  readonly tuningService: GameTuningService;
+  readonly ptcRuntime: GamePtcRuntime;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
 }
@@ -164,6 +171,10 @@ export async function createMeowaDaemonApp(
     getDaemonPort: () => boundLoopbackPort,
   });
   const webPreviews = new WebPreviewManager();
+  const defaultOffscreenRunner = resolveDefaultOffscreenWebRunner();
+  if (defaultOffscreenRunner) {
+    webPreviews.setHeadlessPlaytestRunner(defaultOffscreenRunner);
+  }
   const cloudAuth = new MeowaCloudAuthManager(options.dataDirectory, credentialVault);
   const cloudClient = new MeowaCloudV2Client(cloudAuth);
   const materializer = new AssetMaterializer(
@@ -226,6 +237,21 @@ export async function createMeowaDaemonApp(
     webPreviews,
   );
   const imageOffloader = new HysteresisImageOffloader(cas);
+  const contextGraph = new GameContextGraphService();
+  const tuningService = new GameTuningService(
+    coordinator,
+    commitUndoCoordinator,
+    webPreviews,
+    godotPreviews,
+  );
+  const ptcRuntime = new GamePtcRuntime({
+    repositoryRoot,
+    turnOrchestrator,
+    godotPreviews,
+    canvasService,
+    contextGraph,
+    tuningService,
+  });
   const exporter = new GameExportPackager(godotPreviews);
   const gameData = new GameDataAndPublishService(
     options.dataDirectory,
@@ -245,6 +271,16 @@ export async function createMeowaDaemonApp(
   commitUndoCoordinator.registerClientAckCollector((params) =>
     canvasService.collectCanvasDirtySuspendAck(params),
   );
+  commitUndoCoordinator.registerClientAckCollector(async (params) => {
+    const proj = projects.list().find((p) => p.id === params.projectId);
+    return proj
+      ? tuningService.collectTuningDirtySuspendAck({
+          project: proj,
+          expectedCommitSeq: params.expectedCommitSeq,
+          affectedPaths: params.affectedPaths,
+        })
+      : [];
+  });
   commitUndoCoordinator.registerClientAckCollector((params) =>
     godotPreviews.collectBridgeDirtySuspendAck(params),
   );
@@ -272,6 +308,8 @@ export async function createMeowaDaemonApp(
     ...createHarnessRegisteredTools(project, turnOrchestrator, {
       spillManager: conversations.spillManager,
       imageOffloader,
+      contextGraph,
+      ptcRuntime,
     }),
     ...createGodotRegisteredTools(project, godotPreviews),
     ...createWebPreviewRegisteredTools(project, webPreviews),
@@ -543,11 +581,16 @@ export async function createMeowaDaemonApp(
     gameData,
     allowedOrigins: authPolicy.allowedOrigins,
   });
+  let appHandle: MeowaDaemonApp;
+
   registerHarnessRoutes(fastify, {
     projects,
     ledger,
     commitUndo: commitUndoCoordinator,
     turnOrchestrator,
+    contextGraph,
+    tuningService,
+    getApp: () => appHandle,
   });
 
   // 7. 游戏工程、会话与安全 Undo 路由
@@ -667,7 +710,7 @@ export async function createMeowaDaemonApp(
     return result;
   });
 
-  return {
+  appHandle = {
     fastify,
     events,
     coordinator,
@@ -694,6 +737,9 @@ export async function createMeowaDaemonApp(
     commitUndoCoordinator,
     turnOrchestrator,
     imageOffloader,
+    contextGraph,
+    tuningService,
+    ptcRuntime,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
       const addr = fastify.server.address();
@@ -709,4 +755,5 @@ export async function createMeowaDaemonApp(
       await ledger.close();
     },
   };
+  return appHandle;
 }
