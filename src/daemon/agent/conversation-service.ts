@@ -1,5 +1,6 @@
 // 对话会话生命周期、Pi Coding Agent + 四大本地 BYOS CLI 统一驱动、Plan 只读模式与每轮 Checkpoint 自动快照服务
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -13,14 +14,15 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isAgentRuntimeId, type AgentRuntimeId } from "../../shared/agent-runtimes.js";
 import { ENV_KEYS } from "../../shared/brand.js";
-import type {
-  AgentModelRef,
-  AgentReasoningLevel,
-  ConversationDetail,
-  ConversationSummary,
-  ProjectState,
-  PromptMode,
-  ThreadItem,
+import {
+  isProjectTrustedToRun,
+  type AgentModelRef,
+  type AgentReasoningLevel,
+  type ConversationDetail,
+  type ConversationSummary,
+  type ProjectState,
+  type PromptMode,
+  type ThreadItem,
 } from "../../shared/contracts.js";
 import type { RuntimeEventBus } from "../../shared/events.js";
 import { runNativeCliTurn } from "../agent-runtimes/drivers.js";
@@ -52,6 +54,7 @@ interface StoredConversationRecord {
 
 export class ConversationService {
   readonly #piAgentDir: string;
+  readonly #repositoryRoot: string | undefined;
   readonly #activeAbortControllers = new Map<string, AbortController>();
   readonly #conversationsByProject = new Map<string, Map<string, StoredConversationRecord>>();
   #daemonLoopbackOrigin = "http://127.0.0.1:43210";
@@ -64,8 +67,10 @@ export class ConversationService {
     private readonly checkpoints: WorkspaceCheckpointStore,
     private readonly eventBus: RuntimeEventBus,
     piAgentDir: string,
+    repositoryRoot?: string,
   ) {
     this.#piAgentDir = piAgentDir;
+    this.#repositoryRoot = repositoryRoot;
   }
 
   /** 在守护进程成功绑定监听端口后同步真实回环地址（供本地 BYOS CLI 回调 /mcp/session/:id） */
@@ -163,110 +168,130 @@ export class ConversationService {
       throw new Error("当前会话已有正在运行的任务，请等待完成或先取消");
     }
 
-    const project = await this.projects.markEngaged(input.projectId);
-    const rec = await this.#requireRecord(input.projectId, input.conversationId);
-    const mode: PromptMode = input.mode ?? "default";
-
-    let selectedModelRef = input.modelOverride ?? rec.model;
-    if (!selectedModelRef) {
-      const piAvail = await this.models.listAvailableModels();
-      const cliModels = await this.runtimes.listEnabledModels();
-      selectedModelRef =
-        piAvail.defaultModel ??
-        (cliModels[0] ? { provider: cliModels[0].provider, id: cliModels[0].id } : undefined);
-    }
-
-    if (!selectedModelRef) {
-      throw new Error("尚未启用可用的模型或本地编程 Agent，请先在设置中完成连接");
-    }
-
-    if (isAgentRuntimeId(selectedModelRef.provider)) {
-      // 提前同步验证 CLI 已启用且可执行文件存在
-      await this.runtimes.requireReadyExecutable(selectedModelRef.provider);
-    } else {
-      const modelRuntime = await this.models.getRuntime();
-      if (!modelRuntime.getModel(selectedModelRef.provider, selectedModelRef.id)) {
-        throw new Error(`未找到所选模型: ${selectedModelRef.provider}/${selectedModelRef.id}`);
-      }
-    }
-
-    rec.model = selectedModelRef;
-    if (rec.items.length === 0 && rec.title === "New Conversation") {
-      rec.title = trimmedPrompt.slice(0, 36);
-    }
-
-    const nowTs = Date.now();
-    const userItem: ThreadItem = {
-      id: randomUUID(),
-      type: "userMessage",
-      text: trimmedPrompt,
-      mode,
-      timestamp: nowTs,
-    };
-    const assistantItemId = randomUUID();
-    let assistantText = "";
-    let assistantThinking = "";
-
-    const assistantPlaceholder: ThreadItem = {
-      id: assistantItemId,
-      type: "assistantMessage",
-      text: "",
-      modelLabel: `${selectedModelRef.provider}/${selectedModelRef.id}`,
-      status: "streaming",
-      timestamp: nowTs + 1,
-    };
-
-    rec.items.push(userItem, assistantPlaceholder);
-    rec.updatedAt = new Date().toISOString();
-    await this.#persistRecord(project.id, rec);
-
+    // 首次异步 I/O 前同步登记活跃占位锁，消除并发请求穿透竞态
     const abortController = new AbortController();
-    this.#activeAbortControllers.set(rec.id, abortController);
-    this.#publishStatus(project.id, rec.id, "running");
+    this.#activeAbortControllers.set(input.conversationId, abortController);
 
-    void this.#executeUnifiedTurn({
-      project,
-      rec,
-      assistantItemId,
-      prompt: trimmedPrompt,
-      mode,
-      selectedModelRef,
-      abortController,
-      onTextDelta: (delta) => {
-        assistantText += delta;
-        this.#patchAssistantItem(rec, assistantItemId, {
-          text: assistantText,
-          ...(assistantThinking ? { thinking: assistantThinking } : {}),
-        });
-        this.eventBus.publish({
-          type: "conversation.delta",
-          projectId: project.id,
-          conversationId: rec.id,
-          itemId: assistantItemId,
-          deltaKind: "text",
-          delta,
-          timestamp: Date.now(),
-        });
-      },
-      onThinkingDelta: (delta) => {
-        assistantThinking += delta;
-        this.#patchAssistantItem(rec, assistantItemId, {
-          text: assistantText,
-          thinking: assistantThinking,
-        });
-        this.eventBus.publish({
-          type: "conversation.delta",
-          projectId: project.id,
-          conversationId: rec.id,
-          itemId: assistantItemId,
-          deltaKind: "thinking",
-          delta,
-          timestamp: Date.now(),
-        });
-      },
-    });
+    try {
+      const project = this.projects.require(input.projectId);
+      const rec = await this.#requireRecord(input.projectId, input.conversationId);
+      const mode: PromptMode = input.mode ?? "default";
+      const trusted = isProjectTrustedToRun(project);
 
-    return this.getConversation(project.id, rec.id);
+      // 安全守卫：未信任工程严禁执行非 Plan 写操作，严禁自动解锁信任门禁
+      if (!trusted && mode !== "plan") {
+        throw new Error(
+          "安全保护：当前外部或导入工程尚未确认信任（Untrusted Workspace），禁止执行文件修改或命令。请先在界面确认信任该工程，或切换至只读 Plan 模式审阅代码。",
+        );
+      }
+
+      let selectedModelRef = input.modelOverride ?? rec.model;
+      if (!selectedModelRef) {
+        const piAvail = await this.models.listAvailableModels();
+        const cliModels = trusted ? await this.runtimes.listEnabledModels() : [];
+        selectedModelRef =
+          piAvail.defaultModel ??
+          (cliModels[0] ? { provider: cliModels[0].provider, id: cliModels[0].id } : undefined);
+      }
+
+      if (!selectedModelRef) {
+        throw new Error("尚未启用可用的模型或本地编程 Agent，请先在设置中完成连接");
+      }
+
+      if (isAgentRuntimeId(selectedModelRef.provider)) {
+        if (!trusted) {
+          throw new Error(
+            "安全保护：未确认信任的外部工程禁止启动本地 CLI Agent（防自动执行工程内 .claude / .codex 钩子配置）；请先确认信任该工程，或使用内置模型在只读 Plan 模式下审阅。",
+          );
+        }
+        // 提前同步验证 CLI 已启用且可执行文件存在
+        await this.runtimes.requireReadyExecutable(selectedModelRef.provider);
+      } else {
+        const modelRuntime = await this.models.getRuntime();
+        if (!modelRuntime.getModel(selectedModelRef.provider, selectedModelRef.id)) {
+          throw new Error(`未找到所选模型: ${selectedModelRef.provider}/${selectedModelRef.id}`);
+        }
+      }
+
+      rec.model = selectedModelRef;
+      if (rec.items.length === 0 && rec.title === "New Conversation") {
+        rec.title = trimmedPrompt.slice(0, 36);
+      }
+
+      const nowTs = Date.now();
+      const userItem: ThreadItem = {
+        id: randomUUID(),
+        type: "userMessage",
+        text: trimmedPrompt,
+        mode,
+        timestamp: nowTs,
+      };
+      const assistantItemId = randomUUID();
+      let assistantText = "";
+      let assistantThinking = "";
+
+      const assistantPlaceholder: ThreadItem = {
+        id: assistantItemId,
+        type: "assistantMessage",
+        text: "",
+        modelLabel: `${selectedModelRef.provider}/${selectedModelRef.id}`,
+        status: "streaming",
+        timestamp: nowTs + 1,
+      };
+
+      rec.items.push(userItem, assistantPlaceholder);
+      rec.updatedAt = new Date().toISOString();
+      await this.#persistRecord(project.id, rec);
+
+      this.#publishStatus(project.id, rec.id, "running");
+
+      void this.#executeUnifiedTurn({
+        project,
+        rec,
+        assistantItemId,
+        prompt: trimmedPrompt,
+        mode,
+        selectedModelRef,
+        abortController,
+        onTextDelta: (delta) => {
+          assistantText += delta;
+          this.#patchAssistantItem(rec, assistantItemId, {
+            text: assistantText,
+            ...(assistantThinking ? { thinking: assistantThinking } : {}),
+          });
+          this.eventBus.publish({
+            type: "conversation.delta",
+            projectId: project.id,
+            conversationId: rec.id,
+            itemId: assistantItemId,
+            deltaKind: "text",
+            delta,
+            timestamp: Date.now(),
+          });
+        },
+        onThinkingDelta: (delta) => {
+          assistantThinking += delta;
+          this.#patchAssistantItem(rec, assistantItemId, {
+            text: assistantText,
+            thinking: assistantThinking,
+          });
+          this.eventBus.publish({
+            type: "conversation.delta",
+            projectId: project.id,
+            conversationId: rec.id,
+            itemId: assistantItemId,
+            deltaKind: "thinking",
+            delta,
+            timestamp: Date.now(),
+          });
+        },
+      });
+
+      return this.getConversation(project.id, rec.id);
+    } catch (err) {
+      this.#activeAbortControllers.delete(input.conversationId);
+      throw err;
+    }
   }
 
   /** 将指定回合的 Checkpoint 标记为已撤回状态并持久化 */
@@ -311,11 +336,48 @@ export class ConversationService {
     const { project, rec, assistantItemId, prompt, mode, selectedModelRef, abortController } =
       params;
 
+    const trusted = isProjectTrustedToRun(project);
+    const shouldCaptureCheckpoint = trusted && mode !== "plan";
+    let beforeCommitId: string | undefined;
+
+    const finalizeCheckpointIfChanged = async () => {
+      if (!beforeCommitId) return undefined;
+      try {
+        const afterCommitId = await this.checkpoints.createSnapshot(
+          project.storagePath,
+          project.workspacePath,
+        );
+        const changedFiles = await this.checkpoints.diffSnapshots(
+          project.storagePath,
+          beforeCommitId,
+          afterCommitId,
+        );
+        if (changedFiles.length === 0) return undefined;
+        this.eventBus.publish({
+          type: "workspace.changed",
+          projectId: project.id,
+          reason: "agent-turn",
+          paths: changedFiles.map((f) => f.path),
+          timestamp: Date.now(),
+        });
+        return {
+          beforeCommitId,
+          afterCommitId,
+          undone: false,
+          files: changedFiles,
+        };
+      } catch {
+        return undefined;
+      }
+    };
+
     try {
-      const beforeCommitId = await this.checkpoints.createSnapshot(
-        project.storagePath,
-        project.workspacePath,
-      );
+      if (shouldCaptureCheckpoint) {
+        beforeCommitId = await this.checkpoints.createSnapshot(
+          project.storagePath,
+          project.workspacePath,
+        );
+      }
 
       if (isAgentRuntimeId(selectedModelRef.provider)) {
         await this.#runViaNativeCli({
@@ -342,45 +404,20 @@ export class ConversationService {
         });
       }
 
-      const afterCommitId = await this.checkpoints.createSnapshot(
-        project.storagePath,
-        project.workspacePath,
-      );
-      const changedFiles = await this.checkpoints.diffSnapshots(
-        project.storagePath,
-        beforeCommitId,
-        afterCommitId,
-      );
-
+      const checkpoint = await finalizeCheckpointIfChanged();
       this.#patchAssistantItem(rec, assistantItemId, {
         status: abortController.signal.aborted ? "cancelled" : "completed",
-        ...(changedFiles.length > 0
-          ? {
-              checkpoint: {
-                beforeCommitId,
-                afterCommitId,
-                undone: false,
-                files: changedFiles,
-              },
-            }
-          : {}),
+        ...(checkpoint ? { checkpoint } : {}),
       });
-
-      if (changedFiles.length > 0) {
-        this.eventBus.publish({
-          type: "workspace.changed",
-          projectId: project.id,
-          reason: "agent-turn",
-          paths: changedFiles.map((f) => f.path),
-          timestamp: Date.now(),
-        });
-      }
     } catch (err) {
+      // 即使回合中途报错或被用户取消，只要已产生磁盘变更，依然补拍 after 快照以便用户一键 Undo 回退半成品
+      const checkpoint = await finalizeCheckpointIfChanged();
       const cancelled = abortController.signal.aborted;
       const message = err instanceof Error ? err.message : String(err);
       this.#patchAssistantItem(rec, assistantItemId, {
         status: cancelled ? "cancelled" : "error",
         ...(cancelled ? {} : { errorMessage: message }),
+        ...(checkpoint ? { checkpoint } : {}),
       });
     } finally {
       this.#activeAbortControllers.delete(rec.id);
@@ -407,8 +444,7 @@ export class ConversationService {
       project: params.project,
       mode: params.mode,
       signal: params.abortController.signal,
-      onToolStart: (toolName, args) => {
-        const callId = randomUUID();
+      onToolStart: (callId, toolName, args) => {
         params.rec.items.push({
           id: `${callId}-mcp`,
           type: "toolCall",
@@ -420,15 +456,32 @@ export class ConversationService {
         });
         this.#publishStatus(params.project.id, params.rec.id, "running");
       },
+      onToolEnd: (callId, _toolName, isError, preview) => {
+        params.rec.items = params.rec.items.map((item) =>
+          item.type === "toolCall" && item.toolCallId === callId
+            ? {
+                ...item,
+                status: isError ? "error" : "completed",
+                ...(preview ? { outputPreview: preview } : {}),
+              }
+            : item,
+        );
+        this.#publishStatus(params.project.id, params.rec.id, "running");
+      },
     });
 
     try {
       const mcpEndpoint = `${this.#daemonLoopbackOrigin}/mcp/session/${encodeURIComponent(lease.sessionId)}`;
+      const dynamicSkillPrompt = await this.#buildDynamicSkillGuidance(params.project);
+      const effectivePrompt = dynamicSkillPrompt
+        ? `${dynamicSkillPrompt}\n\n---\n\n${params.prompt}`
+        : params.prompt;
+
       const result = await runNativeCliTurn({
         runtimeId: params.runtimeId,
         executable,
         project: params.project,
-        prompt: params.prompt,
+        prompt: effectivePrompt,
         mode: params.mode,
         modelId: params.modelId,
         resumeSessionId: params.rec.cliResumeIds?.[params.runtimeId],
@@ -499,14 +552,17 @@ export class ConversationService {
     await mkdir(sessionDir, { recursive: true });
     const sessionManager = SessionManager.open(path.join(sessionDir, "session.jsonl"));
 
-    const persistedSettings = SettingsManager.create(
-      params.project.workspacePath,
-      this.#piAgentDir,
-    );
-    const sessionSettings = SettingsManager.inMemory(persistedSettings.getGlobalSettings());
+    const trusted = isProjectTrustedToRun(params.project);
+    const sessionSettings = trusted
+      ? SettingsManager.inMemory(
+          SettingsManager.create(params.project.workspacePath, this.#piAgentDir).getGlobalSettings(),
+        )
+      : SettingsManager.inMemory({});
 
+    const dynamicSkillPrompt = await this.#buildDynamicSkillGuidance(params.project);
     const appendPrompts = [
       `You are working inside Meowa Studio on game project "${params.project.name}" at ${params.project.workspacePath}.`,
+      ...(dynamicSkillPrompt ? [dynamicSkillPrompt] : []),
       ...(params.mode === "plan" ? [PLAN_MODE_SYSTEM_DIRECTIVE] : []),
     ];
 
@@ -516,11 +572,13 @@ export class ConversationService {
       settingsManager: sessionSettings,
       appendSystemPrompt: appendPrompts,
       agentsFilesOverride: ({ agentsFiles }) => ({
-        agentsFiles: agentsFiles.filter((file) => {
-          const resolved = path.resolve(file.path);
-          const wsRoot = path.resolve(params.project.workspacePath);
-          return resolved === wsRoot || resolved.startsWith(`${wsRoot}${path.sep}`);
-        }),
+        agentsFiles: trusted
+          ? agentsFiles.filter((file) => {
+              const resolved = path.resolve(file.path);
+              const wsRoot = path.resolve(params.project.workspacePath);
+              return resolved === wsRoot || resolved.startsWith(`${wsRoot}${path.sep}`);
+            })
+          : [],
       }),
     });
     await resourceLoader.reload();
@@ -710,6 +768,37 @@ export class ConversationService {
     const tempPath = `${filePath}.${randomUUID()}.tmp`;
     await writeFile(tempPath, JSON.stringify(rec, null, 2), "utf8");
     await rename(tempPath, filePath);
+  }
+
+  /**
+   * 为未预装 .meowa/skills 的导入或空白工程按引擎特征动态拼装内置游戏研发技能规范（纯内存追加，零污染用户工程根目录）
+   */
+  async #buildDynamicSkillGuidance(project: ProjectState): Promise<string | null> {
+    if (!this.#repositoryRoot) return null;
+    if (existsSync(path.join(project.workspacePath, ".meowa", "skills"))) {
+      return null;
+    }
+
+    const skillsDir = path.join(this.#repositoryRoot, "resources", "skills");
+    const skillIds = [
+      ...(project.engineKind === "web" ? ["web-game"] : ["godot-game"]),
+      ...(project.engineKind === "hybrid" ? ["web-game"] : []),
+      "meowa-v2-assets",
+      "game-sdk",
+    ];
+
+    const sections: string[] = [];
+    for (const id of new Set(skillIds)) {
+      const content = await readFile(path.join(skillsDir, id, "SKILL.md"), "utf8").catch(
+        () => "",
+      );
+      const body = content.replace(/^---[\s\S]*?---\s*/u, "").trim();
+      if (body) {
+        sections.push(body);
+      }
+    }
+
+    return sections.length > 0 ? sections.join("\n\n") : null;
   }
 }
 

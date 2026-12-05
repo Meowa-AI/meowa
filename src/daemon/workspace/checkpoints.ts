@@ -1,12 +1,15 @@
-// 内容寻址工作区快照与三方脏状态协商安全回滚存储（WorkspaceCheckpointStore）
-// 修复三方评审 P0-4 / P1-2 / P1-4：
-// 1. 严格遵循 project-layout.ts：全局排除任意深度的 .godot，保留 .meowa/canvas 与 .meowa/sources，强制排除 .meowa/local 与 .meowa/raw；
-// 2. 基于 SHA-256 内容寻址去重，相同图层 PNG / 代码文件跨多轮对话仅存一份物理字节；
-// 3. Undo 前强制执行「磁盘冲突 + 画布/工坊未保存草稿 + 外部 Godot 未保存场景」三方脏状态协商，拒绝静默覆盖。
+// 分块流式内容寻址工作区快照与三方脏状态协商安全回滚存储（WorkspaceCheckpointStore）
+// 核心保证：
+// 1. 遵循单一排除规则（全局排除 .godot / node_modules，强制排除 .meowa/local 与 .meowa/raw，保留 .meowa/canvas 与 .meowa/sources）；
+// 2. 分块流式 SHA-256 哈希与流式 CAS 落盘（含文件 fsync 持久校验），彻底支持 >32MiB 大体积游戏资产且不撑爆内存；
+// 3. 显式三态快照语义（absent | present | legacy_uncaptured），仅确证 absent 才允许在 Undo 时删除文件，根除大资产缩体后被误删的 P0 隐患；
+// 4. Undo 前强制执行「磁盘冲突 + 画布/工坊未保存草稿 + 外部 Godot 未保存场景」三方脏状态协商，先全量暂存校验再统一置换。
 
-import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import ignore, { type Ignore } from "ignore";
 import type {
   TurnFileChangeSummary,
@@ -17,18 +20,24 @@ import type {
 import {
   isForceKeptInSnapshot,
   isSnapshotExcludedPath,
-  MAX_SNAPSHOT_FILE_BYTES,
   SNAPSHOT_EXCLUDED_ANYWHERE,
   toPosixRelativePath,
 } from "../../shared/project-layout.js";
 import {
   assertRealPathInsideWorkspace,
-  computeSha256Hex,
   type WorkspaceWriteCoordinator,
 } from "./write-coordinator.js";
 
+/** 快照条目三态枚举：仅确证 absent 允许在回滚时移除路径 */
+export type SnapshotEntryState =
+  | { readonly kind: "absent" }
+  | { readonly kind: "present"; readonly sha256: string; readonly size: number; readonly mode?: number }
+  | { readonly kind: "legacy_uncaptured"; readonly observedSize: number };
+
 /** 快照提交清单：记录该时间点工作区内所有受保护文件的相对路径、SHA-256 与字节大小 */
 export interface SnapshotCommitManifest {
+  /** 清单结构版本：v2 表示已开启无体积上限的分块流式全量捕获 */
+  readonly schemaVersion?: 2;
   readonly commitId: string;
   readonly createdAt: number;
   readonly files: Readonly<
@@ -37,9 +46,12 @@ export interface SnapshotCommitManifest {
       {
         readonly sha256: string;
         readonly size: number;
+        readonly mode?: number;
       }
     >
   >;
+  /** 显式登记因历史策略或特殊权限未能入库的大文件墓碑，回滚时严禁按 absent 误删 */
+  readonly legacyUncaptured?: Readonly<Record<string, { readonly observedSize: number }>>;
 }
 
 /**
@@ -64,7 +76,7 @@ export class WorkspaceCheckpointStore {
     };
   }
 
-  /** 为项目当前磁盘状态创建一份去重内容寻址快照，返回 commitId */
+  /** 为项目当前磁盘状态创建一份分块流式去重内容寻址快照，返回 commitId */
   async createSnapshot(projectStorageDir: string, workspaceRoot: string): Promise<string> {
     return this.coordinator.runExclusive(workspaceRoot, async () => {
       const blobsDir = path.join(projectStorageDir, "checkpoints", "blobs");
@@ -73,22 +85,45 @@ export class WorkspaceCheckpointStore {
       await mkdir(commitsDir, { recursive: true });
 
       const gitignoreMatcher = await loadRootGitignore(workspaceRoot);
-      const filesMap: Record<string, { sha256: string; size: number }> = {};
+      const filesMap: Record<string, { sha256: string; size: number; mode?: number }> = {};
 
       await this.#walkAndStore(workspaceRoot, "", gitignoreMatcher, blobsDir, filesMap);
 
       const commitId = `${Date.now().toString(36)}-${randomUUID().slice(0, 12)}`;
       const manifest: SnapshotCommitManifest = {
+        schemaVersion: 2,
         commitId,
         createdAt: Date.now(),
         files: filesMap,
       };
       const commitPath = path.join(commitsDir, `${commitId}.json`);
-      const tempPath = `${commitPath}.tmp`;
-      await writeFile(tempPath, JSON.stringify(manifest), "utf8");
+      const tempPath = `${commitPath}.${randomUUID()}.tmp`;
+      await writeTextFileDurable(tempPath, JSON.stringify(manifest));
       await rename(tempPath, commitPath);
       return commitId;
     });
+  }
+
+  /** 解析指定路径在某个快照清单中的三态（absent | present | legacy_uncaptured） */
+  resolveEntryState(manifest: SnapshotCommitManifest, relPath: string): SnapshotEntryState {
+    const present = manifest.files[relPath];
+    if (present) {
+      return {
+        kind: "present",
+        sha256: present.sha256,
+        size: present.size,
+        ...(present.mode !== undefined ? { mode: present.mode } : {}),
+      };
+    }
+    const uncaptured = manifest.legacyUncaptured?.[relPath];
+    if (uncaptured) {
+      return { kind: "legacy_uncaptured", observedSize: uncaptured.observedSize };
+    }
+    // 升级前的旧版 v1 清单未标记 schemaVersion=2，缺失记录不能等价证明 >32MiB 大文件不存在
+    if (manifest.schemaVersion !== 2) {
+      return { kind: "legacy_uncaptured", observedSize: -1 };
+    }
+    return { kind: "absent" };
   }
 
   /** 读取两次快照之间的文件增删改与行数差异摘要 */
@@ -141,9 +176,10 @@ export class WorkspaceCheckpointStore {
 
   /**
    * 安全回滚指定回合的文件修改：
-   * 1. 比对当前磁盘状态与 afterCommit，若用户在 AI 回合结束后又手动改了同一文件，标记为 disk-conflict；
-   * 2. 调用所有已注册的画布/工坊/外部 Godot 脏状态探针，汇总未保存内存草稿风险；
-   * 3. 若存在任何风险且未显式传 forceOverwrite: true，零破坏返回 requires-confirmation。
+   * 1. 流式比对当前磁盘状态与 afterCommit，若用户在 AI 回合结束后又手动改了同一文件，标记为 disk-conflict；
+   * 2. 对 legacy_uncaptured 条目绝不执行静默删除；
+   * 3. 调用所有已注册的画布/工坊/外部 Godot 脏状态探针，汇总未保存内存草稿风险；
+   * 4. 先将全部待恢复文件流式写出并 fsync 至同目录暂存文件，校验无误后再统一执行替换与移除。
    */
   async undoTurnSafely(
     projectId: string,
@@ -154,9 +190,12 @@ export class WorkspaceCheckpointStore {
     const before = await this.readCommit(projectStorageDir, request.beforeCommitId);
     const after = await this.readCommit(projectStorageDir, request.afterCommitId);
 
-    // 计算该回合涉及变更的所有相对路径
     const candidatePaths = [
-      ...new Set([...Object.keys(before.files), ...Object.keys(after.files)]),
+      ...new Set([
+        ...Object.keys(before.files),
+        ...Object.keys(before.legacyUncaptured ?? {}),
+        ...Object.keys(after.files),
+      ]),
     ]
       .filter((p) => before.files[p]?.sha256 !== after.files[p]?.sha256)
       .sort();
@@ -168,18 +207,23 @@ export class WorkspaceCheckpointStore {
     return this.coordinator.runExclusive(workspaceRoot, async () => {
       const hazards: UndoDirtyHazard[] = [];
 
-      // 1. 检测磁盘后续人工修改冲突
+      // 1. 检测磁盘后续人工修改冲突与历史未捕获大文件风险
       for (const relPath of candidatePaths) {
+        const beforeState = this.resolveEntryState(before, relPath);
         const expectedAfter = after.files[relPath];
         const { targetFullPath } = await assertRealPathInsideWorkspace(workspaceRoot, relPath);
-        const currentBytes = await readFile(targetFullPath).catch((err) => {
-          if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-          throw err;
-        });
-        const currentSha = currentBytes ? computeSha256Hex(currentBytes) : null;
+        const currentSha = await computeFileSha256StreamOrNull(targetFullPath);
         const afterSha = expectedAfter?.sha256 ?? null;
 
-        // 若磁盘当前状态既不等于 after（说明后续被改过），也不等于 before（尚未手动还原）
+        if (beforeState.kind === "legacy_uncaptured") {
+          hazards.push({
+            source: "disk-conflict",
+            targetPath: relPath,
+            description: `文件在旧版快照中未捕获完整前像 (${relPath})，禁止自动删除以保护原始大资产`,
+          });
+          continue;
+        }
+
         if (currentSha !== afterSha && currentSha !== (before.files[relPath]?.sha256 ?? null)) {
           hazards.push({
             source: "disk-conflict",
@@ -203,31 +247,63 @@ export class WorkspaceCheckpointStore {
         };
       }
 
-      // 3. 正式执行回滚：还原修改/被删文件，删除本轮新增文件
-      const changedPaths: string[] = [];
-      for (const relPath of candidatePaths) {
-        const targetEntry = before.files[relPath];
-        const { targetFullPath } = await assertRealPathInsideWorkspace(workspaceRoot, relPath);
+      // 3. 预暂存阶段：先将全部 present 目标从 CAS 流式拷贝并 fsync 至临时文件，杜绝中途读失败留下半残工程
+      const stagedRestores: Array<{
+        readonly relPath: string;
+        readonly targetFullPath: string;
+        readonly tempPath: string;
+      }> = [];
+      const verifiedRemovals: Array<{
+        readonly relPath: string;
+        readonly targetFullPath: string;
+      }> = [];
 
-        if (!targetEntry) {
-          // 该文件是该轮新增的，安全移除
-          await rm(targetFullPath, { force: true });
-          changedPaths.push(relPath);
-        } else {
-          const blobBytes = await this.#readBlob(projectStorageDir, targetEntry.sha256);
-          await mkdir(path.dirname(targetFullPath), { recursive: true });
-          const tempPath = `${targetFullPath}.${randomUUID()}.undo-tmp`;
-          await writeFile(tempPath, blobBytes);
-          await rename(tempPath, targetFullPath);
-          changedPaths.push(relPath);
+      try {
+        for (const relPath of candidatePaths) {
+          const beforeState = this.resolveEntryState(before, relPath);
+          const { targetFullPath } = await assertRealPathInsideWorkspace(workspaceRoot, relPath);
+
+          if (beforeState.kind === "absent") {
+            verifiedRemovals.push({ relPath, targetFullPath });
+          } else if (beforeState.kind === "present") {
+            const blobPath = this.#resolveBlobPath(projectStorageDir, beforeState.sha256);
+            const blobStat = await stat(blobPath).catch(() => null);
+            if (!blobStat || !blobStat.isFile()) {
+              throw new Error(`快照 CAS 对象缺失，已中止回滚以保护现场: ${relPath}`);
+            }
+            await mkdir(path.dirname(targetFullPath), { recursive: true });
+            await assertRealPathInsideWorkspace(workspaceRoot, relPath);
+            const tempPath = `${targetFullPath}.${randomUUID()}.undo-tmp`;
+            await copyStreamDurable(blobPath, tempPath);
+            stagedRestores.push({ relPath, targetFullPath, tempPath });
+          }
+          // legacy_uncaptured 即使在 forceOverwrite=true 下也绝不执行 rm 删除，保留磁盘现有资产
         }
-      }
 
-      return {
-        status: "applied",
-        changedPaths,
-        hazards,
-      };
+        // 4. 提交阶段：统一执行原子重命名还原与确证新增文件清理
+        const changedPaths: string[] = [];
+        for (const item of stagedRestores) {
+          await rename(item.tempPath, item.targetFullPath);
+          changedPaths.push(item.relPath);
+        }
+        for (const item of verifiedRemovals) {
+          await rm(item.targetFullPath, { force: true });
+          changedPaths.push(item.relPath);
+        }
+        changedPaths.sort();
+
+        return {
+          status: "applied",
+          changedPaths,
+          hazards,
+        };
+      } finally {
+        await Promise.all(
+          stagedRestores.map(async (item) => {
+            await rm(item.tempPath, { force: true }).catch(() => undefined);
+          }),
+        );
+      }
     });
   }
 
@@ -245,7 +321,7 @@ export class WorkspaceCheckpointStore {
     currentRelDir: string,
     gitignoreMatcher: Ignore | null,
     blobsDir: string,
-    outFiles: Record<string, { sha256: string; size: number }>,
+    outFiles: Record<string, { sha256: string; size: number; mode?: number }>,
   ): Promise<void> {
     const dirFullPath = currentRelDir ? path.join(workspaceRoot, currentRelDir) : workspaceRoot;
     const entries = await readdir(dirFullPath, { withFileTypes: true });
@@ -281,37 +357,14 @@ export class WorkspaceCheckpointStore {
         await this.#walkAndStore(workspaceRoot, relPosix, gitignoreMatcher, blobsDir, outFiles);
       } else if (entry.isFile()) {
         const fullPath = path.join(workspaceRoot, relPosix);
-        const fileStat = await stat(fullPath);
-        if (fileStat.size > MAX_SNAPSHOT_FILE_BYTES) {
-          continue;
-        }
-        const bytes = await readFile(fullPath);
-        const sha256 = computeSha256Hex(bytes);
-        const bucketDir = path.join(blobsDir, sha256.slice(0, 2));
-        const blobPath = path.join(bucketDir, sha256);
-        const exists = await stat(blobPath).catch(() => null);
-        if (!exists) {
-          await mkdir(bucketDir, { recursive: true });
-          const tempBlob = `${blobPath}.${randomUUID()}.tmp`;
-          await writeFile(tempBlob, bytes);
-          await rename(tempBlob, blobPath).catch(async () => {
-            await rm(tempBlob, { force: true }).catch(() => undefined);
-          });
-        }
-        outFiles[relPosix] = { sha256, size: bytes.byteLength };
+        const stored = await storeFileIntoCasStream(fullPath, blobsDir);
+        outFiles[relPosix] = stored;
       }
     }
   }
 
-  async #readBlob(projectStorageDir: string, sha256: string): Promise<Buffer> {
-    const blobPath = path.join(
-      projectStorageDir,
-      "checkpoints",
-      "blobs",
-      sha256.slice(0, 2),
-      sha256,
-    );
-    return readFile(blobPath);
+  #resolveBlobPath(projectStorageDir: string, sha256: string): string {
+    return path.join(projectStorageDir, "checkpoints", "blobs", sha256.slice(0, 2), sha256);
   }
 
   async #readTextBlobSafe(
@@ -319,11 +372,110 @@ export class WorkspaceCheckpointStore {
     sha256: string,
     size: number,
   ): Promise<string | null> {
-    // 超过 512 KiB 或包含 NUL 字节的二进制文件不做文本行数对比
+    // 超过 512 KiB 或包含 NUL 字节的二进制文件不做文本行数对比，避免大文件占满内存
     if (size > 512 * 1024) return null;
-    const buf = await this.#readBlob(projectStorageDir, sha256);
+    const buf = await readFile(this.#resolveBlobPath(projectStorageDir, sha256));
     if (buf.includes(0)) return null;
     return buf.toString("utf8");
+  }
+}
+
+/**
+ * 分块流式计算文件 SHA-256 并同步写入不可变 CAS 存储桶（无 32MiB 上限，禁止静默吞掉落盘失败异常）
+ */
+async function storeFileIntoCasStream(
+  sourceFullPath: string,
+  blobsDir: string,
+): Promise<{ readonly sha256: string; readonly size: number; readonly mode: number }> {
+  const fileStat = await stat(sourceFullPath);
+  const stagingDir = path.join(blobsDir, "_staging");
+  await mkdir(stagingDir, { recursive: true });
+  const tempBlob = path.join(stagingDir, `${randomUUID()}.tmp`);
+
+  const hash = createHash("sha256");
+  let byteCount = 0;
+
+  const reader = createReadStream(sourceFullPath);
+  const writer = createWriteStream(tempBlob, { flags: "wx" });
+
+  reader.on("data", (chunk: Buffer | string) => {
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    hash.update(buf);
+    byteCount += buf.byteLength;
+  });
+
+  try {
+    await pipeline(reader, writer);
+    await fsyncFilePath(tempBlob);
+
+    const sha256 = hash.digest("hex");
+    const bucketDir = path.join(blobsDir, sha256.slice(0, 2));
+    const blobPath = path.join(bucketDir, sha256);
+
+    const existing = await stat(blobPath).catch(() => null);
+    if (existing && existing.isFile() && existing.size === byteCount) {
+      await rm(tempBlob, { force: true }).catch(() => undefined);
+      return { sha256, size: byteCount, mode: fileStat.mode };
+    }
+
+    await mkdir(bucketDir, { recursive: true });
+    try {
+      await rename(tempBlob, blobPath);
+    } catch (renameErr) {
+      // 仅当并发流恰好已完成同一内容寻址对象的原子落盘且字节长度一致时视为幂等成功，否则原样抛出错误绝不吞异常
+      const raced = await stat(blobPath).catch(() => null);
+      if (!raced || !raced.isFile() || raced.size !== byteCount) {
+        throw renameErr;
+      }
+    }
+    return { sha256, size: byteCount, mode: fileStat.mode };
+  } finally {
+    await rm(tempBlob, { force: true }).catch(() => undefined);
+  }
+}
+
+/** 流式计算单个磁盘文件的 SHA-256，文件不存在时返回 null */
+async function computeFileSha256StreamOrNull(filePath: string): Promise<string | null> {
+  try {
+    const st = await stat(filePath);
+    if (!st.isFile()) return null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+
+  return new Promise<string>((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+/** 流式拷贝文件并执行落盘 fsync 持久屏障 */
+async function copyStreamDurable(srcPath: string, dstTempPath: string): Promise<void> {
+  await pipeline(createReadStream(srcPath), createWriteStream(dstTempPath, { flags: "wx" }));
+  await fsyncFilePath(dstTempPath);
+}
+
+/** 写入小体积 JSON 清单并执行文件 fsync */
+async function writeTextFileDurable(targetPath: string, content: string): Promise<void> {
+  const fh = await open(targetPath, "w");
+  try {
+    await fh.writeFile(content, "utf8");
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+
+async function fsyncFilePath(filePath: string): Promise<void> {
+  const fh = await open(filePath, "r+");
+  try {
+    await fh.sync();
+  } finally {
+    await fh.close();
   }
 }
 

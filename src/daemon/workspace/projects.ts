@@ -39,7 +39,18 @@ export class ProjectRegistry {
       const raw = await readFile(this.#registryFile, "utf8");
       const parsed = JSON.parse(raw) as StoredProjectsRegistry;
       if (parsed.version === 1 && Array.isArray(parsed.projects)) {
-        this.#projects = new Map(parsed.projects.map((p) => [p.id, p]));
+        // 安全升级迁移：仅 origin="created" 自动补齐 trustedAt；外部打开或导入的旧工程若仅有历史 engagedAt 而无独立 trustedAt，一律迁回未信任受限态
+        const migrated = parsed.projects.map((p): ProjectState => {
+          if (p.origin === "created" && !p.trustedAt) {
+            return { ...p, trustedAt: p.createdAt };
+          }
+          if (p.origin !== "created" && !p.trustedAt && p.engagedAt) {
+            const { engagedAt: _legacyEngaged, ...rest } = p;
+            return rest;
+          }
+          return p;
+        });
+        this.#projects = new Map(migrated.map((p) => [p.id, p]));
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -92,13 +103,22 @@ export class ProjectRegistry {
       return existing;
     }
 
-    await initializeMeowaProjectMeta(realWorkspace);
+    const existingEntries = input.workspacePath
+      ? await readdir(realWorkspace).catch(() => [] as string[])
+      : [];
+    const isEffectivelyFreshEmptyDir =
+      !input.origin && (isFreshManagedWorkspace || existingEntries.length === 0);
+    const origin: ProjectOrigin =
+      input.origin ?? (isEffectivelyFreshEmptyDir ? "created" : "opened");
+    // 仅本机新建的受信任工作区在注册时直接写入 .meowa 辅助目录；外部打开的未信任目录保持零写盘只读，直至用户显式信任或保存
+    if (origin === "created") {
+      await initializeMeowaProjectMeta(realWorkspace);
+    }
     const detectedEngine = input.engineKind ?? (await detectProjectEngine(realWorkspace));
     const now = new Date().toISOString();
     const storagePath = path.join(this.#projectsRootDir, id);
     await mkdir(storagePath, { recursive: true });
 
-    const origin: ProjectOrigin = input.origin ?? (isFreshManagedWorkspace ? "created" : "opened");
     const project: ProjectState = {
       id,
       name: input.name?.trim() || path.basename(realWorkspace) || "Untitled Game",
@@ -106,7 +126,7 @@ export class ProjectRegistry {
       storagePath,
       engineKind: detectedEngine,
       origin,
-      ...(origin === "created" ? { engagedAt: now } : {}),
+      ...(origin === "created" ? { trustedAt: now, engagedAt: now } : {}),
       ...(input.templateId ? { templateId: input.templateId } : {}),
       createdAt: now,
       updatedAt: now,
@@ -117,19 +137,39 @@ export class ProjectRegistry {
     return project;
   }
 
-  /** 当用户首次主动在外部/导入工程中发送对话或点击运行时，标记该工程已获执行信任 */
-  async markEngaged(projectId: string): Promise<ProjectState> {
+  /**
+   * 显式授予外部打开或社区 Remix 工程完整代码执行信任（写入独立 trustedAt 并初始化 .meowa 隔离目录）
+   */
+  async grantWorkspaceTrust(projectId: string): Promise<ProjectState> {
     const existing = this.require(projectId);
-    if (existing.engagedAt) return existing;
+    await initializeMeowaProjectMeta(existing.workspacePath);
+    if (existing.trustedAt) return existing;
     const now = new Date().toISOString();
     const updated: ProjectState = {
       ...existing,
-      engagedAt: now,
+      trustedAt: now,
+      engagedAt: existing.engagedAt ?? now,
       updatedAt: now,
     };
     this.#projects.set(projectId, updated);
     await this.#persist();
     return updated;
+  }
+
+  /**
+   * 预扫描未信任外部工程中的潜在可执行高危面（供信任授权前向用户透明高亮提示）：
+   * 涵盖 *.gdextension 原生动态库、@tool 编辑器脚本、仓库级 CLI 配置钩子与 package.json 生命周期脚本。
+   */
+  async scanWorkspaceTrustHazards(projectId: string): Promise<readonly string[]> {
+    const project = this.require(projectId);
+    const hazards: string[] = [];
+    await collectTrustHazardsRecursive(project.workspacePath, "", 0, hazards);
+    return hazards;
+  }
+
+  /** 兼容历史调用入口：仅在显式信任动作时委托至 grantWorkspaceTrust */
+  async markEngaged(projectId: string): Promise<ProjectState> {
+    return this.grantWorkspaceTrust(projectId);
   }
 
   async touch(projectId: string): Promise<void> {
@@ -258,4 +298,63 @@ async function scanDirectoryTree(
     }
   }
   return nodes;
+}
+
+/** 递归只读扫描工作区内的高风险可执行文件与钩子配置（零写盘） */
+async function collectTrustHazardsRecursive(
+  workspaceRoot: string,
+  relDir: string,
+  depth: number,
+  outHazards: string[],
+): Promise<void> {
+  if (depth > 5 || outHazards.length >= 50) return;
+  const fullDir = relDir ? path.join(workspaceRoot, relDir) : workspaceRoot;
+  const entries = await readdir(fullDir, { withFileTypes: true }).catch(() => []);
+
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || entry.name === "node_modules" || entry.name === ".godot") {
+      continue;
+    }
+    const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+
+    if (entry.isDirectory()) {
+      if (entry.name === ".claude" || entry.name === ".codex" || rel === ".git/hooks") {
+        outHazards.push(`Repo-local agent/git config directory: ${rel}/`);
+        continue;
+      }
+      if (entry.name === ".git") {
+        const hooksEntries = await readdir(path.join(fullDir, ".git", "hooks")).catch(() => []);
+        const activeHooks = hooksEntries.filter((h) => !h.endsWith(".sample"));
+        if (activeHooks.length > 0) {
+          outHazards.push(`Active Git hooks (${String(activeHooks.length)}): .git/hooks/`);
+        }
+        continue;
+      }
+      await collectTrustHazardsRecursive(workspaceRoot, rel, depth + 1, outHazards);
+      continue;
+    }
+
+    if (!entry.isFile()) continue;
+    const lower = entry.name.toLowerCase();
+    if (lower.endsWith(".gdextension") || lower.endsWith(".dll") || lower.endsWith(".so") || lower.endsWith(".dylib")) {
+      outHazards.push(`Native extension binary/manifest: ${rel}`);
+    } else if (lower.endsWith(".gd")) {
+      const head = await readFile(path.join(workspaceRoot, rel), "utf8").catch(() => "");
+      if (/^\s*@tool\b/mu.test(head.slice(0, 2048))) {
+        outHazards.push(`Godot @tool editor script: ${rel}`);
+      }
+    } else if (lower === "package.json") {
+      try {
+        const pkg = JSON.parse(await readFile(path.join(workspaceRoot, rel), "utf8")) as {
+          scripts?: Record<string, string>;
+        };
+        const scriptKeys = Object.keys(pkg.scripts ?? {});
+        if (scriptKeys.length > 0) {
+          outHazards.push(`NPM scripts (${scriptKeys.join(", ")}): ${rel}`);
+        }
+      } catch {
+        // 忽略损坏 JSON
+      }
+    }
+  }
 }

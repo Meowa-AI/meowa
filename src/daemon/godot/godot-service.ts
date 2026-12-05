@@ -3,7 +3,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, type Dirent } from "node:fs";
+import { existsSync, realpathSync, type Dirent } from "node:fs";
 import {
   access,
   copyFile,
@@ -181,14 +181,31 @@ async function hasUnimportedGodotAssets(dir: string): Promise<boolean> {
   return false;
 }
 
-/** 安全解析工程内相对路径或 res:// 路径，拦截越界目录穿透 */
+/** 安全解析工程内相对路径或 res:// 路径，拦截越界目录与符号链接/Junction 穿透 */
 export function resolveGodotProjectFileSafe(projectRoot: string, rawRelPath: string): string {
-  const normalizedRoot = path.resolve(projectRoot);
+  const normalizedRoot = existsSync(projectRoot)
+    ? realpathSync(projectRoot)
+    : path.resolve(projectRoot);
   const cleanRel = rawRelPath.replace(/^res:\/\//iu, "").replace(/^\/+/u, "");
   const fullPath = path.resolve(normalizedRoot, cleanRel);
   const rel = path.relative(normalizedRoot, fullPath);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
     throw new Error(`Path escapes Godot project root: ${rawRelPath}`);
+  }
+
+  // 沿已存在的最近祖先目录校验真实路径，阻止工程内恶意 Junction / 软链接穿透至外部磁盘
+  let probe = fullPath;
+  while (!existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (existsSync(probe)) {
+    const realProbe = realpathSync(probe);
+    const realRel = path.relative(normalizedRoot, realProbe);
+    if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      throw new Error(`Symlink or junction escapes Godot project root: ${rawRelPath}`);
+    }
   }
   return fullPath;
 }

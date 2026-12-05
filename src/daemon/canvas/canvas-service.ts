@@ -26,7 +26,11 @@ import {
   type GameDataTableDocument,
   type GameDataTableRow,
 } from "../../shared/canvas-contract.js";
-import type { ProjectState, UndoDirtyHazard } from "../../shared/contracts.js";
+import {
+  isProjectTrustedToRun,
+  type ProjectState,
+  type UndoDirtyHazard,
+} from "../../shared/contracts.js";
 import { PROJECT_PATHS } from "../../shared/project-layout.js";
 import type { MeowaCloudV2Client } from "../meowa-cloud/v2-client.js";
 import {
@@ -203,14 +207,26 @@ export class CanvasWorkspaceService {
     return hazards;
   }
 
-  /** 列出工作区内全部画布板 ID；为空时自动初始化默认主画布（附带起步 GDD 与数值表节点） */
+  /**
+   * 列出工作区内全部画布板；
+   * - 对未确认信任的外部/导入工程（!isProjectTrustedToRun）：仅在内存中返回默认画布视图，严禁向工作区写盘；
+   * - 对已受信任工程且尚无画布文件时：自动初始化默认主画布（附带起步 GDD 与数值表节点）。
+   */
   async listOrInitBoards(project: ProjectState): Promise<readonly CanonicalCanvasBoard[]> {
     const boardsDir = path.join(project.workspacePath, PROJECT_PATHS.canvasBoardsDir);
-    await mkdir(boardsDir, { recursive: true });
+    if (!existsSync(boardsDir)) {
+      if (!isProjectTrustedToRun(project)) {
+        return [await this.#buildStarterBoardInMemory(project)];
+      }
+      await mkdir(boardsDir, { recursive: true });
+    }
     const entries = await readdir(boardsDir).catch(() => [] as string[]);
     const jsonFiles = entries.filter((f) => f.endsWith(".json")).sort();
 
     if (jsonFiles.length === 0) {
+      if (!isProjectTrustedToRun(project)) {
+        return [await this.#buildStarterBoardInMemory(project)];
+      }
       const defaultBoard = await this.#initializeStarterBoard(project);
       return [defaultBoard];
     }
@@ -225,15 +241,25 @@ export class CanvasWorkspaceService {
         // 忽略损坏单文件，避免阻塞其余画布
       }
     }
-    return boards.length > 0 ? boards : [await this.#initializeStarterBoard(project)];
+    if (boards.length > 0) return boards;
+    return isProjectTrustedToRun(project)
+      ? [await this.#initializeStarterBoard(project)]
+      : [await this.#buildStarterBoardInMemory(project)];
   }
 
-  async getBoard(project: ProjectState, boardId = DEFAULT_BOARD_ID): Promise<CanonicalCanvasBoard> {
+  async getBoard(
+    project: ProjectState,
+    boardId = DEFAULT_BOARD_ID,
+    options?: { readonly readOnly?: boolean },
+  ): Promise<CanonicalCanvasBoard> {
     const safeId = boardId.replace(/[^a-zA-Z0-9_-]/gu, "") || DEFAULT_BOARD_ID;
     const relPath = `${PROJECT_PATHS.canvasBoardsDir}/${safeId}.json`;
     const fullPath = path.join(project.workspacePath, relPath);
     if (!existsSync(fullPath)) {
       if (safeId === DEFAULT_BOARD_ID) {
+        if (options?.readOnly || !isProjectTrustedToRun(project)) {
+          return this.#buildStarterBoardInMemory(project);
+        }
         return this.#initializeStarterBoard(project);
       }
       throw new Error(`Canvas board not found: ${safeId}`);
@@ -399,6 +425,11 @@ export class CanvasWorkspaceService {
       writes.push({
         relativePath: cleanCsv,
         content: serializeGameTableToCsv(nextDoc),
+      });
+      // 同步写入 Godot 4.6 importer="keep" 伴生文件，防止数值平衡 CSV 被误当多语言翻译表导入报错
+      writes.push({
+        relativePath: `${cleanCsv}.import`,
+        content: buildGodotKeepImportFileContent(),
       });
     }
 
@@ -779,4 +810,99 @@ export class CanvasWorkspaceService {
     await this.coordinator.writeBatchAtomically(project.workspacePath, starterBatch);
     return initialBoard;
   }
+
+  /** 纯内存构造默认画布预览结构（用于 Plan 只读模式及未信任工程，严格保证零磁盘写入） */
+  async #buildStarterBoardInMemory(project: ProjectState): Promise<CanonicalCanvasBoard> {
+    const gddRel = "design/gdd.md";
+    const tableRel = "data/balance.table.json";
+    const gddFull = path.join(project.workspacePath, gddRel);
+    const tableFull = path.join(project.workspacePath, tableRel);
+
+    const gddText = existsSync(gddFull)
+      ? await readFile(gddFull, "utf8").catch(() => `# ${project.name}\n`)
+      : `# ${project.name} — Game Design Document\n`;
+
+    let colCount = 5;
+    let rowCount = 3;
+    let tableSha = "";
+    if (existsSync(tableFull)) {
+      const rawTable = await readFile(tableFull, "utf8").catch(() => "");
+      tableSha = rawTable ? computeSha256Hex(rawTable) : "";
+      try {
+        const parsed = JSON.parse(rawTable) as GameDataTableDocument;
+        colCount = parsed.columns?.length ?? colCount;
+        rowCount = parsed.rows?.length ?? rowCount;
+      } catch {
+        // 保留默认计数
+      }
+    }
+
+    return {
+      format: "meowa-canonical-canvas",
+      schemaVersion: 1,
+      id: DEFAULT_BOARD_ID,
+      title: `${project.name} Main Canvas`,
+      revision: 1,
+      elements: [
+        {
+          id: "node_gdd_main",
+          type: "document",
+          title: "Game Design Document",
+          x: 60,
+          y: 60,
+          width: 340,
+          height: 260,
+          document: {
+            schemaVersion: 1,
+            readonlyPreviewExcerpt: gddText.slice(0, 240),
+            wordCount: gddText.trim().split(/\s+/u).length,
+          },
+          workspaceBinding: {
+            schemaVersion: 1,
+            relativePath: gddRel,
+            syncedSha256: computeSha256Hex(gddText),
+          },
+        },
+        {
+          id: "node_table_balance",
+          type: "table",
+          title: "Unit Balance",
+          x: 440,
+          y: 60,
+          width: 400,
+          height: 260,
+          table: {
+            schemaVersion: 1,
+            columnCount: colCount,
+            rowCount,
+            derivedCsvPath: "data/balance.csv",
+          },
+          workspaceBinding: {
+            schemaVersion: 1,
+            relativePath: tableRel,
+            syncedSha256: tableSha,
+          },
+        },
+        {
+          id: "node_scene_entry",
+          type: "scene-entry",
+          title: project.engineKind === "web" ? "Web Entry (/)" : "Main Scene (res://main.tscn)",
+          x: 60,
+          y: 360,
+          width: 280,
+          height: 120,
+          sceneEntry: {
+            schemaVersion: 1,
+            engine: project.engineKind === "web" ? "web" : "godot",
+            targetPath: project.engineKind === "web" ? "/" : "res://main.tscn",
+          },
+        },
+      ],
+    };
+  }
+}
+
+/** 生成 Godot 4.6 原样保留（importer="keep"）的 .import 伴生文本，阻止引擎把数值 CSV 当成多语言翻译文件编译 */
+export function buildGodotKeepImportFileContent(): string {
+  return '[remap]\n\nimporter="keep"\n';
 }

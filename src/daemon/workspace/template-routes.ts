@@ -42,13 +42,29 @@ export function registerTemplateRoutes(
     }
   });
 
-  // 显式确认信任外部打开或社区 Remix 导入的游戏工程（解除首次脚本执行门禁）
+  // 预扫描未信任外部工程内的可执行风险项（@tool、.gdextension、CLI 配置钩子、package.json 脚本）
+  app.get<{ Params: { projectId: string } }>(
+    "/projects/:projectId/trust-scan",
+    async (request, reply) => {
+      try {
+        const hazards = await projects.scanWorkspaceTrustHazards(request.params.projectId);
+        return { hazards };
+      } catch (err) {
+        return reply
+          .code(404)
+          .send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  // 显式确认信任外部打开或社区 Remix 导入的游戏工程（写入独立 trustedAt，解除受限模式门禁）
   app.post<{ Params: { projectId: string } }>(
     "/projects/:projectId/trust",
     async (request, reply) => {
       try {
-        const updated = await projects.markEngaged(request.params.projectId);
-        return { project: updated };
+        const hazards = await projects.scanWorkspaceTrustHazards(request.params.projectId);
+        const updated = await projects.grantWorkspaceTrust(request.params.projectId);
+        return { project: updated, hazards };
       } catch (err) {
         return reply
           .code(404)

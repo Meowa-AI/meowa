@@ -179,19 +179,93 @@ func _send_ack(request_id: String, ok: bool, message: String) -> void:
 		"message": message,
 	}))
 
+# 安全白名单解析属性值（支持 Vector2/3/4、Color、Rect2、NodePath 与基础标量，严禁调用可执行任意对象实例化的 str_to_var）
+func _parse_safe_property_value(raw_val: Variant) -> Variant:
+	if typeof(raw_val) != TYPE_STRING:
+		return raw_val
+	var s := String(raw_val).strip_edges()
+	var inner := ""
+	if s.begins_with("Vector2(") and s.ends_with(")"):
+		inner = s.substr(8, s.length() - 9)
+		var parts := inner.split(",")
+		if parts.size() == 2:
+			return Vector2(float(parts[0].strip_edges()), float(parts[1].strip_edges()))
+	elif s.begins_with("Vector2i(") and s.ends_with(")"):
+		inner = s.substr(9, s.length() - 10)
+		var parts := inner.split(",")
+		if parts.size() == 2:
+			return Vector2i(int(parts[0].strip_edges()), int(parts[1].strip_edges()))
+	elif s.begins_with("Vector3(") and s.ends_with(")"):
+		inner = s.substr(8, s.length() - 9)
+		var parts := inner.split(",")
+		if parts.size() == 3:
+			return Vector3(float(parts[0].strip_edges()), float(parts[1].strip_edges()), float(parts[2].strip_edges()))
+	elif s.begins_with("Color(") and s.ends_with(")"):
+		inner = s.substr(6, s.length() - 7)
+		var parts := inner.split(",")
+		if parts.size() == 4:
+			return Color(float(parts[0].strip_edges()), float(parts[1].strip_edges()), float(parts[2].strip_edges()), float(parts[3].strip_edges()))
+		elif parts.size() == 3:
+			return Color(float(parts[0].strip_edges()), float(parts[1].strip_edges()), float(parts[2].strip_edges()), 1.0)
+	elif s.begins_with("Rect2(") and s.ends_with(")"):
+		inner = s.substr(6, s.length() - 7)
+		var parts := inner.split(",")
+		if parts.size() == 4:
+			return Rect2(float(parts[0].strip_edges()), float(parts[1].strip_edges()), float(parts[2].strip_edges()), float(parts[3].strip_edges()))
+	elif s.begins_with("NodePath(") and s.ends_with(")"):
+		inner = s.substr(9, s.length() - 10).strip_edges().trim_prefix("\"").trim_suffix("\"")
+		return NodePath(inner)
+	return raw_val
+
 func _apply_node_operations_with_undo(scene_path: String, operations: Array) -> String:
-	if scene_path != "" and EditorInterface.get_edited_scene_root() != null:
-		if EditorInterface.get_edited_scene_root().scene_file_path != scene_path:
+	if scene_path != "":
+		var cur_root := EditorInterface.get_edited_scene_root()
+		if cur_root == null or cur_root.scene_file_path != scene_path:
 			EditorInterface.open_scene_from_path(scene_path)
 	var root := EditorInterface.get_edited_scene_root()
 	if root == null:
 		return "ERR: No edited scene root available."
+	# 强制核对打开后的场景路径精确等于目标 scene_path，防止加载失败时误改当前停留在编辑器中的其他场景
+	if scene_path != "" and root.scene_file_path != scene_path:
+		return "ERR: Failed to switch edited scene to %s (active is %s)." % [scene_path, root.scene_file_path]
+
+	# 预检全部操作的目标节点与类名合法性，避免提交半截操作谎报成功
+	for raw_op in operations:
+		if typeof(raw_op) != TYPE_DICTIONARY:
+			return "ERR: Invalid scene operation entry."
+		var check_op: Dictionary = raw_op
+		var check_kind := String(check_op.get("op", ""))
+		match check_kind:
+			"add_node":
+				var p_path := String(check_op.get("parent_path", "."))
+				var p_node := root if p_path == "." else root.get_node_or_null(p_path)
+				var n_type := String(check_op.get("node_type", "Node2D"))
+				if p_node == null:
+					return "ERR: Parent node '%s' not found." % p_path
+				if not ClassDB.can_instantiate(n_type):
+					return "ERR: Class '%s' cannot be instantiated." % n_type
+			"remove_node":
+				var r_path := String(check_op.get("node_path", ""))
+				var r_node := root.get_node_or_null(r_path)
+				if r_node == null or r_node == root or r_node.get_parent() == null:
+					return "ERR: Removable target node '%s' not found." % r_path
+			"set_property":
+				var sp_path := String(check_op.get("node_path", "."))
+				var sp_node := root if sp_path == "." else root.get_node_or_null(sp_path)
+				if sp_node == null or String(check_op.get("property", "")) == "":
+					return "ERR: Target node '%s' or property name invalid." % sp_path
+			"attach_script":
+				var as_path := String(check_op.get("node_path", "."))
+				var as_node := root if as_path == "." else root.get_node_or_null(as_path)
+				var script_file := String(check_op.get("script_path", ""))
+				if as_node == null or script_file == "" or not ResourceLoader.exists(script_file):
+					return "ERR: Target node '%s' or script '%s' not found." % [as_path, script_file]
+			_:
+				return "ERR: Unsupported operation kind '%s'." % check_kind
 
 	var undo_redo := get_undo_redo()
 	undo_redo.create_action("Meowa AI Scene Mutation")
 	for raw_op in operations:
-		if typeof(raw_op) != TYPE_DICTIONARY:
-			continue
 		var op: Dictionary = raw_op
 		var kind := String(op.get("op", ""))
 		match kind:
@@ -200,41 +274,43 @@ func _apply_node_operations_with_undo(scene_path: String, operations: Array) -> 
 				var parent_node := root if parent_path == "." else root.get_node_or_null(parent_path)
 				var node_type := String(op.get("node_type", "Node2D"))
 				var node_name := String(op.get("node_name", "NewNode"))
-				if parent_node != null and ClassDB.can_instantiate(node_type):
-					var created := ClassDB.instantiate(node_type) as Node
-					created.name = node_name
-					undo_redo.add_do_method(parent_node, "add_child", created)
-					undo_redo.add_do_property(created, "owner", root)
-					undo_redo.add_do_reference(created)
-					undo_redo.add_undo_method(parent_node, "remove_child", created)
+				var created := ClassDB.instantiate(node_type) as Node
+				created.name = node_name
+				var props_dict: Variant = op.get("properties", {})
+				if typeof(props_dict) == TYPE_DICTIONARY:
+					for prop_key in (props_dict as Dictionary).keys():
+						created.set(String(prop_key), _parse_safe_property_value((props_dict as Dictionary)[prop_key]))
+				undo_redo.add_do_method(parent_node, "add_child", created)
+				undo_redo.add_do_property(created, "owner", root)
+				undo_redo.add_do_reference(created)
+				undo_redo.add_undo_method(parent_node, "remove_child", created)
 			"remove_node":
 				var target_path := String(op.get("node_path", ""))
 				var target_node := root.get_node_or_null(target_path)
-				if target_node != null and target_node != root and target_node.get_parent() != null:
-					var parent_ref := target_node.get_parent()
-					undo_redo.add_do_method(parent_ref, "remove_child", target_node)
-					undo_redo.add_undo_method(parent_ref, "add_child", target_node)
-					undo_redo.add_undo_property(target_node, "owner", root)
+				var parent_ref := target_node.get_parent()
+				undo_redo.add_do_method(parent_ref, "remove_child", target_node)
+				undo_redo.add_undo_method(parent_ref, "add_child", target_node)
+				undo_redo.add_undo_property(target_node, "owner", root)
 			"set_property":
 				var prop_node_path := String(op.get("node_path", "."))
 				var prop_node := root if prop_node_path == "." else root.get_node_or_null(prop_node_path)
 				var prop_name := String(op.get("property", ""))
-				if prop_node != null and prop_name != "":
-					var old_val: Variant = prop_node.get(prop_name)
-					var new_val: Variant = op.get("value")
-					undo_redo.add_do_property(prop_node, prop_name, new_val)
-					undo_redo.add_undo_property(prop_node, prop_name, old_val)
+				var old_val: Variant = prop_node.get(prop_name)
+				var new_val: Variant = _parse_safe_property_value(op.get("value"))
+				undo_redo.add_do_property(prop_node, prop_name, new_val)
+				undo_redo.add_undo_property(prop_node, prop_name, old_val)
 			"attach_script":
 				var script_node_path := String(op.get("node_path", "."))
 				var script_node := root if script_node_path == "." else root.get_node_or_null(script_node_path)
 				var script_res_path := String(op.get("script_path", ""))
-				if script_node != null and script_res_path != "":
-					var loaded_script := load(script_res_path)
-					undo_redo.add_do_method(script_node, "set_script", loaded_script)
-					undo_redo.add_undo_method(script_node, "set_script", script_node.get_script())
+				var loaded_script := load(script_res_path)
+				undo_redo.add_do_method(script_node, "set_script", loaded_script)
+				undo_redo.add_undo_method(script_node, "set_script", script_node.get_script())
 
 	undo_redo.commit_action()
-	EditorInterface.save_scene()
+	var save_err := EditorInterface.save_scene()
+	if save_err != OK:
+		return "ERR: EditorInterface.save_scene() failed with error code %d." % save_err
 	if root.scene_file_path != "":
 		_saved_scene_versions[root.scene_file_path] = _get_scene_history_version(root)
 	return "OK: Applied %d scene operation(s) in memory and saved." % operations.size()

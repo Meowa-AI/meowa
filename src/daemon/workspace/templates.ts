@@ -11,7 +11,10 @@ import type {
   RemoteTemplateArchiveMirror,
   StarterTemplateDescriptor,
 } from "../../shared/templates.js";
-import { serializeGameTableToCsv } from "../canvas/canvas-service.js";
+import {
+  buildGodotKeepImportFileContent,
+  serializeGameTableToCsv,
+} from "../canvas/canvas-service.js";
 import type { ProjectRegistry } from "./projects.js";
 import {
   computeSha256Hex,
@@ -166,13 +169,17 @@ export class StarterTemplateService {
       }
     }
 
-    // 自动为模板中的 .table.json 同步生成一份运行时可读的派生 CSV
+    // 自动为模板中的 .table.json 同步生成一份运行时可读的派生 CSV 及 Godot importer="keep" 保护文件
     let derivedCsvPath: string | undefined;
     if (tableRelPath && tableDoc) {
       derivedCsvPath = tableRelPath.replace(/\.table\.json$/u, ".csv");
       batch.push({
         relativePath: derivedCsvPath,
         content: serializeGameTableToCsv(tableDoc),
+      });
+      batch.push({
+        relativePath: `${derivedCsvPath}.import`,
+        content: buildGodotKeepImportFileContent(),
       });
     }
 

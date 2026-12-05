@@ -117,6 +117,57 @@ async function detectPackageJsonDevScript(
   }
 }
 
+/**
+ * 在 Windows 下安全解析 npm / pnpm 的底层 JS CLI 入口并由当前 Node 运行时直接执行：
+ * 规避 Node >=20.12/24 直接 spawn("npm.cmd") 触发 EINVAL，同时严禁开启 shell: true 防命令注入。
+ */
+async function resolvePackageManagerSpawnSpec(
+  runner: string,
+  args: readonly string[],
+): Promise<{
+  readonly command: string;
+  readonly fullArgs: readonly string[];
+  readonly extraEnv: Record<string, string>;
+}> {
+  if (process.platform !== "win32" || runner === "bun") {
+    const binName = process.platform === "win32" && runner === "bun" ? "bun.exe" : runner;
+    return { command: binName, fullArgs: args, extraEnv: {} };
+  }
+
+  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const cmdShim = path.join(dir, `${runner}.cmd`);
+    if (!existsSync(cmdShim)) continue;
+    try {
+      const content = await readFile(cmdShim, "utf8");
+      const match = content.match(/"%~dp0\\([^"\r\n]+\.(?:c?js|mjs))"/iu);
+      if (match?.[1]) {
+        const jsEntry = path.resolve(dir, match[1]);
+        if (existsSync(jsEntry)) {
+          return {
+            command: process.execPath,
+            fullArgs: [jsEntry, ...args],
+            extraEnv: process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {},
+          };
+        }
+      }
+      // 兼容标准 Node.js Windows 安装目录（node_modules/npm/bin/npm-cli.js）
+      const standardNpmCli = path.join(dir, "node_modules", "npm", "bin", "npm-cli.js");
+      if (runner === "npm" && existsSync(standardNpmCli)) {
+        return {
+          command: process.execPath,
+          fullArgs: [standardNpmCli, ...args],
+          extraEnv: process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {},
+        };
+      }
+    } catch {
+      // 继续尝试下一个候选目录
+    }
+  }
+
+  throw new Error(`Unable to locate safe ${runner} CLI script in PATH without shell.`);
+}
+
 export class WebPreviewManager {
   readonly #sessions = new Map<string, WebPreviewProjectSession>();
   #headlessRunner: HeadlessBrowserPlaytestRunner | null = null;
@@ -197,18 +248,20 @@ export class WebPreviewManager {
 
       if (devScript && (request.preferMode === "command" || !staticRel || request.preferMode === undefined) && canRunScripts) {
         const port = await allocateFreeLoopbackPort();
-        const bin =
-          process.platform === "win32" && devScript.runner !== "bun"
-            ? `${devScript.runner}.cmd`
-            : devScript.runner;
-        const args =
+        const rawArgs =
           devScript.runner === "bun"
             ? ["run", devScript.scriptName, "--port", String(port), "--host", "127.0.0.1"]
             : ["run", devScript.scriptName, "--", "--port", String(port), "--host", "127.0.0.1"];
+        const spawnSpec = await resolvePackageManagerSpawnSpec(devScript.runner, rawArgs);
 
-        const child = spawn(bin, args, {
+        const child = spawn(spawnSpec.command, [...spawnSpec.fullArgs], {
           cwd: project.workspacePath,
-          env: { ...process.env, PORT: String(port), BROWSER: "none" },
+          env: {
+            ...process.env,
+            ...spawnSpec.extraEnv,
+            PORT: String(port),
+            BROWSER: "none",
+          },
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
         });
@@ -331,8 +384,26 @@ export class WebPreviewManager {
     } else if (session.proxy?.hasConnectedPage()) {
       reply = await session.proxy.dispatchBridgePlaytest(steps);
     } else {
-      // 无头守护进程单测模式下的轻量 HTML 结构自检兜底
+      // 无真实浏览器连接时：严禁对交互式步骤（click / key / type / evaluate）返回假通过！
+      const hasInteractiveStep = steps.some((step) => step.kind !== "wait");
       const res = await fetch(proxyUrl);
+      if (!res.ok) {
+        this.#pushDiagnostic(session, {
+          id: randomUUID(),
+          timestampIso: new Date().toISOString(),
+          kind: "network-error",
+          message: `Entry HTML request failed with HTTP ${String(res.status)}.`,
+        });
+      }
+      if (hasInteractiveStep) {
+        this.#pushDiagnostic(session, {
+          id: randomUUID(),
+          timestampIso: new Date().toISOString(),
+          kind: "runtime-error",
+          message:
+            "Interactive playtest steps (click/key/type/evaluate) require an active browser preview viewport or offscreen Chromium runner; refusing false-positive pass.",
+        });
+      }
       const html = await res.text();
       const titleMatch = /<title[^>]*>([^<]*)<\/title>/iu.exec(html);
       const canvasCount = (html.match(/<canvas\b/giu) ?? []).length;
@@ -344,7 +415,7 @@ export class WebPreviewManager {
         .trim();
       reply = {
         title: titleMatch?.[1]?.trim() ?? "",
-        stepsExecuted: steps.length,
+        stepsExecuted: hasInteractiveStep || !res.ok ? 0 : steps.length,
         screenshotPngBase64: null,
         domSummary: {
           canvasCount,

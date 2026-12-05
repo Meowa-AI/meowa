@@ -17,7 +17,13 @@ import type {
 } from "../../shared/agent-runtimes.js";
 import { APP_SLUG, MCP_BRIDGE_SERVER_NAME } from "../../shared/brand.js";
 import type { ProjectState, PromptMode } from "../../shared/contracts.js";
+import {
+  InMemoryCredentialVault,
+  saveAndVerifyVaultSecret,
+  type CredentialVaultProvider,
+} from "../../shared/credential-vault.js";
 import { constantTimeTokenEquals } from "../access.js";
+import { terminateProjectProcess } from "../process-lifecycle.js";
 
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 
@@ -40,13 +46,41 @@ interface ActiveMcpBridgeLease {
   readonly project: ProjectState;
   readonly mode: PromptMode;
   readonly signal?: AbortSignal;
-  readonly onToolStart?: (toolName: string, args: unknown) => void;
-  readonly onToolEnd?: (toolName: string, isError: boolean, preview?: string) => void;
+  readonly onToolStart?: (callId: string, toolName: string, args: unknown) => void;
+  readonly onToolEnd?: (
+    callId: string,
+    toolName: string,
+    isError: boolean,
+    preview?: string,
+  ) => void;
+}
+
+interface StoredSanitizedMcpServer {
+  readonly id: string;
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly transport: ExternalMcpServerConfig["transport"];
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly url?: string;
+  readonly hasBearerToken?: boolean;
+  readonly envKeys?: readonly string[];
+  /** 仅用于一次性迁移旧版明文配置，落盘时彻底剥离 */
+  readonly bearerToken?: string;
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 interface StoredExternalMcpRegistry {
-  readonly version: 1;
-  readonly servers: readonly ExternalMcpServerConfig[];
+  readonly version: 1 | 2;
+  readonly servers: readonly StoredSanitizedMcpServer[];
+}
+
+function mcpBearerVaultKey(serverId: string): string {
+  return `mcp-server:${serverId}:bearer`;
+}
+
+function mcpEnvVaultKey(serverId: string): string {
+  return `mcp-server:${serverId}:env-json`;
 }
 
 interface JsonRpcRequest {
@@ -60,6 +94,7 @@ export class MeowaMcpHub {
   readonly #providers = new Set<ProjectToolProvider>();
   readonly #leases = new Map<string, ActiveMcpBridgeLease>();
   readonly #externalConfigPath: string;
+  readonly #vault: CredentialVaultProvider;
   #externalServers: ExternalMcpServerConfig[] = [];
   #externalToolCache = new Map<
     string,
@@ -73,8 +108,12 @@ export class MeowaMcpHub {
     }
   >();
 
-  constructor(dataDirectory: string) {
+  constructor(
+    dataDirectory: string,
+    vault: CredentialVaultProvider = new InMemoryCredentialVault(),
+  ) {
     this.#externalConfigPath = path.join(dataDirectory, "external-mcp-servers.json");
+    this.#vault = vault;
     // 默认注册基础工作区信息自检工具，确保任意时刻 MCP 桥均可端到端自检
     this.registerToolProvider((project) => [
       {
@@ -118,8 +157,63 @@ export class MeowaMcpHub {
     try {
       const raw = await readFile(this.#externalConfigPath, "utf8");
       const parsed = JSON.parse(raw) as Partial<StoredExternalMcpRegistry>;
-      if (parsed.version === 1 && Array.isArray(parsed.servers)) {
-        this.#externalServers = [...parsed.servers];
+      if ((parsed.version === 1 || parsed.version === 2) && Array.isArray(parsed.servers)) {
+        let needsScrub = parsed.version === 1;
+        const hydrated: ExternalMcpServerConfig[] = [];
+
+        for (const item of parsed.servers) {
+          let bearerToken: string | undefined;
+          if (typeof item.bearerToken === "string" && item.bearerToken.trim()) {
+            const trimmedBearer = item.bearerToken.trim();
+            bearerToken = trimmedBearer;
+            await saveAndVerifyVaultSecret(
+              this.#vault,
+              mcpBearerVaultKey(item.id),
+              trimmedBearer,
+            );
+            needsScrub = true;
+          } else if (item.hasBearerToken) {
+            const secret = await this.#vault.readSecret(mcpBearerVaultKey(item.id));
+            if (secret?.trim()) bearerToken = secret.trim();
+          }
+
+          let envObj: Record<string, string> | undefined;
+          if (item.env && Object.keys(item.env).length > 0) {
+            envObj = { ...item.env };
+            await saveAndVerifyVaultSecret(
+              this.#vault,
+              mcpEnvVaultKey(item.id),
+              JSON.stringify(envObj),
+            );
+            needsScrub = true;
+          } else if (item.envKeys && item.envKeys.length > 0) {
+            const envJson = await this.#vault.readSecret(mcpEnvVaultKey(item.id));
+            if (envJson) {
+              try {
+                envObj = JSON.parse(envJson) as Record<string, string>;
+              } catch {
+                envObj = undefined;
+              }
+            }
+          }
+
+          hydrated.push({
+            id: item.id,
+            name: item.name,
+            enabled: item.enabled,
+            transport: item.transport,
+            ...(item.command ? { command: item.command } : {}),
+            ...(item.args ? { args: item.args } : {}),
+            ...(item.url ? { url: item.url } : {}),
+            ...(bearerToken ? { bearerToken } : {}),
+            ...(envObj ? { env: envObj } : {}),
+          });
+        }
+
+        this.#externalServers = hydrated;
+        if (needsScrub) {
+          await this.#persistExternalServers();
+        }
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -136,12 +230,17 @@ export class MeowaMcpHub {
     };
   }
 
-  /** 获取全部已配置的外部标准 MCP 服务器状态 */
+  /** 获取全部已配置的外部标准 MCP 服务器状态（敏感凭据脱敏返回） */
   listExternalServers(): readonly ExternalMcpServerStatus[] {
     return this.#externalServers.map((srv) => {
       const cached = this.#externalToolCache.get(srv.id);
+      const maskedEnv = srv.env
+        ? Object.fromEntries(Object.keys(srv.env).map((k) => [k, "••••••••"]))
+        : undefined;
       return {
         ...srv,
+        ...(srv.bearerToken ? { bearerToken: "••••••••" } : {}),
+        ...(maskedEnv ? { env: maskedEnv } : {}),
         toolCount: cached?.tools.length ?? 0,
         ...(cached?.lastError ? { lastError: cached.lastError } : {}),
       };
@@ -162,6 +261,32 @@ export class MeowaMcpHub {
     }
 
     const id = input.id?.trim() || randomUUID();
+    const existing = this.#externalServers.find((item) => item.id === id);
+    const resolvedBearer =
+      input.bearerToken && input.bearerToken !== "••••••••"
+        ? input.bearerToken.trim()
+        : existing?.bearerToken;
+    const resolvedEnv =
+      input.env && Object.values(input.env).some((v) => v !== "••••••••")
+        ? input.env
+        : existing?.env;
+
+    if (resolvedBearer) {
+      await saveAndVerifyVaultSecret(this.#vault, mcpBearerVaultKey(id), resolvedBearer);
+    } else {
+      await this.#vault.deleteSecret(mcpBearerVaultKey(id));
+    }
+
+    if (resolvedEnv && Object.keys(resolvedEnv).length > 0) {
+      await saveAndVerifyVaultSecret(
+        this.#vault,
+        mcpEnvVaultKey(id),
+        JSON.stringify(resolvedEnv),
+      );
+    } else {
+      await this.#vault.deleteSecret(mcpEnvVaultKey(id));
+    }
+
     const record: ExternalMcpServerConfig = {
       id,
       name,
@@ -169,9 +294,9 @@ export class MeowaMcpHub {
       transport: input.transport,
       ...(input.command ? { command: input.command.trim() } : {}),
       ...(input.args ? { args: input.args } : {}),
-      ...(input.env ? { env: input.env } : {}),
+      ...(resolvedEnv ? { env: resolvedEnv } : {}),
       ...(input.url ? { url: input.url.trim() } : {}),
-      ...(input.bearerToken ? { bearerToken: input.bearerToken.trim() } : {}),
+      ...(resolvedBearer ? { bearerToken: resolvedBearer } : {}),
     };
 
     this.#externalServers = [
@@ -190,6 +315,8 @@ export class MeowaMcpHub {
   async deleteExternalServer(serverId: string): Promise<void> {
     this.#externalServers = this.#externalServers.filter((s) => s.id !== serverId);
     this.#externalToolCache.delete(serverId);
+    await this.#vault.deleteSecret(mcpBearerVaultKey(serverId)).catch(() => undefined);
+    await this.#vault.deleteSecret(mcpEnvVaultKey(serverId)).catch(() => undefined);
     await this.#persistExternalServers();
   }
 
@@ -261,10 +388,16 @@ export class MeowaMcpHub {
                 const res = (await callExternalMcpRpc(srv, "tools/call", {
                   name: extTool.name,
                   arguments: input ?? {},
-                })) as { content?: Array<{ type: "text"; text: string }> };
+                })) as { isError?: boolean; content?: Array<{ type: "text"; text: string }> };
                 const content = Array.isArray(res?.content)
                   ? res.content
                   : [{ type: "text" as const, text: JSON.stringify(res ?? null) }];
+                if (res?.isError === true) {
+                  const errMsg =
+                    content.find((c) => c.type === "text")?.text ??
+                    `External MCP tool "${extTool.name}" reported an error.`;
+                  throw new Error(errMsg);
+                }
                 return { details: undefined, content };
               },
             }),
@@ -284,8 +417,13 @@ export class MeowaMcpHub {
     readonly project: ProjectState;
     readonly mode: PromptMode;
     readonly signal?: AbortSignal;
-    readonly onToolStart?: (toolName: string, args: unknown) => void;
-    readonly onToolEnd?: (toolName: string, isError: boolean, preview?: string) => void;
+    readonly onToolStart?: (callId: string, toolName: string, args: unknown) => void;
+    readonly onToolEnd?: (
+      callId: string,
+      toolName: string,
+      isError: boolean,
+      preview?: string,
+    ) => void;
   }): {
     readonly sessionId: string;
     readonly token: string;
@@ -435,33 +573,35 @@ export class MeowaMcpHub {
         };
       }
 
-      lease.onToolStart?.(toolName, rawArgs);
+      const callTrackId = `mcp-${randomUUID()}`;
+      lease.onToolStart?.(callTrackId, toolName, rawArgs);
       try {
-        const output = await target.execute(
-          String(id ?? randomUUID()),
+        const output = (await target.execute(
+          callTrackId,
           rawArgs as never,
           lease.signal ?? new AbortController().signal,
           undefined,
           undefined as never,
-        );
+        )) as { isError?: boolean; content: Array<{ type: string; text?: string }> };
+        const isToolError = output.isError === true;
         const firstText = output.content.find(
-          (c): c is { type: "text"; text: string } => c.type === "text",
+          (c): c is { type: "text"; text: string } => c.type === "text" && typeof c.text === "string",
         )?.text;
-        lease.onToolEnd?.(toolName, false, firstText?.slice(0, 240));
+        lease.onToolEnd?.(callTrackId, toolName, isToolError, firstText?.slice(0, 240));
         return {
           statusCode: 200,
           payload: {
             jsonrpc: "2.0",
             id,
             result: {
-              isError: false,
+              isError: isToolError,
               content: output.content,
             },
           },
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        lease.onToolEnd?.(toolName, true, msg.slice(0, 240));
+        lease.onToolEnd?.(callTrackId, toolName, true, msg.slice(0, 240));
         return {
           statusCode: 200,
           payload: {
@@ -488,9 +628,21 @@ export class MeowaMcpHub {
 
   async #persistExternalServers(): Promise<void> {
     await mkdir(path.dirname(this.#externalConfigPath), { recursive: true });
+    // 落盘时剥离所有 bearerToken 与 env 明文值，仅持久化键名索引
+    const sanitizedServers: StoredSanitizedMcpServer[] = this.#externalServers.map((srv) => ({
+      id: srv.id,
+      name: srv.name,
+      enabled: srv.enabled,
+      transport: srv.transport,
+      ...(srv.command ? { command: srv.command } : {}),
+      ...(srv.args ? { args: srv.args } : {}),
+      ...(srv.url ? { url: srv.url } : {}),
+      hasBearerToken: Boolean(srv.bearerToken),
+      ...(srv.env && Object.keys(srv.env).length > 0 ? { envKeys: Object.keys(srv.env) } : {}),
+    }));
     const data: StoredExternalMcpRegistry = {
-      version: 1,
-      servers: this.#externalServers,
+      version: 2,
+      servers: sanitizedServers,
     };
     const temp = `${this.#externalConfigPath}.${randomUUID()}.tmp`;
     await writeFile(temp, JSON.stringify(data, null, 2), "utf8");
@@ -541,13 +693,32 @@ async function callExternalMcpRpc(
       windowsHide: true,
     });
 
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      rl.close();
+      void terminateProjectProcess(child).catch(() => {});
+      fn();
+    };
+
     const timeout = setTimeout(() => {
-      child.kill();
-      reject(new Error(`外部 stdio MCP (${server.name}) 响应超时`));
+      finish(() => reject(new Error(`外部 stdio MCP (${server.name}) 响应超时`)));
     }, 15_000);
 
     const rl = readline.createInterface({ input: child.stdout });
     let initialized = false;
+
+    child.once("error", (err) => {
+      finish(() => reject(err));
+    });
+
+    child.once("close", (code) => {
+      finish(() =>
+        reject(new Error(`外部 stdio MCP (${server.name}) 在响应前退出 (code=${String(code)})`)),
+      );
+    });
 
     rl.on("line", (line) => {
       const trimmed = line.trim();
@@ -567,13 +738,10 @@ async function callExternalMcpRpc(
             `${JSON.stringify({ jsonrpc: "2.0", id: 2, method, params })}\n`,
           );
         } else if (msg.id === 2) {
-          clearTimeout(timeout);
-          rl.close();
-          child.kill();
           if (msg.error) {
-            reject(new Error(msg.error.message ?? "External stdio MCP error"));
+            finish(() => reject(new Error(msg.error?.message ?? "External stdio MCP error")));
           } else {
-            resolve(msg.result);
+            finish(() => resolve(msg.result));
           }
         }
       } catch {

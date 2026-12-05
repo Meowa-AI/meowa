@@ -80,6 +80,8 @@ export class GameDataAndPublishService {
   readonly #tickets = new Map<string, StoredTicketRecord>();
   /** `${gameId}:${playerId}` -> 最近 60 秒提交时间戳队列 */
   readonly #scoreRateWindows = new Map<string, number[]>();
+  /** `${gameId}` -> 最近 60 秒游客票据签发时间戳队列（阻断无限刷票据） */
+  readonly #guestTicketRateWindows = new Map<string, number[]>();
   #listings: CommunityGameListing[] = [...SEEDED_COMMUNITY_GAMES];
   #archivePathsById: Record<string, string> = {};
   #saves: Record<string, GameSaveRecord> = {};
@@ -131,6 +133,18 @@ export class GameDataAndPublishService {
     readonly playerName?: string;
     readonly isGuest: boolean;
   }): PlayerSessionTicket {
+    if (params.isGuest) {
+      const now = Date.now();
+      const recent = (this.#guestTicketRateWindows.get(params.gameId) ?? []).filter(
+        (ts) => now - ts < 60_000,
+      );
+      if (recent.length >= 30) {
+        throw new RateLimitHttpError("Guest ticket rate limit exceeded (max 30 per minute).");
+      }
+      recent.push(now);
+      this.#guestTicketRateWindows.set(params.gameId, recent);
+    }
+
     const ticket = `mgt_${randomBytes(24).toString("base64url")}`;
     const expiresEpochMs = Date.now() + 15 * 60 * 1000;
     const playerId = params.playerId ?? `guest_${randomUUID().slice(0, 10)}`;
@@ -211,32 +225,82 @@ export class GameDataAndPublishService {
     return updated;
   }
 
-  /** 将游客存档无损合并至登录玩家账号下（不覆盖已有更高版本槽位） */
+  /**
+   * 将游客存档无损合并至登录玩家账号下：
+   * 1. 强制校验源游客票据或同游戏有效已签发游客会话归属；
+   * 2. 先构造包含目标账号存档的新快照并原子落盘，确认成功后再移除源游客槽位，绝不先删后写。
+   */
   async mergeGuestSaves(params: {
     readonly gameId: string;
     readonly guestPlayerId: string;
+    readonly guestTicket?: string;
     readonly targetPlayerId: string;
   }): Promise<{ readonly mergedCount: number }> {
-    const prefix = `${params.gameId}::${params.guestPlayerId}::`;
+    let resolvedGuestId = params.guestPlayerId.trim();
+
+    if (params.guestTicket?.trim()) {
+      const guestSession = this.verifyPlayerTicket(params.guestTicket.trim(), params.gameId);
+      if (!guestSession.isGuest) {
+        throw new Error("Provided source ticket is not a guest session.");
+      }
+      resolvedGuestId = guestSession.playerId;
+    } else {
+      if (!resolvedGuestId.startsWith("guest_")) {
+        throw new Error("Invalid source guestPlayerId.");
+      }
+      const now = Date.now();
+      const hasValidIssuedGuest = [...this.#tickets.values()].some(
+        (rec) =>
+          rec.isGuest &&
+          rec.gameId === params.gameId &&
+          rec.playerId === resolvedGuestId &&
+          rec.expiresEpochMs >= now,
+      );
+      if (!hasValidIssuedGuest) {
+        throw new Error("Source guest session not found or expired; valid guest proof required.");
+      }
+    }
+
+    if (resolvedGuestId === params.targetPlayerId) {
+      return { mergedCount: 0 };
+    }
+
+    const prefix = `${params.gameId}::${resolvedGuestId}::`;
+    const nextSaves: Record<string, GameSaveRecord> = { ...this.#saves };
+    const keysToRemove: string[] = [];
     let mergedCount = 0;
 
     for (const [k, guestRec] of Object.entries(this.#saves)) {
       if (!k.startsWith(prefix)) continue;
       const targetKey = `${params.gameId}::${params.targetPlayerId}::${guestRec.key}`;
-      if (!this.#saves[targetKey]) {
-        this.#saves[targetKey] = {
+      if (!nextSaves[targetKey]) {
+        nextSaves[targetKey] = {
           ...guestRec,
           playerId: params.targetPlayerId,
           updatedAt: new Date().toISOString(),
         };
         mergedCount += 1;
       }
-      delete this.#saves[k];
+      keysToRemove.push(k);
     }
 
-    if (mergedCount > 0) {
-      await this.#persist();
+    if (keysToRemove.length === 0) {
+      return { mergedCount: 0 };
     }
+
+    for (const k of keysToRemove) {
+      delete nextSaves[k];
+    }
+
+    const previousSaves = this.#saves;
+    this.#saves = nextSaves;
+    try {
+      await this.#persist();
+    } catch (err) {
+      this.#saves = previousSaves;
+      throw err;
+    }
+
     return { mergedCount };
   }
 

@@ -15,6 +15,7 @@ import type { AgentRuntimeId } from "../../shared/agent-runtimes.js";
 import { APP_DISPLAY_NAME, APP_SLUG, ENV_KEYS, MCP_BRIDGE_SERVER_NAME } from "../../shared/brand.js";
 import type { ProjectState, PromptMode } from "../../shared/contracts.js";
 import { PROJECT_PATHS } from "../../shared/project-layout.js";
+import { registerProjectProcess, terminateProjectProcess } from "../process-lifecycle.js";
 import type { DiscoveredExecutable } from "./discovery.js";
 
 export interface CliTurnExecutionInput {
@@ -279,12 +280,41 @@ async function runAntigravityAcpTurn(
       windowsHide: true,
     },
   );
+  registerProjectProcess(child);
+
+  let stderrTail = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-2000);
+  });
 
   let nextRpcId = 1;
   const pending = new Map<
     number,
-    { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
+    {
+      readonly resolve: (val: Record<string, unknown>) => void;
+      readonly reject: (err: Error) => void;
+      readonly timer: NodeJS.Timeout;
+    }
   >();
+
+  const rejectAllPending = (reason: Error) => {
+    for (const waiter of pending.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(reason);
+    }
+    pending.clear();
+  };
+
+  child.once("error", (err) => {
+    rejectAllPending(err);
+  });
+
+  child.once("exit", (code) => {
+    const suffix = stderrTail.trim() ? `: ${stderrTail.trim().slice(-300)}` : "";
+    rejectAllPending(
+      new Error(`ACP agent exited unexpectedly (code=${String(code)})${suffix}`),
+    );
+  });
 
   const rl = readline.createInterface({ input: child.stdout });
   rl.on("line", (line) => {
@@ -353,6 +383,7 @@ async function runAntigravityAcpTurn(
         const waiter = pending.get(msg.id);
         if (!waiter) return;
         pending.delete(msg.id);
+        clearTimeout(waiter.timer);
         if (msg.error) {
           waiter.reject(new Error(msg.error.message ?? "ACP RPC error"));
         } else {
@@ -364,15 +395,24 @@ async function runAntigravityAcpTurn(
     }
   });
 
-  const rpcCall = (method: string, params: Record<string, unknown>) =>
+  const rpcCall = (method: string, params: Record<string, unknown>, timeoutMs = 120_000) =>
     new Promise<Record<string, unknown>>((resolve, reject) => {
+      if (child.exitCode !== null) {
+        reject(new Error(`ACP process already exited (${String(child.exitCode)})`));
+        return;
+      }
       const id = nextRpcId++;
-      pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`ACP RPC "${method}" timed out after ${String(timeoutMs)}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+      pending.set(id, { resolve, reject, timer });
       child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
 
   const onAbort = () => {
-    child.kill();
+    void terminateProjectProcess(child).catch(() => {});
   };
   input.signal.addEventListener("abort", onAbort, { once: true });
 
@@ -444,13 +484,16 @@ async function runAntigravityAcpTurn(
     return { externalSessionId: sessionId };
   } finally {
     input.signal.removeEventListener("abort", onAbort);
+    rejectAllPending(new Error("ACP session closed."));
     rl.close();
-    child.kill();
+    await terminateProjectProcess(child).catch(() => {});
   }
 }
 
 /**
- * 4. OpenCode CLI 驱动（opencode run --format json）
+ * 4. OpenCode CLI 驱动（opencode run --format json）：
+ * - 通过 OPENCODE_CONFIG_CONTENT 动态挂载本地隔离 MCP 桥；
+ * - 通过 stdin 传输提示词并使用 `--` 阻断以连字符开头的提示词被解析为命令行选项。
  */
 async function runOpenCodeTurn(input: CliTurnExecutionInput): Promise<CliTurnExecutionResult> {
   const cliArgs: string[] = [
@@ -471,12 +514,25 @@ async function runOpenCodeTurn(input: CliTurnExecutionInput): Promise<CliTurnExe
     input.mode === "plan"
       ? `[PLAN MODE - READ ONLY] Explore only, do not write files.\n\n${input.prompt}`
       : input.prompt;
-  cliArgs.push(promptText);
+
+  const openCodeConfig = JSON.stringify({
+    mcp: {
+      [MCP_BRIDGE_SERVER_NAME]: {
+        type: "remote",
+        url: input.mcpHttpEndpoint,
+        headers: {
+          Authorization: `Bearer ${input.mcpSessionToken}`,
+        },
+        enabled: true,
+      },
+    },
+  });
 
   const env = buildCleanCliEnv({
     ...(input.executable.prefixArgs.length > 0 && process.versions.electron
       ? { ELECTRON_RUN_AS_NODE: "1" }
       : {}),
+    OPENCODE_CONFIG_CONTENT: openCodeConfig,
   });
 
   let sessionId = input.resumeSessionId;
@@ -485,6 +541,7 @@ async function runOpenCodeTurn(input: CliTurnExecutionInput): Promise<CliTurnExe
     args: cliArgs,
     cwd: input.project.workspacePath,
     env,
+    stdinText: promptText,
     signal: input.signal,
     onJsonLine: (msg) => {
       if (typeof msg.sessionID === "string") {
@@ -517,6 +574,7 @@ async function spawnJsonLinesProcess(params: {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+    registerProjectProcess(child);
 
     let stderrTail = "";
     child.stderr.on("data", (chunk: Buffer) => {
@@ -536,7 +594,7 @@ async function spawnJsonLinesProcess(params: {
     });
 
     const onAbort = () => {
-      child.kill();
+      void terminateProjectProcess(child).catch(() => {});
     };
     params.signal.addEventListener("abort", onAbort, { once: true });
 

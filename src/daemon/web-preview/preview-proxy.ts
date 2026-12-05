@@ -12,6 +12,7 @@ import type {
   WebPlaytestStep,
   WebPreviewDiagnostic,
 } from "../../shared/web-preview.js";
+import { isExactLoopbackHostPort } from "../access.js";
 
 export const MEOWA_PREVIEW_BRIDGE_PATH = "/__meowa_preview_bridge__.js";
 const MAX_HTML_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -65,6 +66,7 @@ export async function createMeowaPreviewProxy(
   >();
 
   let closed = false;
+  let boundPort = 0;
   let proxyOrigin = "";
   let reloadSeq = 0;
 
@@ -104,6 +106,14 @@ export async function createMeowaPreviewProxy(
   };
 
   const server = createServer((incoming, outgoing) => {
+    // 严格校验入站 Host 匹配本机回环代理端口，防止恶意网站经 DNS Rebinding 借代理重写 Host 穿透 Vite 防护
+    if (!isExactLoopbackHostPort(incoming.headers.host, boundPort)) {
+      incoming.resume();
+      outgoing.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+      outgoing.end("Forbidden: Invalid loopback Host header on preview proxy.");
+      return;
+    }
+
     const reqUrl = new URL(incoming.url ?? "/", "http://127.0.0.1");
 
     // 1. 内置预览桥端点：提供客户端脚本、SSE 控制流与异常/试玩回传
@@ -283,8 +293,13 @@ export async function createMeowaPreviewProxy(
     sock.once("close", () => sockets.delete(sock));
   });
 
-  // 3. 透传开发服务器的 HMR WebSocket Upgrade
+  // 3. 透传开发服务器的 HMR WebSocket Upgrade（同步执行回环 Host 防 DNS Rebinding 校验）
   server.on("upgrade", (incoming, socket, head) => {
+    if (!isExactLoopbackHostPort(incoming.headers.host, boundPort)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     const upstreamReq = httpRequest(target, {
       path: incoming.url,
       headers: rewriteUpstreamHeaders(incoming),
@@ -313,7 +328,7 @@ export async function createMeowaPreviewProxy(
   });
   server.on("error", () => {});
 
-  const boundPort = (server.address() as AddressInfo).port;
+  boundPort = (server.address() as AddressInfo).port;
   proxyOrigin = `http://127.0.0.1:${boundPort}`;
 
   return {
@@ -460,13 +475,14 @@ function buildClientBridgeScript(): string {
           const el = step.selector
             ? document.querySelector(step.selector)
             : document.elementFromPoint(step.x || window.innerWidth / 2, step.y || window.innerHeight / 2);
-          if (el) {
-            const cx = typeof step.x === "number" ? step.x : window.innerWidth / 2;
-            const cy = typeof step.y === "number" ? step.y : window.innerHeight / 2;
-            el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientX: cx, clientY: cy }));
-            el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: cx, clientY: cy }));
-            if (typeof el.click === "function") el.click();
+          if (!el) {
+            throw new Error("Playtest click target not found" + (step.selector ? " for selector: " + step.selector : ""));
           }
+          const cx = typeof step.x === "number" ? step.x : window.innerWidth / 2;
+          const cy = typeof step.y === "number" ? step.y : window.innerHeight / 2;
+          el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientX: cx, clientY: cy }));
+          el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: cx, clientY: cy }));
+          if (typeof el.click === "function") el.click();
         } else if (step.kind === "key") {
           const target = document.activeElement || document.body || window;
           target.dispatchEvent(new KeyboardEvent("keydown", { key: step.key, code: step.key, bubbles: true }));
@@ -474,11 +490,12 @@ function buildClientBridgeScript(): string {
           target.dispatchEvent(new KeyboardEvent("keyup", { key: step.key, code: step.key, bubbles: true }));
         } else if (step.kind === "type") {
           const inputEl = step.selector ? document.querySelector(step.selector) : document.activeElement;
-          if (inputEl && "value" in inputEl) {
-            inputEl.value = step.text || "";
-            inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-            inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+          if (!inputEl || !("value" in inputEl)) {
+            throw new Error("Playtest type input target not found" + (step.selector ? " for selector: " + step.selector : ""));
           }
+          inputEl.value = step.text || "";
+          inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+          inputEl.dispatchEvent(new Event("change", { bubbles: true }));
         } else if (step.kind === "evaluate" && step.expression) {
           lastEval = (0, eval)(step.expression);
         }

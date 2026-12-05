@@ -109,6 +109,44 @@ export function isAllowedLoopbackHost(hostHeader: string | undefined, developmen
 }
 
 /**
+ * 严格校验请求头中的 Host 精确匹配指定本机回环端口（127.0.0.1:<port> / localhost:<port> / [::1]:<port>），
+ * 用于 preview-proxy 阻断将恶意域名重写转发给上游开发服务器的 DNS Rebinding 绕过。
+ */
+export function isExactLoopbackHostPort(
+  hostHeader: string | undefined,
+  expectedPort: number,
+): boolean {
+  if (!hostHeader || expectedPort <= 0) return false;
+  const trimmed = hostHeader.trim().toLowerCase();
+  const suffix = `:${String(expectedPort)}`;
+  return (
+    trimmed === `127.0.0.1${suffix}` ||
+    trimmed === `localhost${suffix}` ||
+    trimmed === `[::1]${suffix}`
+  );
+}
+
+/**
+ * 校验访问玩家票据、云存档与排行榜接口的浏览器 Origin（移除通配 ACAO: *）：
+ * 仅放行本机回环预览页、白名单工作台 Origin，以及独立无凭证游戏沙箱子域（https://<hash32>.meowaplay.com/.cn）。
+ */
+export function isAllowedGameSdkCorsOrigin(
+  originHeader: string | undefined,
+  allowedOrigins?: ReadonlySet<string>,
+): boolean {
+  if (!originHeader) return false;
+  const trimmed = originHeader.trim();
+  if (allowedOrigins?.has(trimmed)) return true;
+  if (/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+$/iu.test(trimmed)) {
+    return true;
+  }
+  if (/^https:\/\/[a-f0-9]{32}\.meowaplay\.(?:com|cn)$/iu.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * 校验浏览器或渲染进程附带的 Origin 头，拦截任意外部网页或沙箱试玩页跨域探测。
  */
 export function isAllowedOriginHeader(

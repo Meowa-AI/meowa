@@ -269,6 +269,7 @@ void app.whenReady().then(async () => {
     daemonEntryJs: path.join(desktopDir, "..", "daemon", "server.js"),
     dataDirectory: path.join(userDataDir, "studio-data"),
     allowedOrigins: useBuiltRenderer ? ["file://", "null"] : [devRendererOrigin],
+    vault,
   });
 
   supervisor.onStateChanged((state) => {

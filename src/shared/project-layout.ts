@@ -77,8 +77,16 @@ export const SNAPSHOT_KEPT_DESPITE_GITIGNORE = [
   ".meowa/asset-links.json",
 ] as const;
 
-/** 单文件允许进入 Checkpoint 内容寻址快照的最大体积上限（32 MiB），超大二进制跳过快照并给出提示 */
+/**
+ * 单文件旧版快照阈值常量（保留导出兼容历史模块引用；新版分块流式 CAS 已全面支持 >32MiB 大体积资产无损快照）
+ */
 export const MAX_SNAPSHOT_FILE_BYTES = 32 * 1024 * 1024;
+
+/**
+ * 在不支持内核块克隆（CoW reflink，如标准 Windows NTFS）的目标卷上物化工程外候选工作区时，
+ * 触发前端空间占用提示的默认工程体积阈值（1 GiB）。
+ */
+export const DEFAULT_CANDIDATE_COPY_WARN_BYTES = 1024 * 1024 * 1024;
 
 /** 将任意平台路径分隔符归一化为 POSIX 正斜杠相对路径 */
 export function toPosixRelativePath(relativePath: string): string {

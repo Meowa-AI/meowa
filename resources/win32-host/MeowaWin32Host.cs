@@ -411,6 +411,14 @@ public static class MeowaWin32Bridge {
         if (!IsWindow(parentHwnd)) return false;
 
         IntPtr godotHwnd = knownHwndVal != 0 ? new IntPtr(knownHwndVal) : IntPtr.Zero;
+        // 安全校验：当传入已知窗口句柄时，强制核验窗口真实归属进程 PID 与受控 Godot 子进程一致，防止伪造 HWND 劫持外部系统窗口
+        if (godotHwnd != IntPtr.Zero && IsWindow(godotHwnd)) {
+            uint knownOwnerPid = 0;
+            GetWindowThreadProcessId(godotHwnd, out knownOwnerPid);
+            if (knownOwnerPid != pid) {
+                godotHwnd = IntPtr.Zero;
+            }
+        }
         if (godotHwnd == IntPtr.Zero || !IsWindow(godotHwnd)) {
             for (int attempt = 0; attempt < 50; attempt++) {
                 godotHwnd = FindWindowByPid(pid);
@@ -421,6 +429,9 @@ public static class MeowaWin32Bridge {
         if (godotHwnd == IntPtr.Zero || !IsWindow(godotHwnd)) return false;
 
         return RunOnGui(() => {
+            uint verifyChildPid = 0;
+            GetWindowThreadProcessId(godotHwnd, out verifyChildPid);
+            if (verifyChildPid != pid) return false;
             uint parentPid = 0;
             GetWindowThreadProcessId(parentHwnd, out parentPid);
             EnsureParentHooksOnGui(parentPid);

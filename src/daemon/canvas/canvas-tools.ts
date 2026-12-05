@@ -31,7 +31,9 @@ export function createCanvasRegisteredTools(
         }),
         execute: async (_callId, input, signal) => {
           signal?.throwIfAborted();
-          const board = await canvasService.getBoard(project, input.boardId ?? "main");
+          const board = await canvasService.getBoard(project, input.boardId ?? "main", {
+            readOnly: true,
+          });
           return jsonResult(board);
         },
       }),

@@ -16,9 +16,11 @@ import type {
   SaveCustomProviderRequest,
   UndoTurnRequest,
 } from "../shared/contracts.js";
+import type { CredentialVaultProvider } from "../shared/credential-vault.js";
 import { RuntimeEventBus } from "../shared/events.js";
 import {
   extractBearerToken,
+  isAllowedGameSdkCorsOrigin,
   isAllowedLoopbackHost,
   isAllowedOriginHeader,
   verifyIncomingRequestAuth,
@@ -27,6 +29,7 @@ import {
 import { ConversationService } from "./agent/conversation-service.js";
 import { ModelCatalogService } from "./agent/model-service.js";
 import { AgentRuntimeManager } from "./agent-runtimes/runtime-service.js";
+import { resolveDefaultDaemonCredentialVault } from "./infra/credential-broker-client.js";
 import { registerCanvasRoutes } from "./canvas/canvas-routes.js";
 import { CanvasWorkspaceService } from "./canvas/canvas-service.js";
 import { createCanvasRegisteredTools } from "./canvas/canvas-tools.js";
@@ -61,6 +64,8 @@ export interface CreateMeowaDaemonOptions {
   readonly development?: boolean;
   readonly allowedOrigins?: readonly string[];
   readonly logger?: boolean;
+  /** 可选注入的系统安全凭据保险箱（默认在桌面宿主下连接主进程 safeStorage IPC 代理） */
+  readonly credentialVault?: CredentialVaultProvider;
 }
 
 export interface MeowaDaemonApp {
@@ -115,14 +120,15 @@ export async function createMeowaDaemonApp(
   const repositoryRoot = options.repositoryRoot ?? defaultRepoRoot;
   const piAgentDir =
     options.piAgentDirectory ?? path.join(options.dataDirectory, "pi-agent");
+  const credentialVault = options.credentialVault ?? resolveDefaultDaemonCredentialVault();
   const events = new RuntimeEventBus();
   const coordinator = new WorkspaceWriteCoordinator();
   const checkpoints = new WorkspaceCheckpointStore(coordinator);
   const projects = new ProjectRegistry(options.dataDirectory);
   const templates = new StarterTemplateService(repositoryRoot, projects, coordinator);
-  const models = new ModelCatalogService(options.dataDirectory, piAgentDir);
+  const models = new ModelCatalogService(options.dataDirectory, piAgentDir, credentialVault);
   const runtimes = new AgentRuntimeManager(options.dataDirectory);
-  const mcpHub = new MeowaMcpHub(options.dataDirectory);
+  const mcpHub = new MeowaMcpHub(options.dataDirectory, credentialVault);
   const godotPreviews = new GodotPreviewManager({
     repositoryRoot,
     dataDirectory: options.dataDirectory,
@@ -130,7 +136,7 @@ export async function createMeowaDaemonApp(
     getDaemonPort: () => boundLoopbackPort,
   });
   const webPreviews = new WebPreviewManager();
-  const cloudAuth = new MeowaCloudAuthManager(options.dataDirectory);
+  const cloudAuth = new MeowaCloudAuthManager(options.dataDirectory, credentialVault);
   const cloudClient = new MeowaCloudV2Client(cloudAuth);
   const materializer = new AssetMaterializer(
     options.dataDirectory,
@@ -203,6 +209,7 @@ export async function createMeowaDaemonApp(
     checkpoints,
     events,
     piAgentDir,
+    repositoryRoot,
   );
 
   await Promise.all([
@@ -237,7 +244,11 @@ export async function createMeowaDaemonApp(
         return reply.code(403).send({ error: "Invalid loopback Host for scoped bridge" });
       }
       if (request.method === "OPTIONS") {
-        reply.header("Access-Control-Allow-Origin", "*");
+        const reqOrigin = request.headers.origin;
+        if (reqOrigin && isAllowedGameSdkCorsOrigin(reqOrigin, authPolicy.allowedOrigins)) {
+          reply.header("Access-Control-Allow-Origin", reqOrigin);
+          reply.header("Vary", "Origin");
+        }
         reply.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
         reply.header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
         return reply.code(204).send();
@@ -454,6 +465,7 @@ export async function createMeowaDaemonApp(
     cloudAuth,
     exporter,
     gameData,
+    allowedOrigins: authPolicy.allowedOrigins,
   });
 
   // 7. 游戏工程、会话与安全 Undo 路由

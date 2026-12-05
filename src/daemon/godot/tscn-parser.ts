@@ -216,6 +216,14 @@ export function applyOfflineTscnOperations(
     if (op.op === "add_node") {
       const hasAnyNode = blocks.some((b) => b.tag === "node");
       const parentAttr = !hasAnyNode ? undefined : (op.parent_path ?? ".");
+      if (parentAttr !== undefined && parentAttr !== ".") {
+        const parentExists = blocks.some(
+          (b) => b.tag === "node" && resolveBlockNodePath(b) === parentAttr,
+        );
+        if (!parentExists) {
+          throw new Error(`Cannot add_node "${op.node_name}": parent node "${parentAttr}" not found.`);
+        }
+      }
       const headerParts = [
         `name=${JSON.stringify(op.node_name)}`,
         `type=${JSON.stringify(op.node_type)}`,
@@ -240,31 +248,49 @@ export function applyOfflineTscnOperations(
       });
     } else if (op.op === "remove_node") {
       const target = op.node_path.trim();
-      if (target && target !== ".") {
-        for (let i = blocks.length - 1; i >= 0; i -= 1) {
-          const blk = blocks[i]!;
-          if (blk.tag !== "node") continue;
+      if (!target || target === ".") {
+        throw new Error("Cannot remove_node on scene root ('.').");
+      }
+      let removedCount = 0;
+      for (let i = blocks.length - 1; i >= 0; i -= 1) {
+        const blk = blocks[i]!;
+        if (blk.tag === "node") {
           const blkPath = resolveBlockNodePath(blk);
           if (blkPath === target || blkPath.startsWith(`${target}/`)) {
             blocks.splice(i, 1);
+            removedCount += 1;
+          }
+        } else if (blk.tag === "connection") {
+          // 同步清理指向已删除子树节点的悬空信号连接，防止 Godot 加载 .tscn 时报引用损坏
+          const fromNode = blk.attrs.from ?? "";
+          const toNode = blk.attrs.to ?? "";
+          const fromRemoved = fromNode === target || fromNode.startsWith(`${target}/`);
+          const toRemoved = toNode === target || toNode.startsWith(`${target}/`);
+          if (fromRemoved || toRemoved) {
+            blocks.splice(i, 1);
           }
         }
+      }
+      if (removedCount === 0) {
+        throw new Error(`Cannot remove_node: target node "${target}" not found.`);
       }
     } else if (op.op === "set_property") {
       const nodeBlock = blocks.find(
         (b) => b.tag === "node" && resolveBlockNodePath(b) === op.node_path,
       );
-      if (nodeBlock) {
-        setBlockProperty(nodeBlock, op.property, formatTscnPropertyValue(op.value));
+      if (!nodeBlock) {
+        throw new Error(`Cannot set_property "${op.property}": target node "${op.node_path}" not found.`);
       }
+      setBlockProperty(nodeBlock, op.property, formatTscnPropertyValue(op.value));
     } else if (op.op === "attach_script") {
       const nodeBlock = blocks.find(
         (b) => b.tag === "node" && resolveBlockNodePath(b) === op.node_path,
       );
-      if (nodeBlock) {
-        const extId = ensureScriptExtResource(op.script_path);
-        setBlockProperty(nodeBlock, "script", `ExtResource(${JSON.stringify(extId)})`);
+      if (!nodeBlock) {
+        throw new Error(`Cannot attach_script: target node "${op.node_path}" not found.`);
       }
+      const extId = ensureScriptExtResource(op.script_path);
+      setBlockProperty(nodeBlock, "script", `ExtResource(${JSON.stringify(extId)})`);
     }
   }
 

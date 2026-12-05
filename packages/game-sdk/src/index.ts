@@ -219,16 +219,18 @@ export function createMeowaGameSdk(config: MeowaGameSdkConfig): MeowaGameSdk {
       },
 
       async mergeGuestSavesToAccount(
-        guestPlayerId: string,
+        guestTicketOrPlayerId: string,
       ): Promise<{ readonly mergedCount: number }> {
         await ensureTicket();
+        const looksLikeTicket = guestTicketOrPlayerId.startsWith("mgt_");
         const res = await fetchFn(
           `${apiBaseUrl}/v1/games/${encodeURIComponent(config.gameId)}/saves/merge-guest`,
           {
             method: "POST",
             headers: authHeaders(),
             body: JSON.stringify({
-              guestPlayerId,
+              guestPlayerId: looksLikeTicket ? "" : guestTicketOrPlayerId,
+              ...(looksLikeTicket ? { guestTicket: guestTicketOrPlayerId } : {}),
               targetPlayerId: currentPlayerId,
             }),
           },

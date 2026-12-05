@@ -5,13 +5,15 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { safeStorage } from "electron";
+import type { CredentialVaultProvider } from "../shared/credential-vault.js";
 
 interface EncryptedVaultFile {
   readonly version: 1;
   readonly entries: Record<string, string>;
 }
 
-export class DesktopSafeCredentialVault {
+export class DesktopSafeCredentialVault implements CredentialVaultProvider {
+  readonly isPersistent = true;
   readonly #vaultPath: string;
 
   constructor(userDataDir: string) {

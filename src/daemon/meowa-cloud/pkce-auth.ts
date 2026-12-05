@@ -2,10 +2,10 @@
 // 保证云端访问凭证绝不以明文落盘，且绝不注入任何第三方 CLI Agent 子进程环境变量
 
 import {
-  createCipheriv,
   createDecipheriv,
   createHash,
   randomBytes,
+  randomUUID,
   scryptSync,
 } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -22,16 +22,24 @@ import {
   type DesktopTokenScope,
   type MeowaCloudAccountStatus,
 } from "../../shared/cloud-v2-contract.js";
+import {
+  InMemoryCredentialVault,
+  saveAndVerifyVaultSecret,
+  type CredentialVaultProvider,
+} from "../../shared/credential-vault.js";
 import { constantTimeTokenEquals } from "../access.js";
 
+const CLOUD_ACCESS_TOKEN_VAULT_KEY = "meowa-cloud:access-token";
+
 interface SealedAccountFile {
-  readonly version: 1;
+  readonly version: 1 | 2;
   readonly cloudBaseUrl: string;
   readonly authMode: "pkce" | "api-key" | null;
   readonly userId?: number;
   readonly email?: string;
   readonly keyPrefix?: string;
   readonly scopes?: readonly DesktopTokenScope[];
+  /** 仅用于兼容读取 v1 历史静态盐加密文件，迁移入 safeStorage 后立即从磁盘移除 */
   readonly ivHex?: string;
   readonly tagHex?: string;
   readonly ciphertextHex?: string;
@@ -59,15 +67,15 @@ export function computePkceS256Challenge(codeVerifier: string): string {
   return toBase64Url(createHash("sha256").update(codeVerifier, "ascii").digest());
 }
 
-/** 基于本机用户目录与数据目录派生守护进程静态密封密钥（桌面态可同时双写 Electron safeStorage） */
-function deriveLocalSealKey(dataDirectory: string): Buffer {
+/** 仅用于一次性解密并迁移旧版 v1 本地密封文件至 safeStorage 凭据保险箱 */
+function deriveLegacyV1SealKey(dataDirectory: string): Buffer {
   const material = `meowa-cloud-seal::${os.userInfo().username}::${os.hostname()}::${path.resolve(dataDirectory)}`;
   return scryptSync(material, "meowa-v2-credential-salt", 32);
 }
 
 export class MeowaCloudAuthManager {
   readonly #storePath: string;
-  readonly #sealKey: Buffer;
+  readonly #vault: CredentialVaultProvider;
   #cloudBaseUrl: string;
   #accessToken: string | null = null;
   #authMode: "pkce" | "api-key" | null = null;
@@ -80,9 +88,12 @@ export class MeowaCloudAuthManager {
   #lastError: string | undefined;
   #pendingPkce: PendingPkceSession | null = null;
 
-  constructor(private readonly dataDirectory: string) {
+  constructor(
+    private readonly dataDirectory: string,
+    vault: CredentialVaultProvider = new InMemoryCredentialVault(),
+  ) {
     this.#storePath = path.join(dataDirectory, "meowa-cloud-account.sealed.json");
-    this.#sealKey = deriveLocalSealKey(dataDirectory);
+    this.#vault = vault;
     this.#cloudBaseUrl = (
       process.env[ENV_KEYS.cloudBaseUrl]?.trim() || DEFAULT_MEOWA_CLOUD_BASE_URL
     ).replace(/\/+$/u, "");
@@ -92,7 +103,7 @@ export class MeowaCloudAuthManager {
     try {
       const raw = await readFile(this.#storePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<SealedAccountFile>;
-      if (parsed.version !== 1) return;
+      if (parsed.version !== 1 && parsed.version !== 2) return;
       if (typeof parsed.cloudBaseUrl === "string" && parsed.cloudBaseUrl.trim()) {
         this.#cloudBaseUrl = parsed.cloudBaseUrl.trim().replace(/\/+$/u, "");
       }
@@ -102,10 +113,12 @@ export class MeowaCloudAuthManager {
       this.#keyPrefix = parsed.keyPrefix;
       this.#scopes = parsed.scopes;
 
-      if (parsed.ivHex && parsed.tagHex && parsed.ciphertextHex) {
+      // 若检测到旧版 v1 静态盐密文，执行一次性解密并迁入主进程 safeStorage 保险箱，随后擦除磁盘密文字段
+      if (parsed.version === 1 && parsed.ivHex && parsed.tagHex && parsed.ciphertextHex) {
+        const legacyKey = deriveLegacyV1SealKey(this.dataDirectory);
         const decipher = createDecipheriv(
           "aes-256-gcm",
-          this.#sealKey,
+          legacyKey,
           Buffer.from(parsed.ivHex, "hex"),
         );
         decipher.setAuthTag(Buffer.from(parsed.tagHex, "hex"));
@@ -114,7 +127,19 @@ export class MeowaCloudAuthManager {
           decipher.final(),
         ]).toString("utf8");
         this.#accessToken = plain || null;
+        if (this.#accessToken) {
+          await saveAndVerifyVaultSecret(
+            this.#vault,
+            CLOUD_ACCESS_TOKEN_VAULT_KEY,
+            this.#accessToken,
+          );
+        }
+        await this.#persist();
+        return;
       }
+
+      const storedSecret = await this.#vault.readSecret(CLOUD_ACCESS_TOKEN_VAULT_KEY);
+      this.#accessToken = storedSecret?.trim() || null;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
         this.#lastError = err instanceof Error ? err.message : String(err);
@@ -343,6 +368,7 @@ export class MeowaCloudAuthManager {
     this.#scopes = undefined;
     this.#cachedCredits = undefined;
     this.#lastError = undefined;
+    await this.#vault.deleteSecret(CLOUD_ACCESS_TOKEN_VAULT_KEY).catch(() => undefined);
     await rm(this.#storePath, { force: true }).catch(() => undefined);
     return this.getStatus(false);
   }
@@ -377,33 +403,29 @@ export class MeowaCloudAuthManager {
 
   async #persist(): Promise<void> {
     await mkdir(path.dirname(this.#storePath), { recursive: true });
-    let ivHex: string | undefined;
-    let tagHex: string | undefined;
-    let ciphertextHex: string | undefined;
 
     if (this.#accessToken) {
-      const iv = randomBytes(12);
-      const cipher = createCipheriv("aes-256-gcm", this.#sealKey, iv);
-      const enc = Buffer.concat([cipher.update(this.#accessToken, "utf8"), cipher.final()]);
-      ivHex = iv.toString("hex");
-      tagHex = cipher.getAuthTag().toString("hex");
-      ciphertextHex = enc.toString("hex");
+      await saveAndVerifyVaultSecret(
+        this.#vault,
+        CLOUD_ACCESS_TOKEN_VAULT_KEY,
+        this.#accessToken,
+      );
+    } else {
+      await this.#vault.deleteSecret(CLOUD_ACCESS_TOKEN_VAULT_KEY);
     }
 
+    // 磁盘文件仅保存非敏感账号展示元数据（v2），真实访问令牌完全由系统级 safeStorage 保险箱托管
     const payload: SealedAccountFile = {
-      version: 1,
+      version: 2,
       cloudBaseUrl: this.#cloudBaseUrl,
       authMode: this.#authMode,
       ...(this.#userId !== undefined ? { userId: this.#userId } : {}),
       ...(this.#email ? { email: this.#email } : {}),
       ...(this.#keyPrefix ? { keyPrefix: this.#keyPrefix } : {}),
       ...(this.#scopes ? { scopes: this.#scopes } : {}),
-      ...(ivHex ? { ivHex } : {}),
-      ...(tagHex ? { tagHex } : {}),
-      ...(ciphertextHex ? { ciphertextHex } : {}),
     };
 
-    const tempPath = `${this.#storePath}.tmp`;
+    const tempPath = `${this.#storePath}.${randomUUID()}.tmp`;
     await writeFile(tempPath, JSON.stringify(payload, null, 2), "utf8");
     await rename(tempPath, this.#storePath);
   }

@@ -123,6 +123,16 @@ async function scanPublishableFiles(
   return out;
 }
 
+/** 转义写入壳 HTML 模板的项目文本，消除恶意工程名称导致的反射/存储型 XSS */
+function escapeHtmlText(raw: string): string {
+  return raw
+    .replace(/&/gu, "&amp;")
+    .replace(/</gu, "&lt;")
+    .replace(/>/gu, "&gt;")
+    .replace(/"/gu, "&quot;")
+    .replace(/'/gu, "&#39;");
+}
+
 export class GameExportPackager {
   constructor(private readonly godotPreviews: GodotPreviewManager) {}
 
@@ -162,7 +172,9 @@ export class GameExportPackager {
     // 对 Godot WebGL 目标且尚无 index.html 的工程，自动附带单线程 WebGL 壳预览页以便社区沙箱打开
     const hasIndexHtml = entries.some((e) => e.relativePath === "index.html");
     if ((target === "godot-web" || target === "web-zip") && !hasIndexHtml) {
-      const shellHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${project.name}</title></head><body style="background:#10141f;color:#e6edf3;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div><h2>${project.name}</h2><p>Packaged by Meowa Studio (${target}, threads=false)</p></div></body></html>`;
+      const safeTitle = escapeHtmlText(project.name);
+      const safeTarget = escapeHtmlText(target);
+      const shellHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title></head><body style="background:#10141f;color:#e6edf3;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div><h2>${safeTitle}</h2><p>Packaged by Meowa Studio (${safeTarget}, threads=false)</p></div></body></html>`;
       entries.push({
         relativePath: "index.html",
         content: Buffer.from(shellHtml, "utf8"),

@@ -1,7 +1,13 @@
 // 本地守护进程监督器：使用 Electron 内置 Node 运行时启动 Daemon，并通过一次性 stdin 传递高熵随机令牌
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { signalProcessTree } from "../daemon/process-lifecycle.js";
 import { DEFAULT_DAEMON_HOST, ENV_KEYS } from "../shared/brand.js";
+import type {
+  CredentialVaultProvider,
+  DaemonVaultIpcRequest,
+  DaemonVaultIpcResponse,
+} from "../shared/credential-vault.js";
 
 export interface SupervisedDaemonState {
   readonly status: "starting" | "ready" | "stopped" | "crashed";
@@ -22,12 +28,14 @@ export class DaemonSupervisor {
     token: "",
   };
   readonly #listeners = new Set<(state: SupervisedDaemonState) => void>();
+  readonly #trackedProjectPids = new Set<number>();
 
   constructor(
     private readonly options: {
       readonly daemonEntryJs: string;
       readonly dataDirectory: string;
       readonly allowedOrigins: readonly string[];
+      readonly vault?: CredentialVaultProvider;
     },
   ) {}
 
@@ -60,6 +68,10 @@ export class DaemonSupervisor {
       ...process.env,
       // 强制让 Electron 可执行文件退化为标准 Node.js 运行时，不依赖用户本机安装 Node 或 Bun
       ELECTRON_RUN_AS_NODE: "1",
+      // 开启子进程 PID 上报以便守护进程异常退出时由主进程兜底回收全树残留孙进程
+      MEOWA_PROJECT_PROCESS_IPC: "1",
+      // 显式声明父进程已挂载 safeStorage 凭据代理 IPC 通道（避免与 Vitest 等测试池的内部 process.send 冲突）
+      ...(this.options.vault ? { MEOWA_VAULT_IPC: "1" } : {}),
       [ENV_KEYS.daemonHost]: DEFAULT_DAEMON_HOST,
       [ENV_KEYS.daemonPort]: "0",
       [ENV_KEYS.daemonTokenStdin]: "1",
@@ -78,6 +90,25 @@ export class DaemonSupervisor {
     // 通过一次性标准输入写入随机主访问令牌并立即关闭输入流
     child.stdin?.write(token, "utf8");
     child.stdin?.end();
+
+    // 注册持续存活的凭据代理 IPC 与预览/构建子进程 PID 追踪通道
+    child.on("message", (msg: unknown) => {
+      if (!msg || typeof msg !== "object") return;
+      const rec = msg as Record<string, unknown>;
+
+      if (rec.channel === "meowa:project-process" && typeof rec.pid === "number") {
+        if (rec.action === "started") {
+          this.#trackedProjectPids.add(rec.pid);
+        } else if (rec.action === "stopped") {
+          this.#trackedProjectPids.delete(rec.pid);
+        }
+        return;
+      }
+
+      if (rec.channel === "meowa:vault-op" && typeof rec.requestId === "string") {
+        void this.#handleVaultIpcRequest(child, msg as DaemonVaultIpcRequest);
+      }
+    });
 
     const boundUrl = await new Promise<string>((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -108,6 +139,7 @@ export class DaemonSupervisor {
     });
 
     child.once("exit", (code) => {
+      void this.#reapTrackedProjectProcesses();
       if (this.#stopping || this.#child !== child) return;
       this.#updateState({
         status: "crashed",
@@ -152,6 +184,55 @@ export class DaemonSupervisor {
         child.kill("SIGTERM");
       }
     });
+    await this.#reapTrackedProjectProcesses();
+  }
+
+  /** 处理来自本地守护进程的 safeStorage 凭据读写删除请求 */
+  async #handleVaultIpcRequest(
+    child: ChildProcess,
+    req: DaemonVaultIpcRequest,
+  ): Promise<void> {
+    const reply = (res: Omit<DaemonVaultIpcResponse, "channel" | "requestId">) => {
+      if (child.connected && child.send) {
+        child.send({
+          channel: "meowa:vault-reply",
+          requestId: req.requestId,
+          ...res,
+        } satisfies DaemonVaultIpcResponse);
+      }
+    };
+
+    if (!this.options.vault) {
+      reply({ ok: false, error: "桌面主进程尚未挂载 safeStorage 凭据保险箱" });
+      return;
+    }
+
+    try {
+      if (req.op === "save") {
+        await this.options.vault.saveSecret(req.key, req.secret ?? "");
+        reply({ ok: true, value: null });
+      } else if (req.op === "read") {
+        const val = await this.options.vault.readSecret(req.key);
+        reply({ ok: true, value: val });
+      } else if (req.op === "delete") {
+        await this.options.vault.deleteSecret(req.key);
+        reply({ ok: true, value: null });
+      } else {
+        reply({ ok: false, error: "未知凭据保险箱操作类型" });
+      }
+    } catch (err) {
+      reply({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** 兜底强杀所有守护进程登记过但尚未退出的游戏预览与构建孙进程树 */
+  async #reapTrackedProjectProcesses(): Promise<void> {
+    const pids = [...this.#trackedProjectPids];
+    this.#trackedProjectPids.clear();
+    await Promise.allSettled(pids.map((pid) => signalProcessTree(pid, true)));
   }
 
   #updateState(next: SupervisedDaemonState): void {

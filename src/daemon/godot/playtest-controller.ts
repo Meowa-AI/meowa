@@ -30,38 +30,64 @@ function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, clamped));
 }
 
-function readNodePropertyValue(
+interface PropertyLookupResult {
+  readonly found: boolean;
+  readonly value: unknown;
+}
+
+/** 精确读取节点或自定义快照属性，显式区分“属性不存在”与实际属性值，杜绝 undefined != expected 假阳性 */
+function lookupNodePropertyValue(
   node: GodotRuntimeNodeState | undefined,
   customSnapshot: Readonly<Record<string, unknown>> | undefined,
   nodePath: string,
   property: string,
-): unknown {
+): PropertyLookupResult {
   if (nodePath === "$custom" || nodePath === "customSnapshot") {
-    return customSnapshot?.[property];
+    if (!customSnapshot || !Object.prototype.hasOwnProperty.call(customSnapshot, property)) {
+      return { found: false, value: undefined };
+    }
+    return { found: true, value: customSnapshot[property] };
   }
-  if (!node) return undefined;
+  if (!node) return { found: false, value: undefined };
   if (property === "globalPosition.x" || property === "position.x") {
-    return node.globalPosition?.x;
+    return node.globalPosition
+      ? { found: true, value: node.globalPosition.x }
+      : { found: false, value: undefined };
   }
   if (property === "globalPosition.y" || property === "position.y") {
-    return node.globalPosition?.y;
+    return node.globalPosition
+      ? { found: true, value: node.globalPosition.y }
+      : { found: false, value: undefined };
   }
   if (property === "velocity.x") {
-    return node.velocity?.x;
+    return node.velocity
+      ? { found: true, value: node.velocity.x }
+      : { found: false, value: undefined };
   }
   if (property === "velocity.y") {
-    return node.velocity?.y;
+    return node.velocity
+      ? { found: true, value: node.velocity.y }
+      : { found: false, value: undefined };
   }
   if (property === "visible") {
-    return node.visible;
+    return typeof node.visible === "boolean"
+      ? { found: true, value: node.visible }
+      : { found: false, value: undefined };
   }
   if (property === "currentAnimation" || property === "animation") {
-    return node.currentAnimation;
+    return typeof node.currentAnimation === "string"
+      ? { found: true, value: node.currentAnimation }
+      : { found: false, value: undefined };
   }
   if (property === "type") {
-    return node.type;
+    return typeof node.type === "string"
+      ? { found: true, value: node.type }
+      : { found: false, value: undefined };
   }
-  return node.properties?.[property];
+  if (node.properties && Object.prototype.hasOwnProperty.call(node.properties, property)) {
+    return { found: true, value: node.properties[property] };
+  }
+  return { found: false, value: undefined };
 }
 
 function compareValues(
@@ -69,6 +95,10 @@ function compareValues(
   operator: GodotPlaytestAssertion["operator"],
   expected: number | string | boolean,
 ): boolean {
+  // 强制要求实际值类型与期望标量类型兼容，防止 null/对象与数字做不等比较时假通过
+  if (typeof actual !== typeof expected) {
+    return false;
+  }
   if (operator === "==") return actual === expected;
   if (operator === "!=") return actual !== expected;
   if (typeof actual !== "number" || typeof expected !== "number") return false;
@@ -94,16 +124,61 @@ export function evaluatePlaytestAssertions(
         detail: "Runtime snapshot unavailable.",
       };
     }
+
     const normalizedTarget = assertion.nodePath.trim() || ".";
-    const targetNode = snapshot.nodes.find(
-      (n) => n.path === normalizedTarget || n.path.endsWith(`/${normalizedTarget}`),
-    );
-    const actualValue = readNodePropertyValue(
+    let targetNode: GodotRuntimeNodeState | undefined;
+
+    if (normalizedTarget !== "$custom" && normalizedTarget !== "customSnapshot") {
+      const exactMatches = snapshot.nodes.filter((n) => n.path === normalizedTarget);
+      if (exactMatches.length === 1) {
+        targetNode = exactMatches[0];
+      } else if (exactMatches.length > 1) {
+        return {
+          assertion,
+          passed: false,
+          actualValue: null,
+          detail: `Ambiguous node path "${normalizedTarget}" matched ${String(exactMatches.length)} nodes.`,
+        };
+      } else {
+        const suffixMatches = snapshot.nodes.filter((n) =>
+          n.path.endsWith(`/${normalizedTarget}`),
+        );
+        if (suffixMatches.length === 0) {
+          return {
+            assertion,
+            passed: false,
+            actualValue: null,
+            detail: `Target node "${normalizedTarget}" does not exist in runtime scene tree.`,
+          };
+        }
+        if (suffixMatches.length > 1) {
+          return {
+            assertion,
+            passed: false,
+            actualValue: null,
+            detail: `Ambiguous relative node path "${normalizedTarget}" matched ${String(suffixMatches.length)} nodes (${suffixMatches.map((m) => m.path).join(", ")}).`,
+          };
+        }
+        targetNode = suffixMatches[0];
+      }
+    }
+
+    const lookup = lookupNodePropertyValue(
       targetNode,
       snapshot.customSnapshot,
       normalizedTarget,
       assertion.property,
     );
+    if (!lookup.found) {
+      return {
+        assertion,
+        passed: false,
+        actualValue: null,
+        detail: `Property "${assertion.property}" does not exist on "${normalizedTarget}".`,
+      };
+    }
+
+    const actualValue = lookup.value;
     const passed = compareValues(actualValue, assertion.operator, assertion.expected);
     return {
       assertion,

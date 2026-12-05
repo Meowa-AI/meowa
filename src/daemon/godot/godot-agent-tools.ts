@@ -1,7 +1,7 @@
 // 面向内置 Pi 与全部 BYOS CLI（Claude Code / Codex / Antigravity / OpenCode）统一注册的 Godot 4.6 工具集
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { ProjectState } from "../../shared/contracts.js";
+import { isProjectTrustedToRun, type ProjectState } from "../../shared/contracts.js";
 import type {
   GodotPlaytestAssertion,
   GodotPlaytestStep,
@@ -138,6 +138,11 @@ export function createGodotRegisteredTools(
       }),
       execute: async (_toolCallId, input, signal) => {
         signal?.throwIfAborted();
+        if (!isProjectTrustedToRun(project)) {
+          throw new Error(
+            "Security block: Untrusted workspace cannot launch Godot preview (@tool / GDExtension protection).",
+          );
+        }
         const status = await godotManager.startPreview({
           projectId: project.id,
           workspaceRoot: project.workspacePath,
@@ -186,6 +191,11 @@ export function createGodotRegisteredTools(
       }),
       execute: async (_toolCallId, input, signal) => {
         signal?.throwIfAborted();
+        if (!isProjectTrustedToRun(project)) {
+          throw new Error(
+            "Security block: Untrusted workspace cannot run Godot headless check (@tool / GDExtension protection).",
+          );
+        }
         const result = await godotManager.runHeadlessSmokeCheck({
           projectId: project.id,
           workspaceRoot: project.workspacePath,

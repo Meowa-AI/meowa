@@ -1,5 +1,6 @@
 // 注册全局引擎配置与项目级 Godot 4.6 实时预览、子工程扫描、无头冒烟检查与外部编辑器跳转 REST 路由
 import type { FastifyInstance } from "fastify";
+import { isProjectTrustedToRun } from "../../shared/contracts.js";
 import type { GodotPreviewBounds, GodotPreviewMode } from "../../shared/godot.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
 import type { GodotPreviewManager } from "./godot-service.js";
@@ -50,13 +51,13 @@ export function registerGodotRoutes(
     },
   );
 
-  app.post<{ Params: { projectId: string } }>(
+    app.post<{ Params: { projectId: string } }>(
     "/projects/:projectId/godot/init",
     async (request, reply) => {
       const project = projects.get(request.params.projectId);
       if (!project) return reply.code(404).send({ error: "Project not found" });
       try {
-        await projects.markEngaged(project.id);
+        // 初始化纯静态起步 project.godot 与 main.tscn（不启动引擎二进制，不自动解锁代码执行信任）
         return await godotPreviews.initStarterProject({
           projectId: project.id,
           workspaceRoot: project.workspacePath,
@@ -83,8 +84,13 @@ export function registerGodotRoutes(
   }>("/projects/:projectId/godot/run", async (request, reply) => {
     const project = projects.get(request.params.projectId);
     if (!project) return reply.code(404).send({ error: "Project not found" });
+    if (!isProjectTrustedToRun(project)) {
+      return reply.code(409).send({
+        error:
+          "安全保护：当前外部或导入工程尚未确认信任（防 @tool 脚本与 GDExtension 原生库自动执行），请先确认信任后再启动 Godot 预览。",
+      });
+    }
     try {
-      await projects.markEngaged(project.id);
       const body = request.body ?? {};
       const validMode: GodotPreviewMode | undefined =
         body.mode === "stream" || body.mode === "native-hwnd" || body.mode === "detached"
@@ -137,8 +143,12 @@ export function registerGodotRoutes(
   }>("/projects/:projectId/godot/smoke-check", async (request, reply) => {
     const project = projects.get(request.params.projectId);
     if (!project) return reply.code(404).send({ error: "Project not found" });
+    if (!isProjectTrustedToRun(project)) {
+      return reply.code(409).send({
+        error: "安全保护：当前外部或导入工程尚未确认信任，已阻止启动无头 Godot 引擎进程。",
+      });
+    }
     try {
-      await projects.markEngaged(project.id);
       const body = request.body ?? {};
       return await godotPreviews.runHeadlessSmokeCheck({
         projectId: project.id,
@@ -170,8 +180,12 @@ export function registerGodotRoutes(
   }>("/projects/:projectId/godot/open-editor", async (request, reply) => {
     const project = projects.get(request.params.projectId);
     if (!project) return reply.code(404).send({ error: "Project not found" });
+    if (!isProjectTrustedToRun(project)) {
+      return reply.code(409).send({
+        error: "安全保护：当前外部或导入工程尚未确认信任，已阻止启动外部 Godot 编辑器。",
+      });
+    }
     try {
-      await projects.markEngaged(project.id);
       const body = request.body ?? {};
       return await godotPreviews.openInExternalGodot({
         projectId: project.id,

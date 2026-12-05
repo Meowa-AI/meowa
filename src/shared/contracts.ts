@@ -11,9 +11,9 @@ export type ProjectEngineKind = "godot" | "web" | "hybrid";
 
 /**
  * 项目来源标记（安全执行信任边界）：
- * - created：在本机 Meowa 内新建或基于官方受信任模板创建（允许自动启动预览）
- * - opened：打开本机已有外部目录（需用户首次显式交互确认后才记录 engagedAt）
- * - imported：从外部压缩包或社区广场 Remix 导入（首次执行构建/安装依赖前强制要求用户确认信任）
+ * - created：在本机 Meowa 内新建或基于官方受信任模板创建（默认授予 trustedAt）
+ * - opened：打开本机已有外部目录（默认处于受限只读模式，须用户显式授权后才记录 trustedAt）
+ * - imported：从外部压缩包或社区广场 Remix 导入（默认处于受限只读模式，须用户显式授权后才记录 trustedAt）
  */
 export type ProjectOrigin = "created" | "opened" | "imported";
 
@@ -25,16 +25,20 @@ export interface ProjectState {
   readonly storagePath: string;
   readonly engineKind: ProjectEngineKind;
   readonly origin: ProjectOrigin;
-  /** 用户首次主动触发运行或发送消息确认信任该工程的时间戳 */
+  /** 用户显式确认信任该工程可执行代码（Godot @tool/GDExtension、CLI 钩子、构建脚本）的独立授权时间戳 */
+  readonly trustedAt?: string;
+  /** 历史兼容字段（不再作为代码执行信任依据，防止只读 Plan 对话误解锁信任门禁） */
   readonly engagedAt?: string;
   readonly templateId?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
 
-/** 判断项目是否已获得执行外部构建脚本/预览命令的用户信任 */
-export function isProjectTrustedToRun(project: Pick<ProjectState, "origin" | "engagedAt">): boolean {
-  return project.origin === "created" || Boolean(project.engagedAt);
+/** 判断项目是否已获得执行外部构建脚本、引擎进程与本地 CLI 的显式用户信任 */
+export function isProjectTrustedToRun(
+  project: Pick<ProjectState, "origin" | "trustedAt">,
+): boolean {
+  return project.origin === "created" || Boolean(project.trustedAt);
 }
 
 /** 对话思考推理强度枚举 */

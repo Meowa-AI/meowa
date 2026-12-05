@@ -2,7 +2,7 @@
 
 > **目标仓库**：`D:\develop\meowa`  
 > **版本状态**：v2.0（已完成 `Codex` × `Claude Code` × `内部架构评审子 Agent` 跨五仓源码核查修订，并纳入「承接 Meowa 网页端老用户工作流、逐步补齐 `nano-banana-webapp` + `meowart-server` 全量无限画布与资产能力」的终局演进目标）。  
-> **配套评审报告**：[architecture-review-report.md](./architecture-review-report.md)
+> **配套评审报告**：[architecture-review-report.md](./architecture-review-report.md) · **游戏专属 Harness 延展与安全规范（最新基线）**：[game-harness-spec.md](./game-harness-spec.md)
 
 ---
 

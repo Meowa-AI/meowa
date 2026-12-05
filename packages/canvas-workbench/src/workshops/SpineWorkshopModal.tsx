@@ -60,6 +60,14 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
   const [selectedBoneName, setSelectedBoneName] = useState("torso");
   const [targetRuntime, setTargetRuntime] =
     useState<SpineGodotTargetRuntime>("stock-spriteframes");
+  // 记录已存在的图集描述与贴图文件名列表，保存时保留用户真实贴图，严禁以 32x32 橙色占位图覆盖已有资产
+  const [existingSpineMeta, setExistingSpineMeta] = useState<{
+    readonly atlasText: string;
+    readonly textureFiles: readonly string[];
+    readonly defaultAnimation: string;
+    readonly defaultSkin: string;
+    readonly hasCompanionTextures: boolean;
+  } | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -72,6 +80,16 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
       setSkeleton(m.skeleton);
       setBoneTransforms({ ...(m.boneTransforms ?? {}) });
       setTargetRuntime(m.targetRuntime ?? "stock-spriteframes");
+      const companionKeys = Object.keys(loaded.companionFilesBase64 ?? {});
+      setExistingSpineMeta({
+        atlasText: m.atlasText,
+        textureFiles: m.textureFiles,
+        defaultAnimation: m.defaultAnimation ?? "idle",
+        defaultSkin: m.defaultSkin ?? "default",
+        hasCompanionTextures:
+          m.textureFiles.length > 0 &&
+          m.textureFiles.every((tex) => companionKeys.includes(tex)),
+      });
       if (m.skeleton.bones[0]) {
         setSelectedBoneName(m.skeleton.bones[0].name);
       }
@@ -177,9 +195,17 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
     setSaving(true);
     setNotice(null);
     try {
-      const pngBytes = await encodeRgbaToPngBytes(createStarterAtlasPngRgba(32), 32, 32);
+      const preserveExisting = Boolean(existingSpineMeta?.hasCompanionTextures);
       const texFile = "page0.png";
-      const atlasText = `${texFile}\nsize: 32,32\nformat: RGBA8888\nfilter: Nearest,Nearest\nrepeat: none\nbody\n  rotate: false\n  xy: 0, 0\n  size: 32, 32\n  orig: 32, 32\n  offset: 0, 0\n  index: -1\n`;
+      const fallbackAtlasText = `${texFile}\nsize: 32,32\nformat: RGBA8888\nfilter: Nearest,Nearest\nrepeat: none\nbody\n  rotate: false\n  xy: 0, 0\n  size: 32, 32\n  orig: 32, 32\n  offset: 0, 0\n  index: -1\n`;
+
+      const companionFilesBase64 = preserveExisting
+        ? undefined
+        : {
+            [texFile]: encodeBase64Bytes(
+              await encodeRgbaToPngBytes(createStarterAtlasPngRgba(32), 32, 32),
+            ),
+          };
 
       const res = await adapter.saveSplitSourceAndCompile({
         assetId,
@@ -189,14 +215,12 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
           targetRuntime,
           skeleton,
           boneTransforms,
-          atlasText,
-          textureFiles: [texFile],
-          defaultAnimation: "idle",
-          defaultSkin: "default",
+          atlasText: preserveExisting ? existingSpineMeta!.atlasText : fallbackAtlasText,
+          textureFiles: preserveExisting ? [...existingSpineMeta!.textureFiles] : [texFile],
+          defaultAnimation: existingSpineMeta?.defaultAnimation ?? "idle",
+          defaultSkin: existingSpineMeta?.defaultSkin ?? "default",
         },
-        companionFilesBase64: {
-          [texFile]: encodeBase64Bytes(pngBytes),
-        },
+        ...(companionFilesBase64 ? { companionFilesBase64 } : {}),
       });
       setDirty(false);
       setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
@@ -209,6 +233,7 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
     assetId,
     boneTransforms,
     copy.compiledNoticePrefix,
+    existingSpineMeta,
     onCompiled,
     skeleton,
     targetRuntime,

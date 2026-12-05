@@ -31,8 +31,9 @@ export function registerWebPreviewRoutes(
     const project = projects.get(request.params.projectId);
     if (!project) return reply.code(404).send({ error: "Project not found" });
     try {
-      if (request.body?.trustUntrustedScripts || project.origin !== "imported") {
-        await projects.markEngaged(project.id);
+      // 仅当调用方显式携带 trustUntrustedScripts=true 时才授予工作区脚本信任；严禁对 opened 工程静默放行
+      if (request.body?.trustUntrustedScripts === true) {
+        await projects.grantWorkspaceTrust(project.id);
       }
       const latestProject = projects.get(project.id) ?? project;
       return await webPreviews.startPreview(latestProject, request.body ?? {});
