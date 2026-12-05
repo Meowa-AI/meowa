@@ -226,10 +226,10 @@ export class GameTurnOrchestrator {
     await this.candidates.promoteOverlayToFullTree(handle.candidate);
   }
 
-  /** 放弃并彻底清理未提交的候选回合（用于取消、报错或只读 Plan 沙箱销毁） */
+  /** 放弃并彻底清理未提交的候选回合（用于取消、报错、零改动结案或只读 Plan 沙箱销毁） */
   async discardCandidateTurn(
     runId: string,
-    nextState: "cancelled" | "failed" = "cancelled",
+    nextState: "cancelled" | "failed" | "conflict" | "committed" = "cancelled",
     errorDetail?: string,
   ): Promise<void> {
     const handle = this.#activeTurns.get(runId);
@@ -366,6 +366,31 @@ export class GameTurnOrchestrator {
       commandId: params.commandId ?? `cmd_${randomUUID()}`,
       assetRelPaths: params.assetRelPaths,
     });
+  }
+
+  /** 预检当前候选回合相对于基线实际变更的相对路径集合（供五工种权限边界在合回前核验） */
+  async inspectCandidateDiff(runId: string): Promise<{
+    readonly ok: boolean;
+    readonly changedPaths: readonly string[];
+    readonly reason?: string;
+  }> {
+    const handle = this.#requireActiveTurn(runId);
+    const frozen = await this.candidates.freezeAndSealCandidate({
+      projectId: handle.projectId,
+      runId: handle.runId,
+      candidateRoot: handle.candidate.candidateRoot,
+      baselineManifest: handle.candidate.baselineManifest,
+      deferredRelPaths: handle.candidate.deferredRelPaths,
+      deletedRelPaths: handle.candidate.deletedRelPaths,
+    });
+    if (!frozen.ok) {
+      return { ok: false, changedPaths: [], reason: frozen.reason };
+    }
+    const changedPaths = computeManifestDiffPaths(
+      handle.candidate.baselineManifest,
+      frozen.frozenManifest,
+    );
+    return { ok: true, changedPaths };
   }
 
   /**

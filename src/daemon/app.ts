@@ -46,6 +46,8 @@ import { GodotAuthoritativeSigner } from "./harness/godot-authoritative-signer.j
 import { registerHarnessRoutes } from "./harness/harness-routes.js";
 import { createHarnessRegisteredTools } from "./harness/harness-tools.js";
 import { HysteresisImageOffloader } from "./harness/multimodal-context-engine.js";
+import { RolePipelineOrchestrator } from "./harness/role-pipeline-orchestrator.js";
+import { ProjectSkillCurator } from "./harness/skills-guard-curator.js";
 import { resolveDefaultOffscreenWebRunner } from "./infra/offscreen-runner-client.js";
 import { ImmutableCasStore } from "./infra/safe-fs.js";
 import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
@@ -111,6 +113,8 @@ export interface MeowaDaemonApp {
   readonly contextGraph: GameContextGraphService;
   readonly tuningService: GameTuningService;
   readonly ptcRuntime: GamePtcRuntime;
+  readonly skillCurator: ProjectSkillCurator;
+  readonly rolePipeline: RolePipelineOrchestrator;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
 }
@@ -252,6 +256,11 @@ export async function createMeowaDaemonApp(
     contextGraph,
     tuningService,
   });
+  const skillCurator = new ProjectSkillCurator();
+  const rolePipeline = new RolePipelineOrchestrator({
+    ledger,
+    turnOrchestrator,
+  });
   const exporter = new GameExportPackager(godotPreviews);
   const gameData = new GameDataAndPublishService(
     options.dataDirectory,
@@ -310,6 +319,7 @@ export async function createMeowaDaemonApp(
       imageOffloader,
       contextGraph,
       ptcRuntime,
+      skillCurator,
     }),
     ...createGodotRegisteredTools(project, godotPreviews),
     ...createWebPreviewRegisteredTools(project, webPreviews),
@@ -590,6 +600,8 @@ export async function createMeowaDaemonApp(
     turnOrchestrator,
     contextGraph,
     tuningService,
+    skillCurator,
+    rolePipeline,
     getApp: () => appHandle,
   });
 
@@ -740,6 +752,8 @@ export async function createMeowaDaemonApp(
     contextGraph,
     tuningService,
     ptcRuntime,
+    skillCurator,
+    rolePipeline,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
       const addr = fastify.server.address();

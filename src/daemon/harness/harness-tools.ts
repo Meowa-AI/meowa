@@ -12,6 +12,7 @@ import {
   HysteresisImageOffloader,
   ToolOutputSpillManager,
 } from "./multimodal-context-engine.js";
+import type { ProjectSkillCurator } from "./skills-guard-curator.js";
 
 function jsonToolResult(payload: unknown) {
   return {
@@ -28,6 +29,7 @@ export function createHarnessRegisteredTools(
     readonly imageOffloader: HysteresisImageOffloader;
     readonly contextGraph?: GameContextGraphService;
     readonly ptcRuntime?: GamePtcRuntime;
+    readonly skillCurator?: ProjectSkillCurator;
   },
 ): RegisteredMeowaTool[] {
   return [
@@ -276,6 +278,81 @@ export function createHarnessRegisteredTools(
                   throw new Error(out.error ?? "Sandboxed PTC game script failed.");
                 }
                 return jsonToolResult(out);
+              },
+            }),
+          },
+        ]
+      : []),
+    ...(contextServices?.skillCurator
+      ? [
+          {
+            readOnlySafe: true,
+            definition: defineTool({
+              name: "meowa_list_learned_skills",
+              label: "List Project Learned Skills",
+              description:
+                "List project-scoped learned skills (`<projectStoragePath>/learned-skills/`) without mutating static system prompts.",
+              parameters: Type.Object({
+                includeArchived: Type.Optional(Type.Boolean()),
+              }),
+              execute: async (_callId, input, signal) => {
+                signal?.throwIfAborted();
+                const skills = await contextServices.skillCurator!.listLearnedSkills(project, {
+                  includeArchived: input.includeArchived,
+                });
+                return jsonToolResult({ skills });
+              },
+            }),
+          },
+          {
+            readOnlySafe: true,
+            definition: defineTool({
+              name: "meowa_load_learned_skill",
+              label: "Load Project Learned Skill On Demand",
+              description:
+                "Read the full SKILL.md content of a verified project learned skill on demand and increment its usage counter.",
+              parameters: Type.Object({
+                slug: Type.String({ description: "Learned skill slug identifier." }),
+              }),
+              execute: async (_callId, input, signal) => {
+                signal?.throwIfAborted();
+                return jsonToolResult(
+                  await contextServices.skillCurator!.loadLearnedSkill(project, input.slug),
+                );
+              },
+            }),
+          },
+          {
+            readOnlySafe: false,
+            definition: defineTool({
+              name: "meowa_curate_learned_skill",
+              label: "Curate Verified Project Skill (SkillsGuard)",
+              description:
+                "Audit and save a project-scoped learned skill after explicit user diff approval bound to contentSha256 and scannerVersion.",
+              parameters: Type.Object({
+                slug: Type.String(),
+                content: Type.String(),
+                pinned: Type.Optional(Type.Boolean()),
+                userApprovedDiff: Type.Boolean(),
+                approvedContentSha256: Type.String(),
+                approvedScannerVersion: Type.String(),
+              }),
+              execute: async (_callId, input, signal) => {
+                signal?.throwIfAborted();
+                return jsonToolResult(
+                  await contextServices.skillCurator!.curateLearnedSkill({
+                    project,
+                    slug: input.slug,
+                    content: input.content,
+                    origin: "agent",
+                    pinned: input.pinned,
+                    approval: {
+                      userApprovedDiff: input.userApprovedDiff,
+                      approvedContentSha256: input.approvedContentSha256,
+                      approvedScannerVersion: input.approvedScannerVersion,
+                    },
+                  }),
+                );
               },
             }),
           },

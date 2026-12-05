@@ -9,6 +9,12 @@ import type { GameContextGraphService } from "./game-context-graph.js";
 import { runStandardGameHarnessEvalSuite } from "./game-eval-suite.js";
 import type { GameTuningService } from "./game-tuning-service.js";
 import type { GameTurnOrchestrator } from "./game-turn-orchestrator.js";
+import type { RolePipelineOrchestrator } from "./role-pipeline-orchestrator.js";
+import type {
+  ProjectSkillCurator,
+  SkillDiffApprovalToken,
+} from "./skills-guard-curator.js";
+import type { GamePipelineRoleId } from "../../shared/harness-contracts.js";
 
 export function registerHarnessRoutes(
   fastify: FastifyInstance,
@@ -19,6 +25,8 @@ export function registerHarnessRoutes(
     readonly turnOrchestrator: GameTurnOrchestrator;
     readonly contextGraph: GameContextGraphService;
     readonly tuningService: GameTuningService;
+    readonly skillCurator: ProjectSkillCurator;
+    readonly rolePipeline: RolePipelineOrchestrator;
     readonly getApp: () => MeowaDaemonApp;
   },
 ): void {
@@ -147,5 +155,119 @@ export function registerHarnessRoutes(
   // 运行 20 任务确定性游戏研发基准评测套件
   fastify.post("/harness/eval-suite", async () => {
     return runStandardGameHarnessEvalSuite(deps.getApp());
+  });
+
+  // Phase 3：预扫描候选自进化技能 Markdown 并生成哈希绑定审批令牌元数据
+  fastify.post<{
+    Params: { projectId: string };
+    Body: { content: string };
+  }>("/projects/:projectId/harness/skills/scan", async (request) => {
+    deps.projects.require(request.params.projectId);
+    return deps.skillCurator.previewSkillScan(request.body?.content ?? "");
+  });
+
+  // Phase 3：列出项目级自进化技能目录
+  fastify.get<{
+    Params: { projectId: string };
+    Querystring: { includeArchived?: string };
+  }>("/projects/:projectId/harness/skills", async (request) => {
+    const project = deps.projects.require(request.params.projectId);
+    const skills = await deps.skillCurator.listLearnedSkills(project, {
+      includeArchived: request.query.includeArchived === "1",
+    });
+    return { skills };
+  });
+
+  // Phase 3：按需读取项目级自进化技能正文
+  fastify.get<{ Params: { projectId: string; slug: string } }>(
+    "/projects/:projectId/harness/skills/:slug",
+    async (request) => {
+      const project = deps.projects.require(request.params.projectId);
+      return deps.skillCurator.loadLearnedSkill(project, request.params.slug);
+    },
+  );
+
+  // Phase 3：经 SkillsGuard + 用户 Diff 审批后落盘固化自进化技能
+  fastify.post<{
+    Params: { projectId: string };
+    Body: {
+      slug: string;
+      content: string;
+      origin?: "agent" | "user";
+      pinned?: boolean;
+      approval: SkillDiffApprovalToken;
+    };
+  }>("/projects/:projectId/harness/skills", async (request, reply) => {
+    const project = deps.projects.require(request.params.projectId);
+    try {
+      return await deps.skillCurator.curateLearnedSkill({
+        project,
+        slug: request.body.slug,
+        content: request.body.content,
+        origin: request.body.origin,
+        pinned: request.body.pinned,
+        approval: request.body.approval,
+      });
+    } catch (err) {
+      return reply.code(409).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // Phase 3：非破坏性归档长期零命中的 Agent 技能（豁免 pinned 与 user 技能）
+  fastify.post<{
+    Params: { projectId: string };
+    Body?: { staleAfterMs?: number };
+  }>("/projects/:projectId/harness/skills/archive-stale", async (request) => {
+    const project = deps.projects.require(request.params.projectId);
+    return deps.skillCurator.archiveStaleSkills({
+      project,
+      staleAfterMs: request.body?.staleAfterMs,
+    });
+  });
+
+  // Phase 3：恢复已归档的项目级自进化技能
+  fastify.post<{ Params: { projectId: string; slug: string } }>(
+    "/projects/:projectId/harness/skills/:slug/restore",
+    async (request) => {
+      const project = deps.projects.require(request.params.projectId);
+      return {
+        record: await deps.skillCurator.restoreArchivedSkill(project, request.params.slug),
+      };
+    },
+  );
+
+  // Phase 3：查询五工种流水线运行状态与交接包链
+  fastify.get<{ Params: { projectId: string; pipelineRunId: string } }>(
+    "/projects/:projectId/harness/pipelines/:pipelineRunId",
+    async (request, reply) => {
+      const project = deps.projects.require(request.params.projectId);
+      const run = await deps.rolePipeline.getPipelineRun(project, request.params.pipelineRunId);
+      if (!run) {
+        return reply.code(404).send({ error: "Pipeline run not found" });
+      }
+      return { pipeline: run };
+    },
+  );
+
+  // Phase 3：将五工种流水线局部回滚至指定前置工种里程碑
+  fastify.post<{
+    Params: { projectId: string; pipelineRunId: string };
+    Body: { rollbackFromRole: GamePipelineRoleId };
+  }>("/projects/:projectId/harness/pipelines/:pipelineRunId/rollback", async (request, reply) => {
+    const project = deps.projects.require(request.params.projectId);
+    try {
+      const updated = await deps.rolePipeline.rollbackPipelineFromRole({
+        project,
+        pipelineRunId: request.params.pipelineRunId,
+        rollbackFromRole: request.body.rollbackFromRole,
+      });
+      return { pipeline: updated };
+    } catch (err) {
+      return reply.code(409).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   });
 }

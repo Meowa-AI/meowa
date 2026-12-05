@@ -362,6 +362,19 @@ export class SqliteHarnessLedger {
     return res.released;
   }
 
+  async verifyFencingLease(params: {
+    readonly projectId: string;
+    readonly resourceKey: string;
+    readonly holderRunId: string;
+    readonly fencingToken: number;
+  }): Promise<{
+    readonly valid: boolean;
+    readonly reason?: string;
+    readonly activeToken?: number;
+  }> {
+    return this.#call("verify_fencing_lease", params);
+  }
+
   async appendEvent(params: {
     readonly projectId: string;
     readonly eventType: string;

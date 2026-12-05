@@ -41,6 +41,7 @@ export interface SqliteWorkerRequest {
     | "record_cloud_outbox_intent"
     | "update_cloud_outbox"
     | "acquire_fencing_lease"
+    | "verify_fencing_lease"
     | "release_fencing_lease"
     | "append_event"
     | "list_events_after"
@@ -918,6 +919,42 @@ function handleRequest(req: SqliteWorkerRequest): unknown {
           );
         return { released: Number(info.changes) > 0 };
       });
+    }
+
+    case "verify_fencing_lease": {
+      const projectId = String(p.projectId);
+      const resourceKey = String(p.resourceKey);
+      const holderRunId = String(p.holderRunId);
+      const expectedToken = Number(p.fencingToken);
+      const nowMs = Date.now();
+      const row = toPlainRow<{
+        holder_run_id: string;
+        fencing_token: number;
+        expires_epoch_ms: number;
+      }>(
+        db
+          .prepare(
+            "SELECT * FROM resource_leases WHERE project_id = ? AND resource_key = ?",
+          )
+          .get(projectId, resourceKey),
+      );
+      if (!row) {
+        return { valid: false, reason: `Lease on "${resourceKey}" no longer exists.` };
+      }
+      if (Number(row.fencing_token) !== expectedToken || row.holder_run_id !== holderRunId) {
+        return {
+          valid: false,
+          reason: `STALE_FENCING_TOKEN on "${resourceKey}": expected token=${String(expectedToken)} (${holderRunId}), active token=${String(row.fencing_token)} (${row.holder_run_id}).`,
+          activeToken: Number(row.fencing_token),
+        };
+      }
+      if (Number(row.expires_epoch_ms) <= nowMs) {
+        return {
+          valid: false,
+          reason: `EXPIRED_FENCING_LEASE on "${resourceKey}" (token=${String(expectedToken)}).`,
+        };
+      }
+      return { valid: true, activeToken: Number(row.fencing_token) };
     }
 
     case "append_event": {
