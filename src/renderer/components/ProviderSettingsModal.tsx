@@ -1,20 +1,26 @@
 // 统一设置中心弹窗：涵盖四大本地 BYOS 编程 Agent、BYOK 模型网关以及外部标准 MCP 连接配置
 import React, { useEffect, useState } from "react";
-import { Cloud, Cpu, Gamepad2, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { Cloud, Cpu, Gamepad2, Globe, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import type {
   AgentRuntimeStatus,
   ExternalMcpServerStatus,
 } from "../../shared/agent-runtimes.js";
 import type { MeowaCloudAccountStatus } from "../../shared/cloud-v2-contract.js";
 import type {
+  ModelOAuthOperationStatus,
   ModelProviderSummary,
   SaveCustomProviderRequest,
 } from "../../shared/contracts.js";
 import type { GodotEngineSettingsStatus } from "../../shared/godot.js";
+import type {
+  NetworkConnectionTest,
+  NetworkProxyMode,
+  NetworkSettingsState,
+} from "../../shared/network-settings.js";
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
 
-type SettingsTab = "cloud" | "agents" | "providers" | "mcp" | "engines";
+type SettingsTab = "cloud" | "agents" | "providers" | "mcp" | "engines" | "network";
 
 interface ProviderSettingsModalProps {
   readonly open: boolean;
@@ -58,6 +64,14 @@ export function ProviderSettingsModal(
   const [godotSettings, setGodotSettings] = useState<GodotEngineSettingsStatus | null>(null);
   const [godotPathInput, setGodotPathInput] = useState("");
 
+  // 全局网络与系统代理状态
+  const [networkState, setNetworkState] = useState<NetworkSettingsState | null>(null);
+  const [netMode, setNetMode] = useState<NetworkProxyMode>("auto");
+  const [netProxyUrl, setNetProxyUrl] = useState("");
+  const [netNoProxy, setNetNoProxy] = useState("");
+  const [netTestResult, setNetTestResult] = useState<NetworkConnectionTest | null>(null);
+  const [netNotice, setNetNotice] = useState<string | null>(null);
+
   // Meowa 云账号与 PKCE 状态
   const [cloudStatus, setCloudStatus] = useState<MeowaCloudAccountStatus | null>(null);
   const [cloudBaseUrlInput, setCloudBaseUrlInput] = useState("");
@@ -75,8 +89,9 @@ export function ProviderSettingsModal(
       studioApi.listMcpServers(),
       studioApi.getGodotEngineSettings(),
       studioApi.getCloudAccount(false),
+      studioApi.getNetworkSettings(),
     ])
-      .then(([rtRes, mcpRes, gRes, cRes]) => {
+      .then(([rtRes, mcpRes, gRes, cRes, netRes]) => {
         setRuntimes(rtRes.runtimes);
         const drafts: Record<string, string> = {};
         for (const r of rtRes.runtimes) {
@@ -88,9 +103,39 @@ export function ProviderSettingsModal(
         setGodotPathInput(gRes.configuredPath ?? "");
         setCloudStatus(cRes);
         setCloudBaseUrlInput(cRes.cloudBaseUrl);
+        setNetworkState(netRes);
+        setNetMode(netRes.settings.mode);
+        setNetProxyUrl(netRes.settings.proxyUrl);
+        setNetNoProxy(netRes.settings.noProxy);
+        setNetTestResult(null);
+        setNetNotice(null);
       })
       .catch(() => undefined);
   }, [open]);
+
+  // 轮询正在进行的内置模型服务商 OAuth 授权状态（如 Sign in with ChatGPT / Codex / Copilot）
+  useEffect(() => {
+    if (!open || !activeOAuth || activeOAuth.state !== "pending") return undefined;
+    const timer = window.setInterval(() => {
+      void studioApi
+        .getProviderOAuthStatus(activeOAuth.operationId)
+        .then((res) => {
+          setActiveOAuth(res.operation);
+          if (res.operation.state === "completed") {
+            setActiveOAuth(null);
+            setOauthPromptInput("");
+            onUpdated(res.providers);
+          } else if (res.operation.state === "error") {
+            setErrorMsg(res.operation.error ?? "OAuth authorization failed");
+            setActiveOAuth(null);
+          } else if (res.operation.state === "cancelled") {
+            setActiveOAuth(null);
+          }
+        })
+        .catch(() => undefined);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, activeOAuth, onUpdated]);
 
   if (!open) return null;
 
@@ -347,6 +392,12 @@ export function ProviderSettingsModal(
             onClick={() => setTab("engines")}
             icon={<Gamepad2 className="h-3.5 w-3.5" />}
             label={dict.providers.tabEngines}
+          />
+          <ModalTabBtn
+            active={tab === "network"}
+            onClick={() => setTab("network")}
+            icon={<Globe className="h-3.5 w-3.5" />}
+            label={dict.providers.tabNetwork}
           />
         </div>
 
@@ -1159,7 +1210,7 @@ export function ProviderSettingsModal(
                 ))}
               </div>
             </div>
-          ) : (
+          ) : tab === "engines" ? (
             <div className="space-y-3">
               <div
                 className="space-y-3 rounded-md border p-4"
@@ -1249,6 +1300,250 @@ export function ProviderSettingsModal(
                     </button>
                   ) : null}
                 </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div
+                className="space-y-4 rounded-md border p-4 text-xs"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-border)",
+                }}
+              >
+                <div className="font-semibold">{dict.networkSettings.sectionTitle}</div>
+
+                {/* 当前生效代理路由摘要 */}
+                {networkState ? (
+                  <div
+                    className="space-y-1 rounded border px-3 py-2"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                    }}
+                  >
+                    <div>
+                      <span style={{ color: "var(--ui-text-secondary)" }}>
+                        {dict.networkSettings.activeRouteLabel}
+                      </span>
+                      <span className="font-medium">
+                        {networkState.active.source === "system"
+                          ? dict.networkSettings.sourceSystem
+                          : networkState.active.source === "environment"
+                            ? dict.networkSettings.sourceEnvironment
+                            : networkState.active.source === "manual"
+                              ? dict.networkSettings.sourceManual
+                              : dict.networkSettings.sourceDirect}
+                      </span>
+                      {networkState.active.httpsProxy ? (
+                        <span className="ml-2 font-mono">{networkState.active.httpsProxy}</span>
+                      ) : null}
+                    </div>
+                    {networkState.active.warning ? (
+                      <div style={{ color: "var(--ui-danger)" }}>{networkState.active.warning}</div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {/* 代理模式单选 */}
+                <div className="space-y-1.5">
+                  <div className="font-medium">{dict.networkSettings.modeLabel}</div>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        { id: "auto", label: dict.networkSettings.modeAuto },
+                        { id: "manual", label: dict.networkSettings.modeManual },
+                        { id: "direct", label: dict.networkSettings.modeDirect },
+                      ] as const
+                    ).map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setNetMode(item.id);
+                          setNetNotice(null);
+                          setNetTestResult(null);
+                        }}
+                        className="rounded border px-3 py-1.5 text-xs font-medium transition-colors"
+                        style={{
+                          backgroundColor:
+                            netMode === item.id ? "var(--ui-accent)" : "var(--ui-bg-surface)",
+                          color:
+                            netMode === item.id ? "var(--ui-accent-fg)" : "var(--ui-text-primary)",
+                          borderColor:
+                            netMode === item.id ? "var(--ui-accent)" : "var(--ui-border-strong)",
+                        }}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ color: "var(--ui-text-muted)" }}>
+                    {netMode === "auto"
+                      ? dict.networkSettings.modeAutoDesc
+                      : netMode === "manual"
+                        ? dict.networkSettings.modeManualDesc
+                        : dict.networkSettings.modeDirectDesc}
+                  </div>
+                </div>
+
+                {netMode === "manual" ? (
+                  <div className="space-y-1">
+                    <label className="block font-medium">{dict.networkSettings.proxyUrlLabel}</label>
+                    <input
+                      type="text"
+                      value={netProxyUrl}
+                      onChange={(e) => setNetProxyUrl(e.target.value)}
+                      placeholder={dict.networkSettings.proxyUrlPlaceholder}
+                      className="w-full rounded border px-2.5 py-1.5 font-mono text-xs"
+                      style={{
+                        backgroundColor: "var(--ui-bg-surface)",
+                        borderColor: "var(--ui-border)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    />
+                  </div>
+                ) : null}
+
+                <div className="space-y-1">
+                  <label className="block font-medium">{dict.networkSettings.noProxyLabel}</label>
+                  <input
+                    type="text"
+                    value={netNoProxy}
+                    onChange={(e) => setNetNoProxy(e.target.value)}
+                    placeholder={dict.networkSettings.noProxyPlaceholder}
+                    className="w-full rounded border px-2.5 py-1.5 font-mono text-xs"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      borderColor: "var(--ui-border)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  />
+                </div>
+
+                {/* 操作按钮栏：保存应用 / 重新检测系统代理 / 连通性测试 */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={busyId === "__net_save__"}
+                    onClick={() => {
+                      setBusyId("__net_save__");
+                      setErrorMsg(null);
+                      setNetNotice(null);
+                      void studioApi
+                        .updateNetworkSettings({
+                          mode: netMode,
+                          proxyUrl: netProxyUrl,
+                          noProxy: netNoProxy,
+                        })
+                        .then((next) => {
+                          setNetworkState(next);
+                          setNetMode(next.settings.mode);
+                          setNetProxyUrl(next.settings.proxyUrl);
+                          setNetNoProxy(next.settings.noProxy);
+                          setNetNotice(dict.networkSettings.savedNotice);
+                        })
+                        .catch((err) => {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        })
+                        .finally(() => setBusyId(null));
+                    }}
+                    className="rounded px-3 py-1.5 text-xs font-medium"
+                    style={{
+                      backgroundColor: "var(--ui-accent)",
+                      color: "var(--ui-accent-fg)",
+                    }}
+                  >
+                    {busyId === "__net_save__"
+                      ? dict.networkSettings.savingBtn
+                      : dict.networkSettings.saveBtn}
+                  </button>
+
+                  {networkState?.systemProxyAvailable ? (
+                    <button
+                      type="button"
+                      disabled={busyId === "__net_detect__"}
+                      onClick={() => {
+                        setBusyId("__net_detect__");
+                        setErrorMsg(null);
+                        setNetNotice(null);
+                        void studioApi
+                          .detectNetworkProxy()
+                          .then((next) => {
+                            setNetworkState(next);
+                          })
+                          .catch((err) => {
+                            setErrorMsg(err instanceof Error ? err.message : String(err));
+                          })
+                          .finally(() => setBusyId(null));
+                      }}
+                      className="inline-flex items-center gap-1 rounded border px-3 py-1.5 text-xs"
+                      style={{
+                        borderColor: "var(--ui-border-strong)",
+                        color: "var(--ui-text-primary)",
+                      }}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>
+                        {busyId === "__net_detect__"
+                          ? dict.networkSettings.detectingBtn
+                          : dict.networkSettings.detectBtn}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    disabled={busyId === "__net_test__"}
+                    onClick={() => {
+                      setBusyId("__net_test__");
+                      setErrorMsg(null);
+                      setNetTestResult(null);
+                      void studioApi
+                        .testNetworkProxy({
+                          mode: netMode,
+                          proxyUrl: netProxyUrl,
+                          noProxy: netNoProxy,
+                        })
+                        .then((res) => {
+                          setNetTestResult(res);
+                        })
+                        .catch((err) => {
+                          setErrorMsg(err instanceof Error ? err.message : String(err));
+                        })
+                        .finally(() => setBusyId(null));
+                    }}
+                    className="rounded border px-3 py-1.5 text-xs"
+                    style={{
+                      borderColor: "var(--ui-border-strong)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  >
+                    {busyId === "__net_test__"
+                      ? dict.networkSettings.testingBtn
+                      : dict.networkSettings.testBtn}
+                  </button>
+                </div>
+
+                {netNotice ? (
+                  <div style={{ color: "var(--ui-success)" }}>{netNotice}</div>
+                ) : null}
+
+                {netTestResult ? (
+                  <div
+                    className="rounded border px-3 py-2 text-xs"
+                    style={{
+                      borderColor: netTestResult.reachable
+                        ? "var(--ui-success)"
+                        : "var(--ui-danger)",
+                      color: netTestResult.reachable ? "var(--ui-success)" : "var(--ui-danger)",
+                    }}
+                  >
+                    {netTestResult.reachable
+                      ? `${dict.networkSettings.testSuccessPrefix} (${netTestResult.elapsedMs}ms · HTTP ${String(netTestResult.statusCode ?? "-")}${netTestResult.route.httpsProxy ? ` · ${netTestResult.route.httpsProxy}` : ""})`
+                      : `${dict.networkSettings.testFailedPrefix}${netTestResult.error ?? ""}`}
+                  </div>
+                ) : null}
               </div>
             </div>
           )}

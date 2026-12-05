@@ -28,6 +28,10 @@ export const ENV_KEYS = {
   piAgentDir: "PI_CODING_AGENT_DIR",
   allowedOrigins: "MEOWA_ALLOWED_ORIGINS",
   cloudBaseUrl: "MEOWA_CLOUD_BASE_URL",
+  /** Electron 启动阶段预探测到的系统代理 PAC 字符串（由主进程注入，守护进程据此初始化自动代理） */
+  systemProxy: "MEOWA_SYSTEM_PROXY",
+  /** 显式声明父进程已挂载系统代理动态探测 IPC 通道（避免与测试框架内部 process.send 冲突） */
+  systemProxyIpc: "MEOWA_SYSTEM_PROXY_IPC",
 } as const;
 
 /** Electron 主进程与预加载脚本之间的最小权限 IPC 通道名 */

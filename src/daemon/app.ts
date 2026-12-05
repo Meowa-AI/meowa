@@ -18,6 +18,7 @@ import type {
 } from "../shared/contracts.js";
 import type { CredentialVaultProvider } from "../shared/credential-vault.js";
 import { RuntimeEventBus } from "../shared/events.js";
+import type { NetworkSettings } from "../shared/network-settings.js";
 import {
   extractBearerToken,
   isAllowedGameSdkCorsOrigin,
@@ -49,6 +50,7 @@ import { HysteresisImageOffloader } from "./harness/multimodal-context-engine.js
 import { RolePipelineOrchestrator } from "./harness/role-pipeline-orchestrator.js";
 import { ProjectSkillCurator } from "./harness/skills-guard-curator.js";
 import { resolveDefaultOffscreenWebRunner } from "./infra/offscreen-runner-client.js";
+import { NetworkSettingsService } from "./infra/network-settings.js";
 import { ImmutableCasStore } from "./infra/safe-fs.js";
 import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
@@ -81,11 +83,14 @@ export interface CreateMeowaDaemonOptions {
   readonly logger?: boolean;
   /** 可选注入的系统安全凭据保险箱（默认在桌面宿主下连接主进程 safeStorage IPC 代理） */
   readonly credentialVault?: CredentialVaultProvider;
+  /** 可选注入的网络代理设置与系统代理自动刷新服务 */
+  readonly networkSettings?: NetworkSettingsService;
 }
 
 export interface MeowaDaemonApp {
   readonly fastify: FastifyInstance;
   readonly events: RuntimeEventBus;
+  readonly networkSettings: NetworkSettingsService;
   readonly coordinator: WorkspaceWriteCoordinator;
   readonly checkpoints: WorkspaceCheckpointStore;
   readonly projects: ProjectRegistry;
@@ -148,6 +153,7 @@ export async function createMeowaDaemonApp(
   const piAgentDir =
     options.piAgentDirectory ?? path.join(options.dataDirectory, "pi-agent");
   const credentialVault = options.credentialVault ?? resolveDefaultDaemonCredentialVault();
+  const networkSettings = options.networkSettings ?? new NetworkSettingsService(options.dataDirectory);
   const events = new RuntimeEventBus();
   const coordinator = new WorkspaceWriteCoordinator();
   const checkpoints = new WorkspaceCheckpointStore(coordinator);
@@ -312,6 +318,9 @@ export async function createMeowaDaemonApp(
     conversations.rewindConversationSessionToRevision(params),
   );
   conversations.setTurnOrchestrator(turnOrchestrator);
+  conversations.setGodotPreviewManager(godotPreviews);
+  runtimes.setBeforeNetworkProbeHook(() => networkSettings.refreshAutoProxy());
+  conversations.setBeforeNetworkTurnHook(() => networkSettings.refreshAutoProxy());
 
   mcpHub.registerToolProvider((project) => [
     ...createHarnessRegisteredTools(project, turnOrchestrator, {
@@ -340,6 +349,7 @@ export async function createMeowaDaemonApp(
   ]);
 
   await Promise.all([
+    networkSettings.load(),
     projects.load(),
     templates.load(),
     models.initialize(),
@@ -624,6 +634,60 @@ export async function createMeowaDaemonApp(
     return { models: combined, defaultModel };
   });
 
+  // 5.5 全局网络代理设置、系统代理重探与外网连通性测试路由
+  const networkSettingsSchema = {
+    body: {
+      type: "object",
+      additionalProperties: false,
+      required: ["mode", "proxyUrl", "noProxy"],
+      properties: {
+        mode: { type: "string", enum: ["auto", "manual", "direct"] },
+        proxyUrl: { type: "string", maxLength: 2_000 },
+        noProxy: { type: "string", maxLength: 4_000 },
+      },
+    },
+  } as const;
+
+  fastify.get("/settings/network", async () => networkSettings.get());
+
+  fastify.put<{ Body: NetworkSettings }>(
+    "/settings/network",
+    { schema: networkSettingsSchema },
+    async (request, reply) => {
+      try {
+        return await networkSettings.update(request.body);
+      } catch (cause) {
+        return reply
+          .code(400)
+          .send({ error: cause instanceof Error ? cause.message : String(cause) });
+      }
+    },
+  );
+
+  fastify.post("/settings/network/detect", async (_request, reply) => {
+    try {
+      return await networkSettings.detect();
+    } catch {
+      return reply
+        .code(502)
+        .send({ error: "无法探测操作系统代理，请检查系统网络设置或手动指定 HTTP 代理端口。" });
+    }
+  });
+
+  fastify.post<{ Body: NetworkSettings }>(
+    "/settings/network/test",
+    { schema: networkSettingsSchema },
+    async (request, reply) => {
+      try {
+        return await networkSettings.test(request.body);
+      } catch (cause) {
+        return reply
+          .code(400)
+          .send({ error: cause instanceof Error ? cause.message : String(cause) });
+      }
+    },
+  );
+
   // 6. 挂载 Godot 4.6、Web / WebGL 双引擎预览、Meowa Cloud V2 资产管线与同源无限画布路由族
   registerGodotRoutes(fastify, { projects, godotPreviews });
   registerWebPreviewRoutes(fastify, { projects, webPreviews });
@@ -790,6 +854,7 @@ export async function createMeowaDaemonApp(
   appHandle = {
     fastify,
     events,
+    networkSettings,
     coordinator,
     checkpoints,
     projects,

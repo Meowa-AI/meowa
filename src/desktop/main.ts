@@ -7,9 +7,11 @@ import {
   dialog,
   ipcMain,
   screen,
+  session,
   shell,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
+  type Session,
 } from "electron";
 import {
   APP_DISPLAY_NAME,
@@ -17,9 +19,14 @@ import {
   DESKTOP_IPC_CHANNELS,
 } from "../shared/brand.js";
 import type { GodotNativeWindowLayout } from "../shared/godot.js";
+import {
+  SYSTEM_PROXY_TARGET,
+  type EffectiveNetworkProxy,
+} from "../shared/network-settings.js";
 import { DaemonSupervisor } from "./daemon-supervisor.js";
 import { GodotNativeWindowHost } from "./godot-window-host.js";
 import { handleStudioWindowOpen } from "./meowa-game-sign-in.js";
+import { electronProxyConfig, prepareDesktopNetwork, proxyCredentials } from "./network.js";
 import { runElectronOffscreenWebPlaytest } from "./offscreen-web-runner.js";
 import { DesktopSafeCredentialVault } from "./safe-credentials.js";
 
@@ -284,12 +291,79 @@ app.on("before-quit", (event) => {
 
 void app.whenReady().then(async () => {
   const userDataDir = app.getPath("userData");
+  const studioDataDir = path.join(userDataDir, "studio-data");
+
+  // 使用独立的 system-proxy Session 探测操作系统代理，确保不受应用手动代理设置污染，且支持随时 forceReloadProxyConfig 刷新
+  const systemProxySession = session.fromPartition("meowa-system-proxy", { cache: false });
+  await systemProxySession.setProxy({ mode: "system" });
+
+  const resolveSystemProxy = async (): Promise<string> => {
+    await systemProxySession.forceReloadProxyConfig();
+    return systemProxySession.resolveProxy(SYSTEM_PROXY_TARGET);
+  };
+
+  const managedSessions = new Set<Session>([session.defaultSession]);
+  let activeDesktopProxy: EffectiveNetworkProxy = {
+    source: "direct",
+    noProxy: "127.0.0.1,localhost,.localhost,::1,[::1]",
+  };
+  let activeProxyConfig = electronProxyConfig(activeDesktopProxy);
+
+  const applyDesktopProxy = async (next: EffectiveNetworkProxy): Promise<void> => {
+    activeDesktopProxy = next;
+    activeProxyConfig = electronProxyConfig(next);
+    await Promise.all(
+      [...managedSessions].map((targetSession) =>
+        targetSession.setProxy(activeProxyConfig).catch(() => undefined),
+      ),
+    );
+  };
+
+  app.on("session-created", (createdSession) => {
+    if (createdSession === systemProxySession) return;
+    managedSessions.add(createdSession);
+    void createdSession.setProxy(activeProxyConfig).catch(() => undefined);
+  });
+
+  app.on("login", (event, _webContents, _request, authInfo, callback) => {
+    if (!authInfo.isProxy) return;
+    const creds = proxyCredentials(activeDesktopProxy, authInfo.host, authInfo.port);
+    if (!creds) return;
+    event.preventDefault();
+    callback(creds.username, creds.password);
+  });
+
+  const initialNetwork = await prepareDesktopNetwork({
+    dataDirectory: studioDataDir,
+    environment: process.env,
+    resolveProxy: async (url) => {
+      await systemProxySession.forceReloadProxyConfig();
+      return systemProxySession.resolveProxy(url);
+    },
+  });
+  await applyDesktopProxy(initialNetwork.active);
+
   vault = new DesktopSafeCredentialVault(userDataDir);
   godotWindowHost = new GodotNativeWindowHost();
   supervisor = new DaemonSupervisor({
     daemonEntryJs: path.join(desktopDir, "..", "daemon", "server.js"),
-    dataDirectory: path.join(userDataDir, "studio-data"),
+    dataDirectory: studioDataDir,
     allowedOrigins: useBuiltRenderer ? ["file://", "null"] : [devRendererOrigin],
+    // 每次启动/重启守护进程时重新探测操作系统代理，避免用户开启代理后重启仍拿到旧快照
+    resolveExtraEnv: async () => {
+      const prepared = await prepareDesktopNetwork({
+        dataDirectory: studioDataDir,
+        environment: process.env,
+        resolveProxy: async (url) => {
+          await systemProxySession.forceReloadProxyConfig();
+          return systemProxySession.resolveProxy(url);
+        },
+      });
+      await applyDesktopProxy(prepared.active);
+      return prepared.extraEnv;
+    },
+    resolveSystemProxy,
+    onNetworkProxyApplied: applyDesktopProxy,
     vault,
     offscreenPlaytestRunner: (params) => runElectronOffscreenWebPlaytest(params),
   });

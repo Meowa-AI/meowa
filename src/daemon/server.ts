@@ -4,6 +4,11 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, ENV_KEYS } from "../shared/brand.js";
 import { consumeStartupAccessToken } from "./access.js";
 import { createMeowaDaemonApp, type MeowaDaemonApp } from "./app.js";
+import { NetworkSettingsService } from "./infra/network-settings.js";
+import {
+  notifyDesktopNetworkProxyApplied,
+  resolveDefaultSystemProxyResolver,
+} from "./infra/system-proxy-resolver.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const development = process.argv.includes("--dev");
@@ -46,6 +51,21 @@ try {
     .map((item) => item.trim())
     .filter(Boolean);
 
+  // 启动第一时间加载网络代理设置、读取系统代理并激活 Undici 全局 Dispatcher 与大小写一致的代理环境变量
+  const initialSystemProxy = process.env[ENV_KEYS.systemProxy];
+  delete process.env[ENV_KEYS.systemProxy];
+  const networkSettings = new NetworkSettingsService(dataDirectory, {
+    environment: process.env,
+    ...(initialSystemProxy !== undefined ? { initialSystemProxy } : {}),
+    resolveSystemProxy: resolveDefaultSystemProxyResolver(),
+    activateLive: true,
+    liveEnv: process.env,
+    onLiveProxyApplied: (proxy) => {
+      notifyDesktopNetworkProxyApplied(proxy);
+    },
+  });
+  await networkSettings.load();
+
   daemonApp = await createMeowaDaemonApp({
     dataDirectory,
     piAgentDirectory,
@@ -53,6 +73,7 @@ try {
     development,
     allowedOrigins,
     logger: development,
+    networkSettings,
   });
 
   const boundAddress = await daemonApp.listen({ host, port });

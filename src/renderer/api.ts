@@ -70,6 +70,11 @@ import type {
 } from "../shared/web-preview.js";
 import type { GameTuningStateView } from "../shared/game-tuning.js";
 import type {
+  NetworkConnectionTest,
+  NetworkSettings,
+  NetworkSettingsState,
+} from "../shared/network-settings.js";
+import type {
   CommitSourceKind,
   GameContextGraphView,
   GamePipelineRoleId,
@@ -920,6 +925,26 @@ export const studioApi = {
       `/projects/${encodeURIComponent(projectId)}/harness/pipelines/${encodeURIComponent(pipelineRunId)}/rollback`,
       { method: "POST", body: JSON.stringify({ rollbackFromRole }) },
     ),
+
+  getNetworkSettings: () => daemonFetch<NetworkSettingsState>("/settings/network"),
+
+  updateNetworkSettings: (settings: NetworkSettings) =>
+    daemonFetch<NetworkSettingsState>("/settings/network", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+
+  detectNetworkProxy: () =>
+    daemonFetch<NetworkSettingsState>("/settings/network/detect", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  testNetworkProxy: (settings: NetworkSettings) =>
+    daemonFetch<NetworkConnectionTest>("/settings/network/test", {
+      method: "POST",
+      body: JSON.stringify(settings),
+    }),
 
   subscribeEvents(onEvent: (evt: RuntimeSseEvent) => void): () => void {
     const { baseUrl, token } = getRuntimeConnection();

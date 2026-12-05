@@ -8,6 +8,11 @@ import type {
   DaemonOffscreenPlaytestIpcRequest,
   DaemonOffscreenPlaytestIpcResponse,
 } from "../daemon/infra/offscreen-runner-client.js";
+import type {
+  DaemonNetworkProxyApplyIpcNotice,
+  DaemonSystemProxyIpcRequest,
+  DaemonSystemProxyIpcResponse,
+} from "../daemon/infra/system-proxy-resolver.js";
 import type { HeadlessBrowserPlaytestRunner } from "../daemon/web-preview/web-preview-service.js";
 import { DEFAULT_DAEMON_HOST, ENV_KEYS } from "../shared/brand.js";
 import type {
@@ -15,6 +20,7 @@ import type {
   DaemonVaultIpcRequest,
   DaemonVaultIpcResponse,
 } from "../shared/credential-vault.js";
+import type { EffectiveNetworkProxy } from "../shared/network-settings.js";
 
 export interface SupervisedDaemonState {
   readonly status: "starting" | "ready" | "stopped" | "crashed";
@@ -42,8 +48,17 @@ export class DaemonSupervisor {
       readonly daemonEntryJs: string;
       readonly dataDirectory: string;
       readonly allowedOrigins: readonly string[];
+      readonly extraEnv?: Readonly<Record<string, string>>;
+      /** 每次启动或重启守护进程前动态解析额外环境变量（例如最新操作系统代理快照） */
+      readonly resolveExtraEnv?: () =>
+        | Promise<Readonly<Record<string, string>>>
+        | Readonly<Record<string, string>>;
       readonly vault?: CredentialVaultProvider;
       readonly offscreenPlaytestRunner?: HeadlessBrowserPlaytestRunner;
+      /** Electron 主进程实时系统代理探测回调（走独立 system-proxy Session） */
+      readonly resolveSystemProxy?: () => Promise<string>;
+      /** 守护进程热更新网络代理后同步通知桌面主进程更新窗口 Session */
+      readonly onNetworkProxyApplied?: (proxy: EffectiveNetworkProxy) => Promise<void> | void;
     },
   ) {}
 
@@ -76,8 +91,14 @@ export class DaemonSupervisor {
     const packagedResourcesDir =
       electronRes && existsSync(path.join(electronRes, "skills")) ? electronRes : undefined;
 
+    const dynamicExtraEnv = this.options.resolveExtraEnv
+      ? await this.options.resolveExtraEnv()
+      : {};
+
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      ...(this.options.extraEnv ?? {}),
+      ...dynamicExtraEnv,
       // 强制让 Electron 可执行文件退化为标准 Node.js 运行时，不依赖用户本机安装 Node 或 Bun
       ELECTRON_RUN_AS_NODE: "1",
       // 开启子进程 PID 上报以便守护进程异常退出时由主进程兜底回收全树残留孙进程
@@ -86,6 +107,7 @@ export class DaemonSupervisor {
       // 显式声明父进程已挂载 safeStorage 凭据代理 IPC 通道（避免与 Vitest 等测试池的内部 process.send 冲突）
       ...(this.options.vault ? { MEOWA_VAULT_IPC: "1" } : {}),
       ...(this.options.offscreenPlaytestRunner ? { MEOWA_OFFSCREEN_WEB_IPC: "1" } : {}),
+      ...(this.options.resolveSystemProxy ? { [ENV_KEYS.systemProxyIpc]: "1" } : {}),
       [ENV_KEYS.daemonHost]: DEFAULT_DAEMON_HOST,
       [ENV_KEYS.daemonPort]: "0",
       [ENV_KEYS.daemonTokenStdin]: "1",
@@ -126,6 +148,21 @@ export class DaemonSupervisor {
 
       if (rec.channel === "meowa:offscreen-playtest" && typeof rec.requestId === "string") {
         void this.#handleOffscreenPlaytestRequest(child, msg as DaemonOffscreenPlaytestIpcRequest);
+        return;
+      }
+
+      if (
+        rec.channel === "meowa:system-proxy:resolve" &&
+        typeof rec.id === "string" &&
+        rec.id.length <= 100
+      ) {
+        void this.#handleSystemProxyRequest(child, msg as DaemonSystemProxyIpcRequest);
+        return;
+      }
+
+      if (rec.channel === "meowa:network-proxy:apply" && rec.proxy && typeof rec.proxy === "object") {
+        const notice = msg as DaemonNetworkProxyApplyIpcNotice;
+        void Promise.resolve(this.options.onNetworkProxyApplied?.(notice.proxy)).catch(() => undefined);
       }
     });
 
@@ -280,6 +317,39 @@ export class DaemonSupervisor {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  /** 处理来自本地守护进程的实时系统代理探测请求（走 Electron 独立系统代理 Session） */
+  async #handleSystemProxyRequest(
+    child: ChildProcess,
+    req: DaemonSystemProxyIpcRequest,
+  ): Promise<void> {
+    const reply = (res: Omit<DaemonSystemProxyIpcResponse, "channel" | "id">) => {
+      if (child.connected && child.send) {
+        child.send(
+          {
+            channel: "meowa:system-proxy:result",
+            id: req.id,
+            ...res,
+          } satisfies DaemonSystemProxyIpcResponse,
+          () => {
+            // 忽略子进程关闭瞬间产生的发送异常
+          },
+        );
+      }
+    };
+
+    if (!this.options.resolveSystemProxy) {
+      reply({ error: "桌面宿主尚未启用系统代理探测通道" });
+      return;
+    }
+
+    try {
+      const result = await this.options.resolveSystemProxy();
+      reply({ result });
+    } catch {
+      reply({ error: "无法探测操作系统代理配置，请检查系统网络设置" });
     }
   }
 
