@@ -155,7 +155,7 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
   ]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-6">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
       <div
         className="flex w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{

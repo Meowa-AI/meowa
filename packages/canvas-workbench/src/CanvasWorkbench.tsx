@@ -300,7 +300,7 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
 
       {/* 云端老用户画布导入弹窗 */}
       {cloudImportOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
           <div
             className="flex max-h-[75vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border shadow-2xl"
             style={{

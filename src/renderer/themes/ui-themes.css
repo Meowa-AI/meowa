@@ -5,64 +5,103 @@
 /* 扫描同源画布与子工坊子包，确保子包内全部 Tailwind 类名完整编译 */
 @source "../../../packages/*/src/**/*.{ts,tsx,js,jsx}";
 
-:root,
-[data-ui-theme="dark"] {
-  --ui-bg-app: #0b0f17;
-  --ui-bg-surface: #111827;
-  --ui-bg-elevated: #1e293b;
-  --ui-bg-muted: #162032;
-  --ui-bg-hover: #243247;
-  --ui-border: #283548;
-  --ui-border-strong: #3b4d66;
-  --ui-text-primary: #f8fafc;
-  --ui-text-secondary: #cbd5e1;
-  --ui-text-muted: #94a3b8;
-  --ui-accent: #2563eb;
-  --ui-accent-hover: #1d4ed8;
-  --ui-accent-fg: #ffffff;
-  --ui-danger: #dc2626;
-  --ui-success: #16a34a;
-  --ui-warning: #d97706;
-  color-scheme: dark;
+/* 共享尺寸 / 字体 / 动效令牌（Version B「暖调创作工作室」，三套配色共用） */
+:root {
+  --ui-radius-xs: 6px;
+  --ui-radius-sm: 8px;
+  --ui-radius-md: 12px;
+  --ui-radius-lg: 14px;
+  --ui-radius-xl: 20px;
+  --ui-font-sans: Inter, "Segoe UI Variable Text", "Segoe UI", -apple-system, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --ui-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "SFMono-Regular", monospace;
+  --ui-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 
+/* 浅色（默认）：暖米白底 + 白卡片 + 单一暖紫品牌色 */
+:root,
 [data-ui-theme="light"] {
-  --ui-bg-app: #f8fafc;
+  --ui-bg-app: #faf9f7;
   --ui-bg-surface: #ffffff;
-  --ui-bg-elevated: #f1f5f9;
-  --ui-bg-muted: #f1f5f9;
-  --ui-bg-hover: #e2e8f0;
-  --ui-border: #cbd5e1;
-  --ui-border-strong: #94a3b8;
-  --ui-text-primary: #0f172a;
-  --ui-text-secondary: #334155;
-  --ui-text-muted: #475569;
-  --ui-accent: #2563eb;
-  --ui-accent-hover: #1d4ed8;
+  --ui-bg-elevated: #f4f2ee;
+  --ui-bg-muted: #f4f2ee;
+  --ui-bg-hover: #eeebe6;
+  --ui-bg-canvas: #f7f5f1;
+  --ui-canvas-dot: #dedad3;
+  --ui-border: #ebe7e1;
+  --ui-border-strong: #ddd8d0;
+  --ui-text-primary: #1f1c18;
+  --ui-text-secondary: #5f5a52;
+  --ui-text-muted: #9a948a;
+  --ui-accent: #6e56cf;
+  --ui-accent-hover: #5d46bd;
+  --ui-accent-soft: #f1edfc;
   --ui-accent-fg: #ffffff;
-  --ui-danger: #dc2626;
-  --ui-success: #15803d;
-  --ui-warning: #b45309;
+  --ui-paw: #f07a5a;
+  --ui-send: #1f1c18;
+  --ui-send-fg: #ffffff;
+  --ui-danger: #d0503c;
+  --ui-success: #3f9a6b;
+  --ui-warning: #c98a2b;
+  --ui-shadow-sm: 0 1px 2px rgba(31, 28, 24, 0.05);
+  --ui-shadow-md: 0 4px 16px -4px rgba(31, 28, 24, 0.1), 0 1px 2px rgba(31, 28, 24, 0.05);
   color-scheme: light;
 }
 
+/* 深色：暖调炭黑，保持与浅色相同的层级关系 */
+[data-ui-theme="dark"] {
+  --ui-bg-app: #17161a;
+  --ui-bg-surface: #1f1e23;
+  --ui-bg-elevated: #27262c;
+  --ui-bg-muted: #27262c;
+  --ui-bg-hover: #2f2e35;
+  --ui-bg-canvas: #1b1a1f;
+  --ui-canvas-dot: #34323a;
+  --ui-border: #2c2a31;
+  --ui-border-strong: #3a3840;
+  --ui-text-primary: #ece9e4;
+  --ui-text-secondary: #b3ada4;
+  --ui-text-muted: #7d776f;
+  --ui-accent: #9d88f2;
+  --ui-accent-hover: #b1a0f5;
+  --ui-accent-soft: #2a2540;
+  --ui-accent-fg: #17161a;
+  --ui-paw: #f28b6e;
+  --ui-send: #ece9e4;
+  --ui-send-fg: #17161a;
+  --ui-danger: #e2665a;
+  --ui-success: #5bb985;
+  --ui-warning: #d9a248;
+  --ui-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --ui-shadow-md: 0 6px 20px -6px rgba(0, 0, 0, 0.55), 0 1px 2px rgba(0, 0, 0, 0.3);
+  color-scheme: dark;
+}
+
+/* 护眼米黄：在暖调体系上进一步降低亮度与蓝光 */
 [data-ui-theme="eyecare"] {
   --ui-bg-app: #f4efe1;
   --ui-bg-surface: #fbf8ef;
   --ui-bg-elevated: #efe8d5;
   --ui-bg-muted: #ede5d0;
   --ui-bg-hover: #e3dac1;
-  --ui-border: #d4c9ad;
-  --ui-border-strong: #b8aa89;
+  --ui-bg-canvas: #f1ebdb;
+  --ui-canvas-dot: #d6cbb0;
+  --ui-border: #e0d6bd;
+  --ui-border-strong: #cdbf9e;
   --ui-text-primary: #1c1917;
-  --ui-text-secondary: #44403c;
-  --ui-text-muted: #57534e;
-  --ui-accent: #2563eb;
-  --ui-accent-hover: #1d4ed8;
+  --ui-text-secondary: #57534e;
+  --ui-text-muted: #8a8378;
+  --ui-accent: #6e56cf;
+  --ui-accent-hover: #5d46bd;
+  --ui-accent-soft: #ebe4f5;
   --ui-accent-fg: #ffffff;
+  --ui-paw: #e0704f;
+  --ui-send: #1c1917;
+  --ui-send-fg: #fbf8ef;
   --ui-danger: #b91c1c;
   --ui-success: #15803d;
   --ui-warning: #b45309;
+  --ui-shadow-sm: 0 1px 2px rgba(60, 50, 30, 0.06);
+  --ui-shadow-md: 0 4px 16px -4px rgba(60, 50, 30, 0.12), 0 1px 2px rgba(60, 50, 30, 0.06);
   color-scheme: light;
 }
 
@@ -79,11 +118,90 @@ body,
   height: 100%;
   background-color: var(--ui-bg-app);
   color: var(--ui-text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: var(--ui-font-sans);
+  font-size: 13px;
+  line-height: 1.55;
   -webkit-font-smoothing: antialiased;
+}
+
+/* 统一圆角：把 Tailwind 默认的 rounded / rounded-md / rounded-lg 映射到暖调圆角阶梯 */
+.rounded {
+  border-radius: var(--ui-radius-xs);
+}
+.rounded-md {
+  border-radius: var(--ui-radius-sm);
+}
+.rounded-lg {
+  border-radius: var(--ui-radius-md);
+}
+.rounded-xl {
+  border-radius: var(--ui-radius-lg);
+}
+
+/* 行内代码：浅灰胶囊 + 等宽字体 */
+code,
+.font-mono {
+  font-family: var(--ui-font-mono);
+}
+
+/* 统一交互过渡与键盘焦点环（品牌紫） */
+button,
+a,
+input,
+textarea,
+select {
+  transition:
+    background-color 140ms var(--ui-ease),
+    border-color 140ms var(--ui-ease),
+    color 140ms var(--ui-ease),
+    box-shadow 140ms var(--ui-ease);
+}
+:focus-visible {
+  outline: 2px solid var(--ui-accent);
+  outline-offset: 1px;
+}
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--ui-border-strong) !important;
+  box-shadow: 0 0 0 3px var(--ui-accent-soft);
+}
+
+/* 细滚动条，减少视觉噪音 */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--ui-border-strong);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 画布点阵底（20px 间距 1px 圆点），供画布与预览容器复用 */
+.ui-dot-grid {
+  background-color: var(--ui-bg-canvas);
+  background-image: radial-gradient(var(--ui-canvas-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
 
 /* 像素艺术缩略图强制使用邻近采样（严守 Meowa 像素显示规范） */
 .pixelated-media {
   image-rendering: pixelated;
+}
+
+/* 输入大卡：焦点环加在整张卡片上，内部文本域不再单独描边 */
+.ui-composer:focus-within {
+  border-color: var(--ui-border-strong);
+  box-shadow: 0 0 0 3px var(--ui-accent-soft) !important;
+}
+.ui-composer .ui-composer-input:focus {
+  box-shadow: none;
+}
+.ui-composer .ui-composer-input::placeholder {
+  color: var(--ui-text-muted);
 }

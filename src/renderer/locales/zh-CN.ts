@@ -9,6 +9,18 @@ export const zhCN = {
     newProject: "新建空白工程",
     openFolder: "打开本地工程",
   },
+  sidebar: {
+    newConversation: "新对话",
+    home: "工作台首页",
+    projectsSection: "游戏项目",
+    noConversations: "暂无对话",
+    justNow: "刚刚",
+    minutesShort: "分",
+    hoursShort: "时",
+    daysShort: "天",
+    collapse: "收起侧边栏",
+    expand: "展开侧边栏",
+  },
   theme: {
     dark: "深色",
     light: "浅色",

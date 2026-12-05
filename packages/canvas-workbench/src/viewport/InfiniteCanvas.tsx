@@ -311,7 +311,7 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
       <div
         className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs"
         style={{
-          backgroundColor: "var(--ui-bg-muted)",
+          backgroundColor: "var(--ui-bg-surface)",
           borderColor: "var(--ui-border)",
         }}
       >
@@ -681,9 +681,9 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
         }}
         className="relative flex-1 overflow-hidden"
         style={{
-          backgroundColor: "var(--ui-bg-app)",
+          backgroundColor: "var(--ui-bg-canvas)",
           backgroundImage:
-            "radial-gradient(circle, var(--ui-border-strong) 1px, transparent 1px)",
+            "radial-gradient(circle, var(--ui-canvas-dot) 1px, transparent 1px)",
           backgroundSize: `${Math.max(12, Math.round(24 * zoom))}px ${Math.max(12, Math.round(24 * zoom))}px`,
           backgroundPosition: `${pan.x}px ${pan.y}px`,
         }}

@@ -119,7 +119,7 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
   const selected = widgets.find((w) => w.id === selectedId);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-6">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
       <div
         className="flex h-[80vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{
@@ -579,7 +579,7 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-6">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
       <div
         className="flex w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{

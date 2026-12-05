@@ -328,7 +328,7 @@ export function ProviderSettingsModal(
   return (
     <div
       data-ui-theme={theme}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-4"
       role="dialog"
       aria-modal="true"
     >

@@ -1,21 +1,14 @@
 // Meowa Studio 主工作台界面（全局导航 + 项目内三栏分屏与 [⛶ 一键铺满 85%] + 流式对话与安全 Undo）
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Compass,
+  ArrowUp,
+  ChevronRight,
+  FileDiff,
   FolderOpen,
   FolderPlus,
-  Gamepad2,
-  Languages,
-  LayoutTemplate,
-  MessageSquarePlus,
-  Moon,
   RotateCcw,
-  Send,
-  Settings,
   ShieldAlert,
   Square,
-  Sun,
-  SunDim,
   UploadCloud,
   Wrench,
 } from "lucide-react";
@@ -39,6 +32,7 @@ import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
 import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
 import { TrustGateModal } from "./components/TrustGateModal.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
+import { StudioSidebar } from "./components/StudioSidebar.js";
 import { WorkbenchPanel, type WorkbenchTabId } from "./components/WorkbenchPanel.js";
 import { useStudioPreferences } from "./i18n.js";
 
@@ -49,6 +43,8 @@ export function StudioApp(): React.ReactElement {
 
   const [navSection, setNavSection] = useState<GlobalNavSection>("projects");
   const [providersOpen, setProvidersOpen] = useState(false);
+  // Version B 侧栏折叠状态（240px ↔ 56px）
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   const [trustModalOpen, setTrustModalOpen] = useState(false);
 
@@ -352,8 +348,8 @@ export function StudioApp(): React.ReactElement {
   };
 
   const cycleTheme = () => {
-    const order: readonly UiThemeMode[] = ["dark", "light", "eyecare"];
-    const next = order[(order.indexOf(theme) + 1) % order.length] ?? "dark";
+    const order: readonly UiThemeMode[] = ["light", "dark", "eyecare"];
+    const next = order[(order.indexOf(theme) + 1) % order.length] ?? "light";
     setTheme(next);
   };
 
@@ -374,93 +370,45 @@ export function StudioApp(): React.ReactElement {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden">
-      {/* 1. 全局最左侧导航窄栏 */}
-      <aside
-        className="flex w-14 shrink-0 flex-col items-center justify-between border-r py-3"
-        style={{
-          backgroundColor: "var(--ui-bg-surface)",
-          borderColor: "var(--ui-border)",
+    <div
+      className="flex h-screen w-screen overflow-hidden"
+      style={{ backgroundColor: "var(--ui-bg-app)" }}
+    >
+      {/* 1. 全局侧栏：品牌 + 新对话 + 导航 + 项目/对话树（工作台最大化时自动折叠） */}
+      <StudioSidebar
+        collapsed={sidebarCollapsed || workbenchMaximized}
+        onToggleCollapsed={() => {
+          if (workbenchMaximized) setWorkbenchMaximized(false);
+          setSidebarCollapsed((v) => !v);
         }}
-      >
-        <div className="flex flex-col items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveProject(null);
-              setNavSection("projects");
-            }}
-            className="flex h-9 w-9 items-center justify-center rounded-md font-bold"
-            style={{
-              backgroundColor: "var(--ui-accent)",
-              color: "var(--ui-accent-fg)",
-            }}
-            title={dict.appName}
-          >
-            M
-          </button>
-
-          <RailIconButton
-            active={navSection === "projects"}
-            onClick={() => setNavSection("projects")}
-            title={dict.nav.projects}
-            icon={<Gamepad2 className="h-4 w-4" />}
-          />
-          <RailIconButton
-            active={navSection === "templates"}
-            onClick={() => {
-              setActiveProject(null);
-              setNavSection("templates");
-            }}
-            title={dict.nav.templates}
-            icon={<LayoutTemplate className="h-4 w-4" />}
-          />
-          <RailIconButton
-            active={navSection === "community"}
-            onClick={() => {
-              setActiveProject(null);
-              setNavSection("community");
-            }}
-            title={dict.nav.community}
-            icon={<Compass className="h-4 w-4" />}
-          />
-        </div>
-
-        <div className="flex flex-col items-center gap-2">
-          <button
-            type="button"
-            onClick={cycleTheme}
-            className="flex h-8 w-8 items-center justify-center rounded text-xs"
-            style={{ color: "var(--ui-text-secondary)" }}
-            title={dict.theme[theme]}
-          >
-            {theme === "dark" ? (
-              <Moon className="h-4 w-4" />
-            ) : theme === "light" ? (
-              <Sun className="h-4 w-4" />
-            ) : (
-              <SunDim className="h-4 w-4" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleLocale}
-            className="flex h-8 w-8 items-center justify-center rounded text-[11px] font-semibold"
-            style={{ color: "var(--ui-text-secondary)" }}
-            title={dict.locale.switchLabel}
-          >
-            <Languages className="h-4 w-4" />
-          </button>
-
-          <RailIconButton
-            active={providersOpen}
-            onClick={() => setProvidersOpen(true)}
-            title={dict.nav.settings}
-            icon={<Settings className="h-4 w-4" />}
-          />
-        </div>
-      </aside>
+        navSection={navSection}
+        onNavigate={(section) => {
+          setActiveProject(null);
+          setNavSection(section);
+        }}
+        projects={projects}
+        activeProjectId={navSection === "projects" ? (activeProject?.id ?? null) : null}
+        conversations={conversations}
+        activeConversationId={activeConversation?.id ?? null}
+        onOpenProject={(proj) => void openProjectWorkspace(proj)}
+        onSelectConversation={(conv) => {
+          if (!activeProject) return;
+          void studioApi
+            .getConversation(activeProject.id, conv.id)
+            .then((res) => setActiveConversation(res.conversation));
+        }}
+        onNewConversation={() => {
+          if (activeProject && navSection === "projects") {
+            void handleNewConversation();
+          } else {
+            setActiveProject(null);
+            setNavSection("projects");
+          }
+        }}
+        settingsOpen={providersOpen}
+        onOpenSettings={() => setProvidersOpen(true)}
+        onCycleTheme={cycleTheme}
+      />
 
       {/* 2. 主内容视图：项目外导航页 vs 项目内三栏创作工作台 */}
       {!activeProject || navSection !== "projects" ? (
@@ -655,84 +603,43 @@ export function StudioApp(): React.ReactElement {
       ) : (
         /* 项目内三栏主工作台（支持右侧工作台一键展开至可视区 85%） */
         <div className="flex flex-1 overflow-hidden">
-          {!workbenchMaximized ? (
-            <aside
-              className="flex w-52 shrink-0 flex-col border-r"
-              style={{
-                backgroundColor: "var(--ui-bg-muted)",
-                borderColor: "var(--ui-border)",
-              }}
-            >
-              <div
-                className="flex h-11 items-center justify-between border-b px-3"
-                style={{ borderColor: "var(--ui-border)" }}
-              >
-                <span className="truncate text-xs font-semibold">{activeProject.name}</span>
-                <button
-                  type="button"
-                  onClick={() => void handleNewConversation()}
-                  className="rounded p-1 hover:opacity-80"
-                  title={dict.chat.newConversation}
-                >
-                  <MessageSquarePlus className="h-4 w-4" />
-                </button>
-              </div>
-              <div className="flex-1 space-y-1 overflow-y-auto p-2">
-                {conversations.map((conv) => {
-                  const isCurrent = activeConversation?.id === conv.id;
-                  return (
-                    <button
-                      key={conv.id}
-                      type="button"
-                      onClick={() => {
-                        void studioApi
-                          .getConversation(activeProject.id, conv.id)
-                          .then((res) => setActiveConversation(res.conversation));
-                      }}
-                      className="flex w-full items-center justify-between rounded px-2.5 py-2 text-left text-xs transition-colors"
-                      style={{
-                        backgroundColor: isCurrent ? "var(--ui-bg-elevated)" : "transparent",
-                        color: isCurrent ? "var(--ui-text-primary)" : "var(--ui-text-secondary)",
-                      }}
-                    >
-                      <span className="truncate">{conv.title}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </aside>
-          ) : null}
-
           {/* 中区：多模型流式对话栏（右侧最大化时自动收敛至 15% 窄栏保活） */}
           <section
-            className="flex flex-col overflow-hidden"
+            className="flex shrink-0 flex-col overflow-hidden border-r"
             style={{
-              width: workbenchMaximized ? "15%" : "42%",
+              width: workbenchMaximized ? "15%" : "420px",
               minWidth: workbenchMaximized ? "220px" : "340px",
+              backgroundColor: "var(--ui-bg-app)",
+              borderColor: "var(--ui-border)",
             }}
           >
-            <header
-              className="flex h-11 items-center justify-between border-b px-3.5"
-              style={{
-                backgroundColor: "var(--ui-bg-surface)",
-                borderColor: "var(--ui-border)",
-              }}
-            >
-              <span className="truncate text-xs font-semibold">
-                {activeConversation?.title ?? dict.chat.conversationsTitle}
-              </span>
+            <header className="flex h-11 shrink-0 items-center justify-between gap-2 px-6">
+              {/* 面包屑：项目 / 当前对话 */}
+              <div className="flex min-w-0 items-center gap-1 text-[13px]">
+                <span className="truncate" style={{ color: "var(--ui-text-muted)" }}>
+                  {activeProject.name}
+                </span>
+                <ChevronRight
+                  className="h-3 w-3 shrink-0"
+                  strokeWidth={1.5}
+                  style={{ color: "var(--ui-text-muted)" }}
+                />
+                <span className="truncate font-medium">
+                  {activeConversation?.title ?? dict.chat.conversationsTitle}
+                </span>
+              </div>
               <div className="flex items-center gap-2">
                 {!isProjectTrustedToRun(activeProject) ? (
                   <button
                     type="button"
                     onClick={() => setTrustModalOpen(true)}
-                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
                     style={{
-                      borderColor: "var(--ui-warning)",
+                      backgroundColor: "var(--ui-bg-elevated)",
                       color: "var(--ui-warning)",
                     }}
                   >
-                    <ShieldAlert className="h-3 w-3" />
+                    <ShieldAlert className="h-3 w-3" strokeWidth={1.5} />
                     <span>{dict.trustGate.reviewAndTrustBtn}</span>
                   </button>
                 ) : null}
@@ -740,31 +647,32 @@ export function StudioApp(): React.ReactElement {
                 <button
                   type="button"
                   onClick={() => setPublishOpen(true)}
-                  className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
                   style={{
-                    borderColor: "var(--ui-border-strong)",
-                    backgroundColor: "var(--ui-bg-elevated)",
-                    color: "var(--ui-text-primary)",
+                    backgroundColor: "var(--ui-accent)",
+                    color: "var(--ui-accent-fg)",
                   }}
                 >
-                  <UploadCloud className="h-3 w-3" />
+                  <UploadCloud className="h-3 w-3" strokeWidth={1.5} />
                   <span>{dict.publishModal.openBtn}</span>
                 </button>
 
                 {activeConversation?.status === "running" ? (
-                  <span className="text-[11px]" style={{ color: "var(--ui-accent)" }}>
-                    {dict.chat.runningStatus}
-                  </span>
+                  <span
+                    className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full"
+                    style={{ backgroundColor: "var(--ui-accent)" }}
+                    title={dict.chat.runningStatus}
+                  />
                 ) : null}
               </div>
             </header>
 
             {!isProjectTrustedToRun(activeProject) ? (
               <div
-                className="flex items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px]"
+                className="mx-6 mb-1 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12px]"
                 style={{
-                  backgroundColor: "var(--ui-bg-elevated)",
-                  borderColor: "var(--ui-warning)",
+                  backgroundColor: "var(--ui-bg-surface)",
+                  borderColor: "var(--ui-border)",
                   color: "var(--ui-warning)",
                 }}
               >
@@ -772,18 +680,18 @@ export function StudioApp(): React.ReactElement {
                 <button
                   type="button"
                   onClick={() => setTrustModalOpen(true)}
-                  className="shrink-0 rounded border px-2.5 py-1 font-medium"
-                  style={{ borderColor: "var(--ui-warning)" }}
+                  className="shrink-0 rounded-md px-2.5 py-1 font-medium"
+                  style={{ backgroundColor: "var(--ui-bg-elevated)" }}
                 >
                   {dict.trustGate.reviewAndTrustBtn}
                 </button>
               </div>
             ) : null}
 
-            <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
               {!activeConversation || activeConversation.items.length === 0 ? (
                 <div
-                  className="flex h-full items-center justify-center p-6 text-center text-xs leading-relaxed"
+                  className="flex h-full items-center justify-center p-6 text-center text-[13px] leading-relaxed"
                   style={{ color: "var(--ui-text-muted)" }}
                 >
                   {dict.chat.emptyTimeline}
@@ -794,14 +702,17 @@ export function StudioApp(): React.ReactElement {
                     return (
                       <div key={item.id} className="flex justify-end">
                         <div
-                          className="max-w-[86%] whitespace-pre-wrap rounded-lg px-3.5 py-2 text-xs leading-relaxed"
+                          className="max-w-[88%] whitespace-pre-wrap rounded-xl px-3.5 py-2.5 text-[14px] leading-[1.6]"
                           style={{
-                            backgroundColor: "var(--ui-accent)",
-                            color: "var(--ui-accent-fg)",
+                            backgroundColor: "var(--ui-bg-elevated)",
+                            color: "var(--ui-text-primary)",
                           }}
                         >
                           {item.mode === "plan" ? (
-                            <div className="mb-1 text-[10px] font-semibold opacity-85">
+                            <div
+                              className="mb-1 text-[11px] font-medium"
+                              style={{ color: "var(--ui-accent)" }}
+                            >
                               [{dict.chat.modePlan}]
                             </div>
                           ) : null}
@@ -815,15 +726,19 @@ export function StudioApp(): React.ReactElement {
                     return (
                       <div
                         key={item.id}
-                        className="flex items-center gap-2 rounded border px-3 py-1.5 font-mono text-[11px]"
-                        style={{
-                          backgroundColor: "var(--ui-bg-muted)",
-                          borderColor: "var(--ui-border)",
-                          color: "var(--ui-text-secondary)",
-                        }}
+                        className="flex items-center gap-2 text-[12px]"
+                        style={{ color: "var(--ui-text-muted)" }}
                       >
-                        <Wrench className="h-3 w-3 shrink-0" />
-                        <span className="font-semibold">{item.toolName}</span>
+                        <Wrench className="h-3 w-3 shrink-0" strokeWidth={1.5} />
+                        <code
+                          className="rounded px-1.5 py-px text-[11px]"
+                          style={{
+                            backgroundColor: "var(--ui-bg-elevated)",
+                            color: "var(--ui-text-secondary)",
+                          }}
+                        >
+                          {item.toolName}
+                        </code>
                         <span className="truncate opacity-80">{item.inputSummary}</span>
                       </div>
                     );
@@ -832,14 +747,11 @@ export function StudioApp(): React.ReactElement {
                   return (
                     <div
                       key={item.id}
-                      className="space-y-2 rounded-lg border p-3.5 text-xs leading-relaxed"
-                      style={{
-                        backgroundColor: "var(--ui-bg-surface)",
-                        borderColor: "var(--ui-border)",
-                      }}
+                      className="space-y-2 text-[14px] leading-[1.65]"
+                      style={{ color: "var(--ui-text-primary)" }}
                     >
                       {item.thinking ? (
-                        <details className="text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+                        <details className="text-[12px]" style={{ color: "var(--ui-text-muted)" }}>
                           <summary className="cursor-pointer font-medium">
                             {dict.chat.thinkingLabel}
                           </summary>
@@ -847,13 +759,38 @@ export function StudioApp(): React.ReactElement {
                         </details>
                       ) : null}
 
-                      <div className="whitespace-pre-wrap">{item.text}</div>
+                      {item.status === "streaming" && !item.text && !item.errorMessage ? (
+                        <div
+                          className="flex items-center gap-2 text-[13px] animate-pulse"
+                          style={{ color: "var(--ui-text-secondary)" }}
+                        >
+                          <span
+                            className="inline-block h-2 w-2 rounded-full"
+                            style={{ backgroundColor: "var(--ui-accent)" }}
+                          />
+                          <span>{dict.chat.runningStatus}</span>
+                          {item.modelLabel ? (
+                            <span className="font-mono text-[10px] opacity-70">
+                              ({item.modelLabel})
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {item.text ? <div className="whitespace-pre-wrap">{item.text}</div> : null}
+
+                      {item.status === "cancelled" && !item.errorMessage ? (
+                        <div className="text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+                          {dict.chat.cancelledLabel}
+                        </div>
+                      ) : null}
 
                       {item.errorMessage ? (
                         <div
-                          className="rounded border px-2.5 py-1.5 text-[11px]"
+                          className="rounded-lg border px-3 py-2 text-[12px]"
                           style={{
-                            borderColor: "var(--ui-danger)",
+                            backgroundColor: "var(--ui-bg-surface)",
+                            borderColor: "var(--ui-border)",
                             color: "var(--ui-danger)",
                           }}
                         >
@@ -863,10 +800,10 @@ export function StudioApp(): React.ReactElement {
 
                       {item.usageTelemetry ? (
                         <div
-                          className="inline-flex items-center gap-2 rounded px-2 py-0.5 font-mono text-[10px]"
+                          className="inline-flex items-center gap-2 rounded-full px-2 py-0.5 font-mono text-[11px]"
                           style={{
-                            backgroundColor: "var(--ui-bg-muted)",
-                            color: "var(--ui-text-secondary)",
+                            backgroundColor: "var(--ui-accent-soft)",
+                            color: "var(--ui-accent)",
                           }}
                         >
                           <span>
@@ -883,13 +820,18 @@ export function StudioApp(): React.ReactElement {
 
                       {item.checkpoint && item.checkpoint.files.length > 0 ? (
                         <div
-                          className="mt-2 flex items-center justify-between rounded border px-2.5 py-1.5 text-[11px]"
+                          className="mt-2 flex items-center justify-between rounded-lg border px-3 py-2 text-[12px]"
                           style={{
-                            backgroundColor: "var(--ui-bg-elevated)",
+                            backgroundColor: "var(--ui-bg-surface)",
                             borderColor: "var(--ui-border)",
                           }}
                         >
-                          <span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <FileDiff
+                              className="h-3.5 w-3.5"
+                              strokeWidth={1.5}
+                              style={{ color: "var(--ui-text-muted)" }}
+                            />
                             {dict.chat.filesChanged}: {item.checkpoint.files.length}
                           </span>
                           {item.checkpoint.undone ? (
@@ -900,13 +842,13 @@ export function StudioApp(): React.ReactElement {
                             <button
                               type="button"
                               onClick={() => void handleRequestUndo(item.checkpoint!)}
-                              className="inline-flex items-center gap-1 rounded border px-2 py-0.5 font-medium"
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium"
                               style={{
-                                borderColor: "var(--ui-border-strong)",
-                                color: "var(--ui-text-primary)",
+                                backgroundColor: "var(--ui-send)",
+                                color: "var(--ui-send-fg)",
                               }}
                             >
-                              <RotateCcw className="h-3 w-3" />
+                              <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
                               <span>{dict.chat.undoButton}</span>
                             </button>
                           )}
@@ -919,13 +861,51 @@ export function StudioApp(): React.ReactElement {
             </div>
 
             {/* 对话输入与模型/Plan 模式控制栏 */}
-            <footer
-              className="space-y-2 border-t p-3"
-              style={{
-                backgroundColor: "var(--ui-bg-surface)",
-                borderColor: "var(--ui-border)",
-              }}
-            >
+            <footer className="shrink-0 space-y-2 px-4 pb-4 pt-1">
+              {chatError ? (
+                <div
+                  className="flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-[12px] leading-relaxed"
+                  style={{
+                    borderColor: "var(--ui-border)",
+                    color: "var(--ui-danger)",
+                    backgroundColor: "var(--ui-bg-surface)",
+                  }}
+                >
+                  <span className="flex-1">{chatError}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {!isProjectTrustedToRun(activeProject) ? (
+                      <button
+                        type="button"
+                        onClick={() => setTrustModalOpen(true)}
+                        className="rounded border px-1.5 py-0.5 font-medium"
+                        style={{
+                          borderColor: "var(--ui-warning)",
+                          color: "var(--ui-warning)",
+                        }}
+                      >
+                        {dict.trustGate.reviewAndTrustBtn}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setChatError(null)}
+                      className="opacity-70 hover:opacity-100"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* 输入大卡：文本域与底部控制行同处一张 20px 圆角卡片 */}
+              <div
+                className="ui-composer rounded-[20px] border p-3"
+                style={{
+                  backgroundColor: "var(--ui-bg-surface)",
+                  borderColor: "var(--ui-border-strong)",
+                  boxShadow: "var(--ui-shadow-sm)",
+                }}
+              >
               <textarea
                 rows={3}
                 value={promptInput}
@@ -937,25 +917,20 @@ export function StudioApp(): React.ReactElement {
                   }
                 }}
                 placeholder={dict.chat.inputPlaceholder}
-                className="w-full resize-none rounded border p-2.5 text-xs outline-none"
-                style={{
-                  backgroundColor: "var(--ui-bg-elevated)",
-                  borderColor: "var(--ui-border)",
-                  color: "var(--ui-text-primary)",
-                }}
+                className="ui-composer-input w-full resize-none bg-transparent px-1 text-[14px] leading-[1.6] outline-none"
+                style={{ color: "var(--ui-text-primary)" }}
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   {models.length > 0 ? (
                     <select
                       value={selectedModelKey}
                       onChange={(e) => setSelectedModelKey(e.target.value)}
-                      className="max-w-[180px] rounded border px-2 py-1 text-xs outline-none"
+                      className="max-w-[180px] rounded-full border-0 px-2.5 py-1 text-[12px] outline-none"
                       style={{
                         backgroundColor: "var(--ui-bg-elevated)",
-                        borderColor: "var(--ui-border)",
-                        color: "var(--ui-text-primary)",
+                        color: "var(--ui-text-secondary)",
                       }}
                     >
                       {models.map((m) => {
@@ -971,9 +946,9 @@ export function StudioApp(): React.ReactElement {
                     <button
                       type="button"
                       onClick={() => setProvidersOpen(true)}
-                      className="rounded border px-2.5 py-1 text-xs"
+                      className="rounded-full px-2.5 py-1 text-[12px]"
                       style={{
-                        borderColor: "var(--ui-warning)",
+                        backgroundColor: "var(--ui-bg-elevated)",
                         color: "var(--ui-warning)",
                       }}
                     >
@@ -986,13 +961,12 @@ export function StudioApp(): React.ReactElement {
                     onClick={() =>
                       setPromptMode((prev) => (prev === "default" ? "plan" : "default"))
                     }
-                    className="rounded border px-2 py-1 text-xs font-medium"
+                    className="rounded-full px-2.5 py-1 text-[12px] font-medium"
                     style={{
-                      borderColor: "var(--ui-border-strong)",
                       backgroundColor:
-                        promptMode === "plan" ? "var(--ui-accent)" : "var(--ui-bg-elevated)",
+                        promptMode === "plan" ? "var(--ui-accent-soft)" : "var(--ui-bg-elevated)",
                       color:
-                        promptMode === "plan" ? "var(--ui-accent-fg)" : "var(--ui-text-secondary)",
+                        promptMode === "plan" ? "var(--ui-accent)" : "var(--ui-text-secondary)",
                     }}
                   >
                     {promptMode === "plan" ? dict.chat.modePlan : dict.chat.modeDefault}
@@ -1007,27 +981,28 @@ export function StudioApp(): React.ReactElement {
                         void studioApi.cancelTurn(activeProject.id, activeConversation.id);
                       }
                     }}
-                    className="inline-flex items-center gap-1 rounded px-3 py-1 text-xs font-medium text-white"
-                    style={{ backgroundColor: "var(--ui-danger)" }}
+                    title={dict.chat.cancel}
+                    className="inline-grid h-8 w-8 place-items-center rounded-full"
+                    style={{ backgroundColor: "var(--ui-send)", color: "var(--ui-send-fg)" }}
                   >
-                    <Square className="h-3 w-3" />
-                    <span>{dict.chat.cancel}</span>
+                    <Square className="h-3 w-3" fill="currentColor" strokeWidth={1.5} />
                   </button>
                 ) : (
                   <button
                     type="button"
                     disabled={!promptInput.trim()}
                     onClick={() => void handleSendPrompt()}
-                    className="inline-flex items-center gap-1 rounded px-3 py-1 text-xs font-medium disabled:opacity-50"
+                    title={dict.chat.send}
+                    className="inline-grid h-8 w-8 place-items-center rounded-full disabled:opacity-30"
                     style={{
-                      backgroundColor: "var(--ui-accent)",
-                      color: "var(--ui-accent-fg)",
+                      backgroundColor: "var(--ui-send)",
+                      color: "var(--ui-send-fg)",
                     }}
                   >
-                    <Send className="h-3 w-3" />
-                    <span>{dict.chat.send}</span>
+                    <ArrowUp className="h-4 w-4" strokeWidth={2} />
                   </button>
                 )}
+              </div>
               </div>
             </footer>
           </section>
@@ -1102,27 +1077,5 @@ export function StudioApp(): React.ReactElement {
         }}
       />
     </div>
-  );
-}
-
-function RailIconButton(props: {
-  readonly active: boolean;
-  readonly onClick: () => void;
-  readonly title: string;
-  readonly icon: React.ReactNode;
-}): React.ReactElement {
-  return (
-    <button
-      type="button"
-      onClick={props.onClick}
-      title={props.title}
-      className="flex h-9 w-9 items-center justify-center rounded-md transition-colors"
-      style={{
-        backgroundColor: props.active ? "var(--ui-bg-elevated)" : "transparent",
-        color: props.active ? "var(--ui-text-primary)" : "var(--ui-text-muted)",
-      }}
-    >
-      {props.icon}
-    </button>
   );
 }

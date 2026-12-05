@@ -176,7 +176,7 @@ export function DataTableEditorModal(props: DataTableEditorModalProps): React.Re
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
       <div
         className="flex h-[84vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{

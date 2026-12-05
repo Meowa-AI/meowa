@@ -35,7 +35,7 @@ function readInitialTheme(): UiThemeMode {
   } catch {
     // 忽略受限环境读取异常
   }
-  return "dark";
+  return "light"; // Version B 暖调浅色为默认主题
 }
 
 export function StudioPreferencesProvider({

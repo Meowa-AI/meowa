@@ -1,0 +1,942 @@
+<!DOCTYPE html>
+<!--
+  Meowa Desktop Studio · UI Mockup Version A「Faithful Antigravity Light」
+  目标视口：1440 × 900（Electron 无边框窗口，Windows 窗口控件内嵌于右侧标签栏）
+
+  ── 设计令牌（后续可直接移植至 src/renderer/themes/ui-themes.css）──────────────
+  颜色（浅色 / 深色）
+    --bg            #ffffff / #0f0f10   主画布（对话列、右侧工作台内容区）
+    --bg-subtle     #f7f7f8 / #141416   侧栏、标签栏底色、画布底色
+    --bg-hover      #efeff1 / #1d1d20   行悬停、次级按钮填充（"新对话" 胶囊）
+    --bg-active     #e8e8eb / #26262a   选中行
+    --border        #e5e5e5 / #2a2a2e   1px 分隔线（全局唯一分隔手段）
+    --border-strong #d6d6d9 / #38383d   输入卡片、节点卡片描边
+    --text          #1f1f1f / #ececee   主文本
+    --text-2        #5f6368 / #a8a8ad   次级文本（gray-600）
+    --text-3        #8e8e93 / #6e6e74   分组标题、相对时间、占位符
+    --accent        #1a73e8 / #8ab4f8   唯一强调色（主按钮、选中节点、链接），克制使用
+    --accent-soft   #e8f0fe / #1b2a44   强调色浅底
+    --success       #188038 / #81c995   diff +N、通过状态
+    --danger        #d93025 / #f28b82   diff −N、阻断
+    --warning       #b06000 / #fdd663   需人工复核
+    --code-bg       #f1f1f3 / #232327   行内代码胶囊
+    --send          #1f1f1f / #ececee   圆形发送按钮（深色模式反相）
+  圆角
+    --r-xs 4px（代码胶囊）· --r-sm 6px（行、图标按钮）· --r-md 8px（芯片、标签页）
+    --r-lg 12px（节点卡片、用户消息卡）· --r-xl 16px（输入框卡片）· --r-pill 999px
+  字号（Inter / Segoe UI / 微软雅黑 系统字体栈，基准 13px）
+    11px 分组标题/元信息 · 12px 次级标签/芯片 · 13px 正文/列表 · 14px 对话正文 · 15px 标题
+    行高 1.55（对话正文 1.7），等宽 12px "JetBrains Mono", Consolas
+  间距（4px 基准）
+    4 / 6 / 8 / 12 / 16 / 20 / 24 / 32
+    侧栏宽 260px · 对话正文最大宽 600px · 顶栏高 44px · 标签栏高 40px · 行高 30px
+  阴影
+    --shadow-sm  0 1px 2px rgba(0,0,0,.04)              （输入卡片、节点卡片）
+    --shadow-md  0 4px 16px rgba(0,0,0,.06), 0 1px 2px rgba(0,0,0,.04)（浮动工具条、下拉）
+  图标：内联 SVG，lucide 风格，stroke-width 1.5，16px（列表）/ 14px（芯片）
+-->
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1440, initial-scale=1" />
+<title>Meowa Studio · Version A · Antigravity Light</title>
+<style>
+  /* ============ 设计令牌 ============ */
+  :root, [data-theme="light"] {
+    --bg: #ffffff;
+    --bg-subtle: #f7f7f8;
+    --bg-hover: #efeff1;
+    --bg-active: #e8e8eb;
+    --border: #e5e5e5;
+    --border-strong: #d6d6d9;
+    --text: #1f1f1f;
+    --text-2: #5f6368;
+    --text-3: #8e8e93;
+    --accent: #1a73e8;
+    --accent-hover: #1765cc;
+    --accent-soft: #e8f0fe;
+    --success: #188038;
+    --success-soft: #e6f4ea;
+    --danger: #d93025;
+    --warning: #b06000;
+    --warning-soft: #fef7e0;
+    --code-bg: #f1f1f3;
+    --send: #1f1f1f;
+    --send-fg: #ffffff;
+    --dot: #d9d9dd;
+    --edge: #c4c4c9;
+    --canvas-bg: #fafafa;
+    --shadow-sm: 0 1px 2px rgba(0,0,0,.04);
+    --shadow-md: 0 4px 16px rgba(0,0,0,.06), 0 1px 2px rgba(0,0,0,.04);
+    --r-xs: 4px; --r-sm: 6px; --r-md: 8px; --r-lg: 12px; --r-xl: 16px; --r-pill: 999px;
+    --font: Inter, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    --mono: "JetBrains Mono", "Cascadia Code", Consolas, "SFMono-Regular", monospace;
+  }
+  [data-theme="dark"] {
+    --bg: #0f0f10;
+    --bg-subtle: #141416;
+    --bg-hover: #1d1d20;
+    --bg-active: #26262a;
+    --border: #2a2a2e;
+    --border-strong: #38383d;
+    --text: #ececee;
+    --text-2: #a8a8ad;
+    --text-3: #6e6e74;
+    --accent: #8ab4f8;
+    --accent-hover: #aecbfa;
+    --accent-soft: #1b2a44;
+    --success: #81c995;
+    --success-soft: #16301f;
+    --danger: #f28b82;
+    --warning: #fdd663;
+    --warning-soft: #332a10;
+    --code-bg: #232327;
+    --send: #ececee;
+    --send-fg: #0f0f10;
+    --dot: #2c2c31;
+    --edge: #4a4a50;
+    --canvas-bg: #121214;
+    --shadow-sm: 0 1px 2px rgba(0,0,0,.4);
+    --shadow-md: 0 4px 16px rgba(0,0,0,.45), 0 1px 2px rgba(0,0,0,.3);
+  }
+
+  /* ============ 基础 ============ */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font: 13px/1.55 var(--font);
+    color: var(--text);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  input, textarea { font: inherit; color: inherit; }
+  .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .ic-14 { width: 14px; height: 14px; }
+  .ic-12 { width: 12px; height: 12px; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: transparent; border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
+  *:hover::-webkit-scrollbar-thumb { background-color: var(--border-strong); }
+
+  .app { display: grid; grid-template-columns: 260px minmax(480px, 1fr) minmax(560px, 47%); height: 100vh; }
+
+  /* ============ 左侧栏 ============ */
+  .sidebar { background: var(--bg-subtle); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+  .sb-top { padding: 10px 10px 6px; display: flex; align-items: center; justify-content: space-between; height: 44px; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; padding-left: 4px; letter-spacing: -.01em; }
+  .brand-mark { width: 20px; height: 20px; border-radius: 6px; background: var(--text); color: var(--bg); display: grid; place-items: center; }
+  .icon-btn { width: 28px; height: 28px; border-radius: var(--r-sm); display: grid; place-items: center; color: var(--text-2); }
+  .icon-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .sb-actions { padding: 4px 10px 8px; display: flex; flex-direction: column; gap: 1px; }
+  .sb-new { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border-radius: var(--r-md); background: var(--bg-hover); font-weight: 500; margin-bottom: 4px; }
+  .sb-new:hover { background: var(--bg-active); }
+  .sb-new kbd { margin-left: auto; font: 11px var(--font); color: var(--text-3); }
+  .row { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; border-radius: var(--r-sm); color: var(--text); width: 100%; text-align: left; white-space: nowrap; }
+  .row:hover { background: var(--bg-hover); }
+  .row .ic { color: var(--text-2); }
+  .row.active { background: var(--bg-active); }
+  .row .time { margin-left: auto; font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .row .label { overflow: hidden; text-overflow: ellipsis; }
+  .sb-scroll { flex: 1; overflow-y: auto; padding: 4px 10px 12px; min-height: 0; }
+  .sb-section { margin-top: 14px; }
+  .sb-h { display: flex; align-items: center; justify-content: space-between; padding: 0 10px; height: 24px; font-size: 11.5px; color: var(--text-3); font-weight: 500; }
+  .sb-h .icon-btn { width: 22px; height: 22px; opacity: 0; }
+  .sb-section:hover .sb-h .icon-btn { opacity: 1; }
+  .folder .chev { color: var(--text-3); transition: transform .15s; }
+  .folder.open .chev { transform: rotate(90deg); }
+  .folder .engine { margin-left: auto; font-size: 10.5px; color: var(--text-3); border: 1px solid var(--border); border-radius: var(--r-xs); padding: 0 5px; line-height: 16px; }
+  .convs { display: none; }
+  .folder.open + .convs { display: block; }
+  .conv { padding-left: 34px; color: var(--text-2); }
+  .conv.active { color: var(--text); }
+  .conv .dot-run { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-left: auto; flex: none; animation: pulse 1.4s ease-in-out infinite; }
+  .conv .dot-run + .time { margin-left: 8px; }
+  .sb-more { padding-left: 34px; color: var(--text-3); font-size: 12px; }
+  .sb-bottom { border-top: 1px solid var(--border); padding: 8px 10px; display: flex; align-items: center; gap: 2px; }
+  .sb-bottom .row { flex: 1; }
+  .seg { display: inline-flex; border-radius: var(--r-sm); background: var(--bg-hover); padding: 2px; }
+  .seg button { height: 22px; min-width: 24px; padding: 0 6px; border-radius: 4px; color: var(--text-3); font-size: 11px; display: grid; place-items: center; }
+  .seg button.on { background: var(--bg); color: var(--text); box-shadow: var(--shadow-sm); }
+
+  /* ============ 中间对话列 ============ */
+  .chat { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); border-right: 1px solid var(--border); }
+  .topbar { height: 44px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px 0 14px; }
+  .crumb { display: flex; align-items: center; gap: 6px; color: var(--text-2); min-width: 0; }
+  .crumb b { font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .crumb .sep { color: var(--text-3); }
+  .topbar .spacer { flex: 1; }
+  .pill-blue { height: 26px; padding: 0 12px; border-radius: var(--r-pill); background: var(--accent); color: #fff; font-size: 12px; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
+  [data-theme="dark"] .pill-blue { color: #0f1a2e; }
+  .pill-blue:hover { background: var(--accent-hover); }
+  .transcript { flex: 1; overflow-y: auto; min-height: 0; }
+  .thread { max-width: 600px; margin: 0 auto; padding: 20px 24px 32px; }
+  .msg-user { display: flex; justify-content: flex-end; margin: 8px 0 18px; }
+  .msg-user .card { max-width: 86%; background: var(--bg-hover); border-radius: var(--r-lg); padding: 10px 14px; font-size: 14px; line-height: 1.6; }
+  .msg-user .attach { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .mention { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border); font-size: 12px; color: var(--text-2); }
+  .meta { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); font-size: 12.5px; padding: 2px 0; margin: 0 0 8px; border-radius: var(--r-sm); }
+  .meta:hover { color: var(--text-2); }
+  .meta .chev { transition: transform .15s; }
+  .meta.open .chev { transform: rotate(90deg); }
+  .steps { display: none; border-left: 1px solid var(--border); margin: 0 0 14px 6px; padding: 2px 0 2px 14px; }
+  .meta.open + .steps { display: block; }
+  .step { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 12.5px; height: 26px; }
+  .step .ic { color: var(--success); }
+  .step .dur { margin-left: auto; color: var(--text-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .answer { font-size: 14px; line-height: 1.7; color: var(--text); }
+  .answer p { margin: 0 0 10px; }
+  .answer ul { margin: 0 0 12px; padding-left: 20px; }
+  .answer li { margin: 3px 0; }
+  .answer li::marker { color: var(--text-3); }
+  code { font: 12px/1 var(--mono); background: var(--code-bg); border-radius: var(--r-xs); padding: 3px 5px; color: var(--text); white-space: nowrap; }
+  .strip { display: flex; gap: 8px; margin: 4px 0 14px; }
+  .frame { width: 64px; height: 64px; border-radius: var(--r-md); border: 1px solid var(--border); display: grid; place-items: center;
+    background: conic-gradient(var(--bg-hover) 25%, var(--bg) 0 50%, var(--bg-hover) 0 75%, var(--bg) 0) 0 0/12px 12px; position: relative; }
+  .frame span { position: absolute; bottom: 2px; right: 4px; font-size: 10px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .frame svg { width: 44px; height: 44px; image-rendering: pixelated; }
+  .frame.more { background: var(--bg-subtle); color: var(--text-3); font-size: 12px; }
+  .changes { display: flex; align-items: center; gap: 10px; border: 1px solid var(--border); border-radius: var(--r-lg); padding: 8px 8px 8px 12px; margin: 6px 0 8px; }
+  .changes .ic { color: var(--text-2); }
+  .changes .add { color: var(--success); font-variant-numeric: tabular-nums; }
+  .changes .del { color: var(--danger); font-variant-numeric: tabular-nums; }
+  .changes .files { color: var(--text-3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .btn-ghost { height: 26px; padding: 0 10px; border-radius: var(--r-md); border: 1px solid var(--border-strong); font-size: 12px; font-weight: 500; background: var(--bg); display: inline-flex; align-items: center; gap: 5px; }
+  .btn-ghost:hover { background: var(--bg-hover); }
+  .actions { display: flex; align-items: center; gap: 2px; color: var(--text-3); margin-bottom: 22px; }
+  .actions .icon-btn { width: 26px; height: 26px; color: var(--text-3); }
+  .actions .txt { height: 26px; padding: 0 8px; border-radius: var(--r-sm); font-size: 12px; color: var(--text-3); display: inline-flex; align-items: center; gap: 5px; }
+  .actions .txt:hover { background: var(--bg-hover); color: var(--text-2); }
+  .actions .cache { margin-left: auto; font-size: 11.5px; display: inline-flex; align-items: center; gap: 5px; }
+  .running { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; margin: 2px 0 6px; }
+  .shimmer { background: linear-gradient(90deg, var(--text-3) 0%, var(--text) 45%, var(--text-3) 90%) 0 0/200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 2.2s linear infinite; }
+  .spin { animation: spin 1s linear infinite; color: var(--accent); }
+  .running-sub { color: var(--text-3); font-size: 12.5px; margin-left: 24px; display: flex; align-items: center; gap: 6px; }
+  @keyframes shimmer { to { background-position: -200% 0; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pulse { 50% { opacity: .35; } }
+
+  /* 底部输入框 */
+  .composer-wrap { flex: none; padding: 0 24px 16px; }
+  .composer { max-width: 600px; margin: 0 auto; border: 1px solid var(--border-strong); border-radius: var(--r-xl); background: var(--bg); box-shadow: var(--shadow-sm); transition: border-color .15s, box-shadow .15s; }
+  .composer:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent); }
+  .composer textarea { display: block; width: 100%; border: 0; outline: 0; resize: none; background: transparent; padding: 14px 16px 6px; font-size: 14px; line-height: 1.55; height: 52px; }
+  .composer textarea::placeholder { color: var(--text-3); }
+  .composer-bar { display: flex; align-items: center; gap: 4px; padding: 6px 8px 8px; }
+  .chip { height: 28px; padding: 0 8px; border-radius: var(--r-md); display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); font-size: 12.5px; }
+  .chip:hover { background: var(--bg-hover); color: var(--text); }
+  .chip.round { width: 28px; padding: 0; justify-content: center; border-radius: var(--r-pill); border: 1px solid var(--border); }
+  .send { width: 30px; height: 30px; border-radius: 50%; background: var(--send); color: var(--send-fg); display: grid; place-items: center; margin-left: 4px; }
+  .send.stop { background: var(--send); }
+  .composer-hint { max-width: 600px; margin: 6px auto 0; display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); padding: 0 4px; }
+
+  /* ============ 右侧工作台 ============ */
+  .work { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
+  .tabbar { height: 40px; flex: none; background: var(--bg-subtle); border-bottom: 1px solid var(--border); display: flex; align-items: flex-end; padding: 0 0 0 8px; gap: 2px; position: relative; -webkit-app-region: drag; }
+  .tab { -webkit-app-region: no-drag; height: 32px; min-width: 128px; max-width: 180px; display: flex; align-items: center; gap: 7px; padding: 0 8px 0 12px; border-radius: var(--r-md) var(--r-md) 0 0; color: var(--text-2); position: relative; font-size: 12.5px; border: 1px solid transparent; border-bottom: 0; }
+  .tab:hover { background: var(--bg-hover); }
+  .tab.active { background: var(--bg); color: var(--text); border-color: var(--border); margin-bottom: -1px; height: 33px; }
+  .tab .x { margin-left: auto; width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; color: var(--text-3); opacity: 0; }
+  .tab:hover .x, .tab.active .x { opacity: 1; }
+  .tab .x:hover { background: var(--bg-active); }
+  .tab .live { width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+  .tab-add { -webkit-app-region: no-drag; width: 28px; height: 28px; margin: 0 0 3px 2px; border-radius: var(--r-sm); display: grid; place-items: center; color: var(--text-2); }
+  .tab-add:hover { background: var(--bg-hover); }
+  .tabbar .tools { margin-left: auto; display: flex; align-items: center; align-self: center; gap: 2px; -webkit-app-region: no-drag; }
+  .winctl { display: flex; align-self: stretch; margin-left: 6px; }
+  .winctl button { width: 44px; display: grid; place-items: center; color: var(--text-2); }
+  .winctl button:hover { background: var(--bg-hover); }
+  .winctl button.close:hover { background: #e81123; color: #fff; }
+  .pane { flex: 1; min-height: 0; display: none; flex-direction: column; }
+  .pane.active { display: flex; }
+  .pane-bar { height: 40px; flex: none; display: flex; align-items: center; gap: 6px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--border); }
+  .pane-bar .title { font-weight: 500; }
+  .pane-bar .sub { color: var(--text-3); font-size: 12px; }
+  .pane-bar .spacer { flex: 1; }
+  .seg-lg { display: inline-flex; background: var(--bg-hover); border-radius: var(--r-md); padding: 2px; }
+  .seg-lg button { height: 24px; padding: 0 10px; border-radius: 6px; font-size: 12px; color: var(--text-2); }
+  .seg-lg button.on { background: var(--bg); color: var(--text); box-shadow: var(--shadow-sm); font-weight: 500; }
+  .btn-sm { height: 26px; padding: 0 10px; border-radius: var(--r-md); font-size: 12px; display: inline-flex; align-items: center; gap: 5px; color: var(--text-2); }
+  .btn-sm:hover { background: var(--bg-hover); color: var(--text); }
+  .btn-sm.primary { background: var(--text); color: var(--bg); font-weight: 500; }
+
+  /* 画布 */
+  .canvas { flex: 1; position: relative; overflow: hidden; background: var(--canvas-bg) radial-gradient(var(--dot) 1px, transparent 1.2px) 0 0/20px 20px; }
+  .edges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .edges path { fill: none; stroke: var(--edge); stroke-width: 1.25; }
+  .edges path.hot { stroke: var(--accent); stroke-dasharray: 4 4; animation: dash 1s linear infinite; }
+  .edges circle { fill: var(--bg); stroke: var(--edge); stroke-width: 1.25; }
+  @keyframes dash { to { stroke-dashoffset: -8; } }
+  .node { position: absolute; background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--r-lg); box-shadow: var(--shadow-sm); width: 236px; cursor: default; }
+  .node.sel { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent), var(--shadow-sm); }
+  .node-h { display: flex; align-items: center; gap: 6px; padding: 8px 10px 6px; font-size: 11px; color: var(--text-3); }
+  .node-h .kind { text-transform: none; }
+  .node-h .sync { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+  .node-h .sync i { width: 6px; height: 6px; border-radius: 50%; background: var(--success); display: inline-block; }
+  .node-t { padding: 0 10px; font-weight: 600; font-size: 13px; }
+  .node-p { padding: 2px 10px 0; font: 11px var(--mono); color: var(--text-3); }
+  .node-b { padding: 8px 10px 10px; }
+  .md-line { height: 6px; border-radius: 3px; background: var(--bg-hover); margin: 6px 0; }
+  .md-h { font-size: 12px; font-weight: 600; margin: 2px 0 2px; }
+  .md-txt { font-size: 11.5px; color: var(--text-2); line-height: 1.55; }
+  .tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .tbl th { text-align: left; font-weight: 500; color: var(--text-3); padding: 3px 4px; border-bottom: 1px solid var(--border); }
+  .tbl td { padding: 4px 4px; border-bottom: 1px solid var(--border); }
+  .tbl tr:last-child td { border-bottom: 0; }
+  .tbl tr.hl td { background: var(--accent-soft); }
+  .tree { font: 11.5px/1.75 var(--mono); color: var(--text-2); }
+  .tree .t { color: var(--text-3); }
+  .tree .new { color: var(--success); }
+  .node-strip { display: flex; gap: 4px; padding: 2px 10px 10px; }
+  .node-strip div { flex: 1; aspect-ratio: 1; border-radius: 6px; border: 1px solid var(--border); display: grid; place-items: center; background: conic-gradient(var(--bg-hover) 25%, var(--bg) 0 50%, var(--bg-hover) 0 75%, var(--bg) 0) 0 0/8px 8px; }
+  .node-strip svg { width: 80%; height: 80%; image-rendering: pixelated; }
+  .node-foot { border-top: 1px solid var(--border); padding: 6px 10px; display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-3); }
+  .badge { font-size: 10.5px; border-radius: var(--r-pill); padding: 0 7px; line-height: 18px; }
+  .badge.blue { background: var(--accent-soft); color: var(--accent); }
+  .badge.green { background: var(--success-soft); color: var(--success); }
+  .badge.amber { background: var(--warning-soft); color: var(--warning); }
+  .badge.gray { background: var(--bg-hover); color: var(--text-2); }
+  .float-bar { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-lg); padding: 4px; box-shadow: var(--shadow-md); }
+  .float-bar .icon-btn.on { background: var(--bg-active); color: var(--text); }
+  .float-bar .vsep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
+  .float-bar .zoom { font-size: 12px; color: var(--text-2); padding: 0 6px; font-variant-numeric: tabular-nums; }
+  .minimap { position: absolute; right: 14px; bottom: 16px; width: 132px; height: 84px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg); box-shadow: var(--shadow-sm); overflow: hidden; }
+  .minimap i { position: absolute; background: var(--bg-active); border-radius: 2px; }
+  .minimap i.sel { background: var(--accent); opacity: .5; }
+  .minimap b { position: absolute; border: 1px solid var(--accent); border-radius: 3px; left: 8px; top: 8px; width: 96px; height: 64px; }
+
+  /* Godot 预览 */
+  .preview-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 14px; gap: 12px; background: var(--bg-subtle); }
+  .viewport { position: relative; border-radius: var(--r-lg); overflow: hidden; border: 1px solid var(--border); background: #0b0f17; aspect-ratio: 16/9; flex: none; }
+  .viewport canvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+  .vp-hud { position: absolute; left: 10px; top: 10px; display: flex; gap: 6px; }
+  .vp-hud span { font-size: 11px; color: #e8eaed; background: rgba(0,0,0,.45); backdrop-filter: blur(6px); border-radius: var(--r-pill); padding: 2px 8px; display: inline-flex; align-items: center; gap: 5px; }
+  .vp-hud .g { width: 6px; height: 6px; border-radius: 50%; background: #81c995; }
+  .vp-tip { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); font-size: 11px; color: #e8eaed; background: rgba(0,0,0,.45); backdrop-filter: blur(6px); border-radius: var(--r-pill); padding: 3px 10px; }
+  .card { background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-lg); }
+  .card-h { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--border); font-weight: 500; font-size: 12.5px; }
+  .card-h .spacer { flex: 1; }
+  .log { font: 11.5px/1.8 var(--mono); padding: 8px 12px; color: var(--text-2); overflow: auto; }
+  .log .ts { color: var(--text-3); margin-right: 8px; }
+  .log .ok { color: var(--success); }
+  .log .warn { color: var(--warning); }
+  .tune { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; padding: 12px; }
+  .tune label { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); margin-bottom: 6px; }
+  .tune label b { font-weight: 500; color: var(--text); font-variant-numeric: tabular-nums; }
+  .range { height: 4px; border-radius: 2px; background: var(--bg-active); position: relative; }
+  .range i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: var(--text); }
+  .range s { position: absolute; top: 50%; width: 12px; height: 12px; border-radius: 50%; background: var(--bg); border: 1.5px solid var(--text); transform: translate(-50%, -50%); }
+
+  /* 研发管线 */
+  .harness-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 24px; }
+  .goal { border: 1px solid var(--border-strong); border-radius: var(--r-lg); padding: 10px 12px; box-shadow: var(--shadow-sm); }
+  .goal .g-txt { font-size: 13px; line-height: 1.6; }
+  .goal .g-bar { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+  .goal .g-bar .spacer { flex: 1; }
+  .budget { font-size: 11.5px; color: var(--text-2); background: var(--bg-hover); border-radius: var(--r-pill); padding: 2px 9px; display: inline-flex; gap: 4px; }
+  .budget b { font-weight: 500; color: var(--text); font-variant-numeric: tabular-nums; }
+  .h-sec { display: flex; align-items: center; justify-content: space-between; margin: 20px 0 8px; font-size: 11.5px; color: var(--text-3); font-weight: 500; }
+  .roles { position: relative; }
+  .role { display: grid; grid-template-columns: 28px 1fr auto; gap: 10px; padding: 10px 0; position: relative; }
+  .role:not(:last-child)::after { content: ""; position: absolute; left: 13.5px; top: 36px; bottom: -8px; width: 1px; background: var(--border); }
+  .r-ic { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; border: 1px solid var(--border); background: var(--bg); color: var(--text-3); position: relative; z-index: 1; }
+  .role.done .r-ic { background: var(--success-soft); border-color: transparent; color: var(--success); }
+  .role.run .r-ic { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+  .r-name { font-weight: 500; display: flex; align-items: center; gap: 8px; }
+  .r-name code { font-size: 11px; padding: 2px 5px; color: var(--text-2); }
+  .r-desc { color: var(--text-2); font-size: 12.5px; margin-top: 2px; }
+  .r-right { text-align: right; font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; padding-top: 2px; }
+  .r-link { font-size: 11.5px; color: var(--accent); opacity: 0; margin-top: 4px; display: inline-block; }
+  .role:hover .r-link { opacity: 1; }
+  .handoff { margin-top: 8px; border: 1px solid var(--border); border-radius: var(--r-md); padding: 8px 10px; background: var(--bg-subtle); }
+  .handoff .hh { font-size: 11.5px; color: var(--text-3); margin-bottom: 4px; }
+  .check { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); line-height: 1.9; }
+  .check .ic { color: var(--success); }
+  .check.todo .ic { color: var(--text-3); }
+  .prog { height: 3px; border-radius: 2px; background: var(--bg-active); margin-top: 8px; overflow: hidden; }
+  .prog i { display: block; height: 100%; width: 58%; background: var(--accent); border-radius: 2px; }
+  .skills { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .skill { border: 1px solid var(--border); border-radius: var(--r-md); padding: 9px 10px; }
+  .skill .sn { font: 12px var(--mono); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .skill .sd { font-size: 12px; color: var(--text-2); margin-top: 3px; line-height: 1.5; }
+
+</style>
+</head>
+<body>
+
+<!-- ============ 内联 SVG 图标库（lucide 风格 1.5px 描边） ============ -->
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-layout" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 17v5M9 10.8V5h6v5.8l2.5 3.2h-11z"/><path d="M8 5h8"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-chev-r" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-chev-d" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></symbol>
+    <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 4v16"/></symbol>
+    <symbol id="i-scene" viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5z"/><path d="m3 13 9 5 9-5"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+    <symbol id="i-check-c" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke-dasharray="3 3"/></symbol>
+    <symbol id="i-loader" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-square" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-at" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-gamepad" viewBox="0 0 24 24"><path d="M6 11h4M8 9v4M15 12h.01M18 10h.01"/><path d="M17.3 5H6.7a4 4 0 0 0-4 3.6L2 14.5A3 3 0 0 0 7.2 17l1.3-2h7l1.3 2a3 3 0 0 0 5.2-2.5l-.7-5.9A4 4 0 0 0 17.3 5z"/></symbol>
+    <symbol id="i-workflow" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M7 10v4a3 3 0 0 0 3 3h4"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
+    <symbol id="i-thumb" viewBox="0 0 24 24"><path d="M7 10v11M15 5.9 14 10h5.8a2 2 0 0 1 2 2.3l-1.4 7A2 2 0 0 1 18.4 21H7V10l4-8a3 3 0 0 1 4 3.9z"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+    <symbol id="i-pointer" viewBox="0 0 24 24"><path d="m4 4 7 17 2.5-7.5L21 11z"/></symbol>
+    <symbol id="i-hand" viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-4 0v5M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-5.9-2.3L2.7 16.3a2 2 0 0 1 2.8-2.8L7 15"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/></symbol>
+    <symbol id="i-pen" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></symbol>
+    <symbol id="i-brush" viewBox="0 0 24 24"><path d="m9.1 11.6 8.5-8.5a2.1 2.1 0 1 1 3 3l-8.5 8.5"/><path d="M7 14c-1.7 0-3 1.3-3 3 0 1.3-1.3 2-2 2 1 1.2 2.5 2 4 2 2.2 0 4-1.8 4-4a3 3 0 0 0-3-3z"/></symbol>
+    <symbol id="i-boxes" viewBox="0 0 24 24"><path d="M12 3 4 7v10l8 4 8-4V7z"/><path d="m4 7 8 4 8-4M12 11v10"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></symbol>
+    <symbol id="i-bug" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="13" rx="5"/><path d="M9 7V5a3 3 0 0 1 6 0v2M3 13h4M17 13h4M4 7l3 2M20 7l-3 2M4 19l3-2M20 19l-3-2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+  </defs>
+</svg>
+
+<div class="app">
+
+  <!-- ==================== 左侧栏：项目与对话 ==================== -->
+  <aside class="sidebar">
+    <div class="sb-top">
+      <div class="brand">
+        <span class="brand-mark"><svg class="ic ic-12" style="stroke-width:2"><use href="#i-gamepad"/></svg></span>
+        Meowa Studio
+      </div>
+      <div style="display:flex;gap:2px">
+        <button class="icon-btn" title="搜索对话"><svg class="ic"><use href="#i-search"/></svg></button>
+        <button class="icon-btn" title="收起侧栏"><svg class="ic"><use href="#i-sidebar"/></svg></button>
+      </div>
+    </div>
+
+    <div class="sb-actions">
+      <button class="sb-new"><svg class="ic"><use href="#i-plus"/></svg>新对话<kbd>Ctrl N</kbd></button>
+      <button class="row"><svg class="ic"><use href="#i-layout"/></svg><span class="label">官方模板</span></button>
+      <button class="row"><svg class="ic"><use href="#i-globe"/></svg><span class="label">游戏广场</span></button>
+    </div>
+
+    <div class="sb-scroll">
+      <div class="sb-section" style="margin-top:6px">
+        <div class="sb-h">已置顶</div>
+        <button class="row"><svg class="ic"><use href="#i-pin"/></svg><span class="label">主角二段跳手感调参</span><span class="time">2d</span></button>
+        <button class="row"><svg class="ic"><use href="#i-pin"/></svg><span class="label">GDD 核心循环定稿</span><span class="time">5d</span></button>
+      </div>
+
+      <div class="sb-section">
+        <div class="sb-h">游戏项目
+          <span style="display:flex;gap:2px">
+            <button class="icon-btn" title="打开本地工程"><svg class="ic ic-14"><use href="#i-folder"/></svg></button>
+            <button class="icon-btn" title="新建空白工程"><svg class="ic ic-14"><use href="#i-plus"/></svg></button>
+          </span>
+        </div>
+
+        <button class="row folder open"><svg class="ic ic-14 chev"><use href="#i-chev-r"/></svg><svg class="ic"><use href="#i-folder"/></svg><span class="label">像素幸存者</span><span class="engine">Godot</span></button>
+        <div class="convs">
+          <button class="row conv active"><span class="label">史莱姆敌人精灵生成</span><span class="dot-run"></span><span class="time">now</span></button>
+          <button class="row conv"><span class="label">洞穴关卡 TileMap 拼装</span><span class="time">3h</span></button>
+          <button class="row conv"><span class="label">Boss 战数值平衡</span><span class="time">1d</span></button>
+          <button class="row conv"><span class="label">升级卡池与掉落权重</span><span class="time">2d</span></button>
+          <button class="row sb-more">显示更多 (6)</button>
+        </div>
+
+        <button class="row folder open"><svg class="ic ic-14 chev"><use href="#i-chev-r"/></svg><svg class="ic"><use href="#i-folder"/></svg><span class="label">星港卡牌构筑</span><span class="engine">Web</span></button>
+        <div class="convs">
+          <button class="row conv"><span class="label">卡面 UI 图集切片</span><span class="time">4h</span></button>
+          <button class="row conv"><span class="label">回合结算动画</span><span class="time">3d</span></button>
+        </div>
+
+        <button class="row folder"><svg class="ic ic-14 chev"><use href="#i-chev-r"/></svg><svg class="ic"><use href="#i-folder"/></svg><span class="label">灯塔物语 HD-2D</span><span class="engine">Godot</span></button>
+        <div class="convs"></div>
+
+        <button class="row folder"><svg class="ic ic-14 chev"><use href="#i-chev-r"/></svg><svg class="ic"><use href="#i-folder"/></svg><span class="label">霓虹跑酷 Remix</span><span class="engine">Web</span></button>
+        <div class="convs"></div>
+      </div>
+    </div>
+
+    <div class="sb-bottom">
+      <button class="row"><svg class="ic"><use href="#i-settings"/></svg><span class="label">模型与设置</span></button>
+      <div class="seg" title="界面主题">
+        <button class="on" data-theme-btn="light" title="浅色"><svg class="ic ic-12"><use href="#i-sun"/></svg></button>
+        <button data-theme-btn="dark" title="深色"><svg class="ic ic-12"><use href="#i-moon"/></svg></button>
+      </div>
+      <button class="icon-btn" style="font-size:11px;font-weight:600;width:30px" title="切换语言">EN</button>
+    </div>
+  </aside>
+
+  <!-- ==================== 中间：对话 ==================== -->
+  <section class="chat">
+    <header class="topbar">
+      <div class="crumb">
+        <span>像素幸存者</span><span class="sep">/</span><b>史莱姆敌人精灵生成</b>
+      </div>
+      <div class="spacer"></div>
+      <button class="icon-btn" title="撤回此轮修改"><svg class="ic"><use href="#i-undo"/></svg></button>
+      <button class="icon-btn" title="更多"><svg class="ic"><use href="#i-more"/></svg></button>
+      <button class="pill-blue"><svg class="ic ic-14"><use href="#i-upload"/></svg>导出与发布</button>
+    </header>
+
+    <div class="transcript">
+      <div class="thread">
+
+        <!-- 第 1 轮：用户 -->
+        <div class="msg-user">
+          <div class="card">
+            给洞穴关卡生成一组 32×32 像素风史莱姆敌人：待机 4 帧、跳跃 6 帧，半透明绿色，配色参考策划案里的洞穴色板，导出成 Godot 能直接用的 SpriteFrames。
+            <div class="attach">
+              <span class="mention"><svg class="ic ic-12"><use href="#i-file"/></svg>gdd-cave-level.md</span>
+              <span class="mention"><svg class="ic ic-12"><use href="#i-table"/></svg>enemies.table.json</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 第 1 轮：Agent -->
+        <button class="meta" data-toggle>
+          <svg class="ic ic-14 chev"><use href="#i-chev-r"/></svg>
+          已处理 6 分 12 秒 · 4/4 步骤
+        </button>
+        <div class="steps">
+          <div class="step"><svg class="ic ic-14"><use href="#i-check"/></svg>读取 <code>design/gdd-cave-level.md</code> 第 3 节洞穴色板<span class="dur">4s</span></div>
+          <div class="step"><svg class="ic ic-14"><use href="#i-check"/></svg>云端资产管线生成 10 帧像素序列<span class="dur">4m 51s</span></div>
+          <div class="step"><svg class="ic ic-14"><use href="#i-check"/></svg>烘焙为 SpriteFrames 并写入工作区<span class="dur">38s</span></div>
+          <div class="step"><svg class="ic ic-14"><use href="#i-check"/></svg>60 帧冒烟自检通过<span class="dur">39s</span></div>
+        </div>
+
+        <div class="answer">
+          <p>史莱姆精灵已生成并写入工作区，色板取自策划案中的「苔藓绿 / 深洞蓝」，半透明身体使用 2 级 alpha 抖动，缩放到 2× 也不会糊边。</p>
+          <div class="strip" id="chatStrip"></div>
+          <ul>
+            <li>动画 <code>idle</code> 4 帧 @ 6 FPS 循环，<code>jump</code> 6 帧 @ 12 FPS 单次播放</li>
+            <li>帧图存放于 <code>.meowa/sources/slime-01/</code>，manifest 已登记内容哈希</li>
+            <li>导出资源 <code>sprites/enemies/slime.tres</code>，原生 Godot 4.6 可直接加载</li>
+            <li>同步把 <code>enemies.table.json</code> 中 <code>slime</code> 行的 <code>sprite</code> 字段指向新资源</li>
+          </ul>
+          <p>右侧画布里已经挂上了新的图片节点，可以直接对比策划案和数值表。</p>
+        </div>
+
+        <div class="changes">
+          <svg class="ic"><use href="#i-file"/></svg>
+          <span>3 个文件变更</span>
+          <span class="add">+128</span><span class="del">−2</span>
+          <span class="files">slime.tres · enemies.table.json · manifest.json</span>
+          <button class="btn-ghost">审阅</button>
+        </div>
+        <div class="actions">
+          <button class="icon-btn" title="复制"><svg class="ic ic-14"><use href="#i-copy"/></svg></button>
+          <button class="icon-btn" title="有帮助"><svg class="ic ic-14"><use href="#i-thumb"/></svg></button>
+          <button class="txt"><svg class="ic ic-14"><use href="#i-undo"/></svg>撤回此轮修改</button>
+          <span class="cache"><svg class="ic ic-12"><use href="#i-bolt"/></svg>缓存命中 91%</span>
+        </div>
+
+        <!-- 第 2 轮：用户 -->
+        <div class="msg-user">
+          <div class="card">
+            跳跃落地那一帧加一点挤压形变，然后把 <code>slime.tres</code> 挂到 <code>cave_level.tscn</code> 的 <code>EnemySpawner</code> 上，生成间隔用数值表里的值。
+          </div>
+        </div>
+
+        <!-- 第 2 轮：Agent 执行中 -->
+        <div class="running">
+          <svg class="ic spin"><use href="#i-loader"/></svg>
+          <span class="shimmer">思考与执行中...</span>
+          <span style="color:var(--text-3);font-size:12px;margin-left:auto">1m 07s · 2/4 步骤</span>
+        </div>
+        <div class="running-sub"><svg class="ic ic-12"><use href="#i-pen"/></svg>正在编辑 <code>scenes/cave_level.tscn</code></div>
+
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea placeholder="输入需求，@ 提及文件，/ 调用动作"></textarea>
+        <div class="composer-bar">
+          <button class="chip round" title="添加附件"><svg class="ic ic-14"><use href="#i-plus"/></svg></button>
+          <button class="chip">Meowa Pro<svg class="ic ic-12"><use href="#i-chev-d"/></svg></button>
+          <button class="chip" title="提及"><svg class="ic ic-14"><use href="#i-at"/></svg></button>
+          <span style="flex:1"></span>
+          <button class="chip">执行模式<svg class="ic ic-12"><use href="#i-chev-d"/></svg></button>
+          <button class="send stop" title="停止"><svg class="ic ic-14"><use href="#i-stop"/></svg></button>
+        </div>
+      </div>
+      <div class="composer-hint"><span>Enter 发送 · Shift+Enter 换行</span><span>每轮修改自动生成可回滚快照</span></div>
+    </div>
+  </section>
+
+  <!-- ==================== 右侧：工作台标签页 ==================== -->
+  <section class="work">
+    <div class="tabbar">
+      <button class="tab active" data-tab="canvas"><svg class="ic ic-14"><use href="#i-grid"/></svg>无限画布<span class="x"><svg class="ic ic-12"><use href="#i-x"/></svg></span></button>
+      <button class="tab" data-tab="preview"><svg class="ic ic-14"><use href="#i-play"/></svg>Godot 预览<span class="live" style="margin-left:2px"></span><span class="x"><svg class="ic ic-12"><use href="#i-x"/></svg></span></button>
+      <button class="tab" data-tab="harness"><svg class="ic ic-14"><use href="#i-workflow"/></svg>研发管线<span class="x"><svg class="ic ic-12"><use href="#i-x"/></svg></span></button>
+      <button class="tab-add" title="新建标签页"><svg class="ic"><use href="#i-plus"/></svg></button>
+      <div class="tools">
+        <button class="icon-btn" title="一键铺满工作台"><svg class="ic ic-14"><use href="#i-maximize"/></svg></button>
+        <button class="icon-btn" title="弹出独立副屏窗口"><svg class="ic ic-14"><use href="#i-external"/></svg></button>
+      </div>
+      <div class="winctl">
+        <button title="最小化"><svg class="ic ic-14"><use href="#i-minus"/></svg></button>
+        <button title="最大化"><svg class="ic ic-12"><use href="#i-square"/></svg></button>
+        <button class="close" title="关闭"><svg class="ic ic-14"><use href="#i-x"/></svg></button>
+      </div>
+    </div>
+
+    <!-- ---------- 标签 1：无限画布 ---------- -->
+    <div class="pane active" data-pane="canvas">
+      <div class="pane-bar">
+        <span class="title">洞穴关卡</span><span class="sub">· 4 个节点 · 已与工作区同步</span>
+        <span class="spacer"></span>
+        <button class="btn-sm"><svg class="ic ic-14"><use href="#i-brush"/></svg>美术子工坊</button>
+        <button class="btn-sm"><svg class="ic ic-14"><use href="#i-plus"/></svg>添加节点</button>
+      </div>
+      <div class="canvas" id="canvas">
+        <svg class="edges">
+          <path d="M256 156 C 300 156, 300 300, 330 300"/>
+          <path d="M140 234 C 140 300, 140 330, 140 392"/>
+          <path d="M256 470 C 300 470, 300 560, 330 560" class="hot"/>
+          <path d="M448 418 C 448 450, 448 470, 448 488"/>
+          <circle cx="256" cy="156" r="3.5"/><circle cx="330" cy="300" r="3.5"/>
+          <circle cx="140" cy="234" r="3.5"/><circle cx="140" cy="392" r="3.5"/>
+          <circle cx="448" cy="418" r="3.5"/><circle cx="448" cy="488" r="3.5"/>
+        </svg>
+
+        <!-- document 节点 -->
+        <div class="node" style="left:20px;top:40px">
+          <div class="node-h"><svg class="ic ic-12"><use href="#i-file"/></svg><span class="kind">策划案</span><span class="sync"><i></i>已同步</span></div>
+          <div class="node-t">洞穴关卡设计</div>
+          <div class="node-p">design/gdd-cave-level.md</div>
+          <div class="node-b">
+            <div class="md-h">3. 敌人与色板</div>
+            <div class="md-txt">史莱姆群在苔藓区成团刷新，跳跃前有 0.3s 蓄力预警。色板：苔藓绿 #4cc27a、深洞蓝 #1b2a44。</div>
+            <div class="md-line" style="width:88%"></div>
+            <div class="md-line" style="width:64%"></div>
+          </div>
+        </div>
+
+        <!-- table 节点 -->
+        <div class="node" style="left:20px;top:392px;width:236px">
+          <div class="node-h"><svg class="ic ic-12"><use href="#i-table"/></svg><span class="kind">数值表</span><span class="sync"><i></i>已同步</span></div>
+          <div class="node-t">敌人属性</div>
+          <div class="node-p">data/enemies.table.json</div>
+          <div class="node-b">
+            <table class="tbl">
+              <tr><th>id</th><th>HP</th><th>速度</th><th>间隔</th></tr>
+              <tr class="hl"><td>slime</td><td>24</td><td>1.6</td><td>2.5s</td></tr>
+              <tr><td>bat</td><td>12</td><td>3.2</td><td>4.0s</td></tr>
+              <tr><td>golem</td><td>180</td><td>0.8</td><td>—</td></tr>
+            </table>
+          </div>
+        </div>
+
+        <!-- 图片 / 精灵节点（刚生成，选中态） -->
+        <div class="node sel" style="left:330px;top:248px;width:236px">
+          <div class="node-h"><svg class="ic ic-12"><use href="#i-image"/></svg><span class="kind">精灵序列</span><span class="sync"><span class="badge blue">新生成</span></span></div>
+          <div class="node-t">史莱姆 · idle / jump</div>
+          <div class="node-p">sprites/enemies/slime.tres</div>
+          <div class="node-strip" id="nodeStrip" style="margin-top:8px"></div>
+          <div class="node-foot">10 帧 · 32×32 · SpriteFrames<span style="margin-left:auto">6 / 12 FPS</span></div>
+        </div>
+
+        <!-- scene-entry 节点 -->
+        <div class="node" style="left:330px;top:488px;width:236px">
+          <div class="node-h"><svg class="ic ic-12"><use href="#i-scene"/></svg><span class="kind">场景入口</span><span class="sync"><span class="badge amber">编辑中</span></span></div>
+          <div class="node-t">cave_level</div>
+          <div class="node-p">res://scenes/cave_level.tscn</div>
+          <div class="node-b tree">
+            Node2D <span class="t">CaveLevel</span><br>
+            ├ TileMapLayer <span class="t">Terrain</span><br>
+            ├ CharacterBody2D <span class="t">Player</span><br>
+            └ Node2D <span class="t">EnemySpawner</span> <span class="new">+ slime</span>
+          </div>
+        </div>
+
+        <div class="float-bar">
+          <button class="icon-btn on" title="选择"><svg class="ic"><use href="#i-pointer"/></svg></button>
+          <button class="icon-btn" title="平移"><svg class="ic"><use href="#i-hand"/></svg></button>
+          <span class="vsep"></span>
+          <button class="icon-btn" title="策划案"><svg class="ic"><use href="#i-file"/></svg></button>
+          <button class="icon-btn" title="数值表"><svg class="ic"><use href="#i-table"/></svg></button>
+          <button class="icon-btn" title="场景入口"><svg class="ic"><use href="#i-scene"/></svg></button>
+          <button class="icon-btn" title="图片"><svg class="ic"><use href="#i-image"/></svg></button>
+          <span class="vsep"></span>
+          <span class="zoom">86%</span>
+        </div>
+        <div class="minimap">
+          <i style="left:10px;top:10px;width:26px;height:20px"></i>
+          <i style="left:10px;top:44px;width:26px;height:18px"></i>
+          <i class="sel" style="left:44px;top:30px;width:26px;height:16px"></i>
+          <i style="left:44px;top:56px;width:26px;height:16px"></i>
+          <b></b>
+        </div>
+      </div>
+    </div>
+
+    <!-- ---------- 标签 2：Godot 预览 ---------- -->
+    <div class="pane" data-pane="preview">
+      <div class="pane-bar">
+        <div class="seg-lg"><button class="on">Godot 4.6</button><button>Web / WebGL</button></div>
+        <button class="btn-sm">Win32 原生嵌入<svg class="ic ic-12"><use href="#i-chev-d"/></svg></button>
+        <span class="spacer"></span>
+        <button class="btn-sm"><svg class="ic ic-14"><use href="#i-refresh"/></svg>刷新</button>
+        <button class="btn-sm"><svg class="ic ic-14"><use href="#i-shield"/></svg>60 帧冒烟自检</button>
+        <button class="btn-sm primary"><svg class="ic ic-14"><use href="#i-stop"/></svg>停止</button>
+      </div>
+      <div class="preview-body">
+        <div class="viewport">
+          <canvas id="game" width="320" height="180"></canvas>
+          <div class="vp-hud"><span><i class="g"></i>60 FPS</span><span>cave_level.tscn</span></div>
+          <div class="vp-tip">点击画面操控 · 按 Esc 释放焦点</div>
+        </div>
+        <div class="card">
+          <div class="card-h"><svg class="ic ic-14"><use href="#i-sparkle"/></svg>实时手感调参<span class="spacer"></span><button class="btn-sm">还原默认</button><button class="btn-sm" style="color:var(--accent)">固化落盘</button></div>
+          <div class="tune">
+            <div><label>史莱姆跳跃高度<b>42 px</b></label><div class="range"><i style="width:56%"></i><s style="left:56%"></s></div></div>
+            <div><label>落地挤压比例<b>0.78</b></label><div class="range"><i style="width:78%"></i><s style="left:78%"></s></div></div>
+            <div><label>生成间隔<b>2.5 s</b></label><div class="range"><i style="width:36%"></i><s style="left:36%"></s></div></div>
+            <div><label>土狼时间<b>90 ms</b></label><div class="range"><i style="width:45%"></i><s style="left:45%"></s></div></div>
+          </div>
+        </div>
+        <div class="card" style="flex:1;min-height:0;display:flex;flex-direction:column">
+          <div class="card-h"><svg class="ic ic-14"><use href="#i-bug"/></svg>实时诊断日志<span class="spacer"></span><span class="badge green">0 错误</span></div>
+          <div class="log">
+            <div><span class="ts">14:02:11</span>Godot 4.6.stable · 渲染器 Compatibility · 窗口已挂载</div>
+            <div><span class="ts">14:02:12</span>加载 res://sprites/enemies/slime.tres（10 帧）</div>
+            <div><span class="ts">14:02:12</span><span class="warn">警告</span> EnemySpawner.spawn_interval 未绑定，回退默认 3.0s</div>
+            <div><span class="ts">14:02:19</span><span class="ok">无头冒烟检查通过（60 帧零异常）。</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ---------- 标签 3：研发管线 ---------- -->
+    <div class="pane" data-pane="harness">
+      <div class="pane-bar">
+        <div class="seg-lg"><button class="on">五工种自治流水线</button><button>自进化技能管家</button></div>
+        <span class="spacer"></span>
+        <button class="btn-sm"><svg class="ic ic-14"><use href="#i-refresh"/></svg>从断点续跑</button>
+      </div>
+      <div class="harness-body">
+        <div class="goal">
+          <div class="g-txt">为洞穴关卡加入史莱姆敌群：完成精灵、刷怪器挂载与生成节奏，保证 60 帧冒烟零异常。</div>
+          <div class="g-bar">
+            <span class="budget">总 Token 上限 <b>200k</b></span>
+            <span class="budget">云积分上限 <b>120</b></span>
+            <span class="spacer"></span>
+            <button class="btn-sm primary" disabled style="opacity:.55"><svg class="ic ic-14 spin" style="color:inherit"><use href="#i-loader"/></svg>流水线执行中...</button>
+          </div>
+        </div>
+
+        <div class="h-sec"><span>运行 #14 · 已用 86k Token · 34 积分</span><span>开始于 14:00</span></div>
+        <div class="roles">
+          <div class="role done">
+            <div class="r-ic"><svg class="ic ic-14"><use href="#i-pen"/></svg></div>
+            <div><div class="r-name">策划<code>designer</code></div><div class="r-desc">补全 GDD 第 3 节敌人行为与色板</div><a class="r-link">从此工种起回滚重跑</a></div>
+            <div class="r-right">1m 40s<br><span class="badge green">已交接</span></div>
+          </div>
+          <div class="role done">
+            <div class="r-ic"><svg class="ic ic-14"><use href="#i-brush"/></svg></div>
+            <div><div class="r-name">美术工匠<code>asset_smith</code></div><div class="r-desc">生成史莱姆 10 帧精灵并烘焙 SpriteFrames</div><a class="r-link">从此工种起回滚重跑</a></div>
+            <div class="r-right">6m 12s<br><span class="badge green">已交接</span></div>
+          </div>
+          <div class="role run">
+            <div class="r-ic"><svg class="ic ic-14"><use href="#i-boxes"/></svg></div>
+            <div>
+              <div class="r-name">场景装配<code>scene_assembler</code></div>
+              <div class="r-desc">将 slime.tres 挂载到 EnemySpawner 并读取生成间隔</div>
+              <div class="prog"><i></i></div>
+              <div class="handoff">
+                <div class="hh">交接验收标准：</div>
+                <div class="check"><svg class="ic ic-12"><use href="#i-check"/></svg>EnemySpawner 引用 sprites/enemies/slime.tres</div>
+                <div class="check todo"><svg class="ic ic-12"><use href="#i-circle"/></svg>spawn_interval 绑定 enemies.table.json → slime</div>
+                <div class="check todo"><svg class="ic ic-12"><use href="#i-circle"/></svg>场景可被 Godot 4.6 无警告加载</div>
+              </div>
+            </div>
+            <div class="r-right">1m 07s<br><span class="badge blue">执行中</span></div>
+          </div>
+          <div class="role">
+            <div class="r-ic"><svg class="ic ic-14"><use href="#i-code"/></svg></div>
+            <div><div class="r-name">玩法程序<code>gameplay_coder</code></div><div class="r-desc">实现跳跃蓄力预警与落地挤压</div></div>
+            <div class="r-right"><span class="badge gray">等待</span></div>
+          </div>
+          <div class="role">
+            <div class="r-ic"><svg class="ic ic-14"><use href="#i-gamepad"/></svg></div>
+            <div><div class="r-name">试玩质检<code>qa_playtester</code></div><div class="r-desc">Agent 自动试玩并执行 60 帧冒烟自检</div></div>
+            <div class="r-right"><span class="badge gray">等待</span></div>
+          </div>
+        </div>
+
+        <div class="h-sec"><span>本项目技能</span><a style="color:var(--accent);cursor:pointer">管理</a></div>
+        <div class="skills">
+          <div class="skill"><div class="sn">coyote-jump-feel<span class="badge green">安全通过</span></div><div class="sd">平台跳跃土狼时间与跳跃缓冲调参经验</div></div>
+          <div class="skill"><div class="sn">pixel-palette-lock<span class="badge green">安全通过</span></div><div class="sd">生成像素资产时锁定 GDD 色板</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  // 演示脚本：标签切换、步骤折叠、主题切换与像素素材绘制（仅用于静态稿交互预览）
+
+  // 右侧工作台标签切换
+  document.querySelectorAll('.tab[data-tab]').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === tab));
+      document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.dataset.pane === tab.dataset.tab));
+    });
+  });
+
+  // 对话默认滚动到底部，并支持 #preview / #harness / #dark 直达预览
+  const tr = document.querySelector(".transcript"); tr.scrollTop = tr.scrollHeight;
+  const h = location.hash.slice(1).split(",");
+  if (h.includes("dark")) { document.documentElement.dataset.theme = "dark"; document.querySelectorAll("[data-theme-btn]").forEach(x => x.classList.toggle("on", x.dataset.themeBtn === "dark")); }
+  ["preview","harness"].forEach(n => { if (h.includes(n)) document.querySelector(`.tab[data-tab="${n}"]`).click(); });
+
+  // 「已处理 · 步骤」折叠
+  document.querySelectorAll('[data-toggle]').forEach(b => b.addEventListener('click', () => b.classList.toggle('open')));
+
+  // 侧栏项目文件夹折叠
+  document.querySelectorAll('.folder').forEach(f => f.addEventListener('click', () => f.classList.toggle('open')));
+
+  // 浅色 / 深色主题切换（基于 CSS 变量）
+  document.querySelectorAll('[data-theme-btn]').forEach(b => b.addEventListener('click', () => {
+    document.documentElement.dataset.theme = b.dataset.themeBtn;
+    document.querySelectorAll('[data-theme-btn]').forEach(x => x.classList.toggle('on', x === b));
+  }));
+
+  // ---------- 像素史莱姆帧定义（12×10 网格，字符 → 色板） ----------
+  const PAL = { o: '#1f5f3a', b: '#4cc27a', l: '#8fe3a8', w: '#ffffff', e: '#10261a', s: 'rgba(16,38,26,.18)' };
+  const IDLE_A = [
+    '............',
+    '....oooo....',
+    '...oblllo...',
+    '..obbwlbbo..',
+    '.obbebbebbo.',
+    '.obbebbebbo.',
+    'obbbbbbbbbbo',
+    'obbbbbbbbbbo',
+    '.oooooooooo.',
+    '..ssssssss..',
+  ];
+  const IDLE_B = [
+    '............',
+    '............',
+    '....oooo....',
+    '..oobllloo..',
+    '.obbwbbbbbo.',
+    'obbbebbebbbo',
+    'obbbebbebbbo',
+    'obbbbbbbbbbo',
+    '.oooooooooo.',
+    '.ssssssssss.',
+  ];
+  const JUMP = [
+    '....oooo....',
+    '...oblllo...',
+    '...obwlbo...',
+    '..obebbebo..',
+    '..obebbebo..',
+    '..obbbbbbo..',
+    '..obbbbbbo..',
+    '...oooooo...',
+    '............',
+    '....ssss....',
+  ];
+  const SQUASH = [
+    '............',
+    '............',
+    '............',
+    '............',
+    '...oooooo...',
+    '.oobllllboo.',
+    'obbwebbebbbo',
+    'obbbbbbbbbbo',
+    'oooooooooooo',
+    'ssssssssssss',
+  ];
+  const svgFrom = (map) => {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 12 10');
+    svg.setAttribute('shape-rendering', 'crispEdges');
+    map.forEach((row, y) => [...row].forEach((ch, x) => {
+      if (ch === '.') return;
+      const r = document.createElementNS(ns, 'rect');
+      r.setAttribute('x', x); r.setAttribute('y', y); r.setAttribute('width', 1); r.setAttribute('height', 1);
+      r.setAttribute('fill', PAL[ch]);
+      if (ch === 'b' || ch === 'l') r.setAttribute('fill-opacity', '.88');
+      svg.appendChild(r);
+    }));
+    return svg;
+  };
+
+  // 对话内帧条
+  const chatStrip = document.getElementById('chatStrip');
+  [[IDLE_A, 'idle 1'], [IDLE_B, 'idle 2'], [JUMP, 'jump 3'], [SQUASH, 'jump 6']].forEach(([m, l]) => {
+    const d = document.createElement('div'); d.className = 'frame';
+    d.appendChild(svgFrom(m)); const s = document.createElement('span'); s.textContent = l; d.appendChild(s);
+    chatStrip.appendChild(d);
+  });
+  const more = document.createElement('div'); more.className = 'frame more'; more.textContent = '+6'; chatStrip.appendChild(more);
+
+  // 画布节点帧条
+  const nodeStrip = document.getElementById('nodeStrip');
+  [IDLE_A, IDLE_B, JUMP, SQUASH].forEach(m => { const d = document.createElement('div'); d.appendChild(svgFrom(m)); nodeStrip.appendChild(d); });
+
+  // ---------- Godot 预览：绘制像素洞穴场景 ----------
+  (function drawGame() {
+    const c = document.getElementById('game'); const g = c.getContext('2d'); g.imageSmoothingEnabled = false;
+    const sky = g.createLinearGradient(0, 0, 0, 180); sky.addColorStop(0, '#0e1626'); sky.addColorStop(1, '#1b2a44');
+    g.fillStyle = sky; g.fillRect(0, 0, 320, 180);
+    // 远景岩柱
+    g.fillStyle = '#16233a';
+    [[20,40,18,140],[70,20,26,160],[150,50,14,130],[230,30,22,150],[290,60,16,120]].forEach(r => g.fillRect(...r));
+    // 钟乳石
+    g.fillStyle = '#223352';
+    for (let x = 0; x < 320; x += 16) { const h = 6 + ((x * 7) % 18); g.fillRect(x, 0, 16, 6); g.fillRect(x + 5, 6, 6, h); }
+    // 发光苔藓粒子
+    g.fillStyle = 'rgba(143,227,168,.55)';
+    [[40,70],[96,52],[180,88],[250,64],[300,96],[130,30],[210,40]].forEach(([x,y]) => g.fillRect(x, y, 2, 2));
+    // 地面瓦片
+    const tile = (x, y) => { g.fillStyle = '#2d3f5e'; g.fillRect(x, y, 16, 16); g.fillStyle = '#3a5078'; g.fillRect(x, y, 16, 2); g.fillStyle = '#4cc27a'; g.fillRect(x, y, 16, 1); g.fillRect(x + 3, y + 1, 3, 1); g.fillStyle = '#25354f'; g.fillRect(x + 10, y + 8, 3, 3); };
+    for (let x = 0; x < 320; x += 16) { tile(x, 148); tile(x, 164); }
+    [[96,108],[112,108],[128,108],[208,92],[224,92],[240,92]].forEach(([x,y]) => tile(x, y));
+    // 史莱姆（缩放 1.5）
+    const drawMap = (map, ox, oy, s) => map.forEach((row, y) => [...row].forEach((ch, x) => { if (ch === '.') return; g.fillStyle = PAL[ch]; g.fillRect(ox + x * s, oy + y * s, s, s); }));
+    drawMap(IDLE_A, 150, 133, 1.5);
+    drawMap(JUMP, 116, 80, 1.5);
+    drawMap(SQUASH, 226, 77, 1.5);
+    drawMap(IDLE_B, 40, 133, 1.5);
+    // 玩家角色
+    const P = { h: '#f2c38b', c: '#e8eaed', r: '#d93025', d: '#3c4043' };
+    const player = ['..rrr..','.rhhhr.','..hhh..','.ccccc.','c.ccc.c','..ccc..','..d.d..','..d.d..'];
+    player.forEach((row, y) => [...row].forEach((ch, x) => { if (ch === '.') return; g.fillStyle = P[ch]; g.fillRect(68 + x * 2, 132 + y * 2, 2, 2); }));
+    // HUD 血条
+    g.fillStyle = 'rgba(0,0,0,.35)'; g.fillRect(250, 8, 62, 10);
+    g.fillStyle = '#d93025'; g.fillRect(252, 10, 44, 6);
+  })();
+</script>
+</body>
+</html>

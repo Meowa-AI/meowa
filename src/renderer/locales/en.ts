@@ -11,6 +11,18 @@ export const enUS: TranslationDictionary = {
     newProject: "New Blank Project",
     openFolder: "Open Local Folder",
   },
+  sidebar: {
+    newConversation: "New conversation",
+    home: "Studio home",
+    projectsSection: "Projects",
+    noConversations: "No conversations yet",
+    justNow: "now",
+    minutesShort: "m",
+    hoursShort: "h",
+    daysShort: "d",
+    collapse: "Collapse sidebar",
+    expand: "Expand sidebar",
+  },
   theme: {
     dark: "Dark",
     light: "Light",

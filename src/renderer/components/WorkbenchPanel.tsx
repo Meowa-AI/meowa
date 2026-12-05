@@ -177,40 +177,41 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
 
   return (
     <section
-      className="flex h-full flex-col border-l"
-      style={{
-        backgroundColor: "var(--ui-bg-surface)",
-        borderColor: "var(--ui-border)",
-      }}
+      className="flex h-full flex-col"
+      style={{ backgroundColor: "var(--ui-bg-surface)" }}
     >
       {/* 右侧工作台顶栏：多 Tab 切换 + [⛶ 一键铺满 85%] 控制按钮 */}
       <header
-        className="flex h-11 items-center justify-between border-b px-3"
+        className="flex h-12 shrink-0 items-center justify-between border-b px-4"
         style={{ borderColor: "var(--ui-border)" }}
       >
-        <div className="flex items-center gap-1">
+        {/* Version B 分段控件：浅灰轨道 + 白色滑块 */}
+        <div
+          className="flex items-center gap-0.5 rounded-[10px] p-[3px]"
+          style={{ backgroundColor: "var(--ui-bg-hover)" }}
+        >
           <TabButton
             active={activeTab === "canvas"}
             onClick={() => setActiveTab("canvas")}
-            icon={<LayoutGrid className="h-3.5 w-3.5" />}
+            icon={<LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.5} />}
             label={dict.workbench.tabCanvas}
           />
           <TabButton
             active={activeTab === "preview"}
             onClick={() => setActiveTab("preview")}
-            icon={<Gamepad2 className="h-3.5 w-3.5" />}
+            icon={<Gamepad2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
             label={dict.workbench.tabPreview}
           />
           <TabButton
             active={activeTab === "harness"}
             onClick={() => setActiveTab("harness")}
-            icon={<Workflow className="h-3.5 w-3.5" />}
+            icon={<Workflow className="h-3.5 w-3.5" strokeWidth={1.5} />}
             label={dict.workbench.tabHarness}
           />
           <TabButton
             active={activeTab === "code"}
             onClick={() => setActiveTab("code")}
-            icon={<Code2 className="h-3.5 w-3.5" />}
+            icon={<Code2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
             label={dict.workbench.tabCode}
           />
         </div>
@@ -223,7 +224,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                 void loadFiles();
                 void loadGraphAndRevisions();
               }}
-              className="rounded p-1.5 text-xs transition-colors hover:opacity-80"
+              className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-elevated)]"
               style={{ color: "var(--ui-text-secondary)" }}
               title={dict.workbench.refreshFiles}
             >
@@ -239,12 +240,8 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                   const popUrl = `${window.location.origin}${window.location.pathname}?popoutProject=${encodeURIComponent(project.id)}&tab=${encodeURIComponent(activeTab)}`;
                   window.open(popUrl, "meowa-workbench-popout", "width=1200,height=800");
                 }}
-                className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors"
-                style={{
-                  borderColor: "var(--ui-border-strong)",
-                  backgroundColor: "var(--ui-bg-elevated)",
-                  color: "var(--ui-text-primary)",
-                }}
+                className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-elevated)]"
+                style={{ color: "var(--ui-text-secondary)" }}
                 title={dict.workbench.popoutWindow}
               >
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -253,11 +250,10 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
               <button
                 type="button"
                 onClick={onToggleMaximize}
-                className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-medium transition-colors"
+                className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-elevated)]"
                 style={{
-                  borderColor: "var(--ui-border-strong)",
-                  backgroundColor: maximized ? "var(--ui-accent)" : "var(--ui-bg-elevated)",
-                  color: maximized ? "var(--ui-accent-fg)" : "var(--ui-text-primary)",
+                  backgroundColor: maximized ? "var(--ui-accent-soft)" : undefined,
+                  color: maximized ? "var(--ui-accent)" : "var(--ui-text-secondary)",
                 }}
                 title={maximized ? dict.workbench.restoreWidth : dict.workbench.maximize}
               >
@@ -585,10 +581,11 @@ function TabButton(props: {
     <button
       type="button"
       onClick={props.onClick}
-      className="inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors"
+      className="inline-flex h-7 items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium"
       style={{
-        backgroundColor: props.active ? "var(--ui-bg-elevated)" : "transparent",
-        color: props.active ? "var(--ui-text-primary)" : "var(--ui-text-muted)",
+        backgroundColor: props.active ? "var(--ui-bg-surface)" : "transparent",
+        color: props.active ? "var(--ui-text-primary)" : "var(--ui-text-secondary)",
+        boxShadow: props.active ? "var(--ui-shadow-sm)" : "none",
       }}
     >
       {props.icon}
