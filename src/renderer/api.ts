@@ -68,6 +68,16 @@ import type {
   WebPreviewStatus,
 } from "../shared/web-preview.js";
 import type { GameTuningStateView } from "../shared/game-tuning.js";
+import type {
+  CommitSourceKind,
+  GameContextGraphView,
+  GamePipelineRoleId,
+  LearnedSkillView,
+  MainSyncState,
+  PipelineRunView,
+  SkillSecurityScanView,
+  UndoSagaStage,
+} from "../shared/harness-contracts.js";
 
 declare global {
   interface Window {
@@ -155,6 +165,22 @@ export const studioApi = {
     daemonFetch<MeowaCloudAccountStatus>("/cloud/auth/logout", {
       method: "POST",
       body: JSON.stringify({}),
+    }),
+
+  runCloudPreflight: (payload?: { readonly sandboxDomain?: string; readonly probeNetwork?: boolean }) =>
+    daemonFetch<{
+      readonly ok: boolean;
+      readonly cloudBaseUrl: string;
+      readonly sandboxDomain: string;
+      readonly sampleBuildOrigin: string;
+      readonly sandboxIsolated: boolean;
+      readonly httpsEnforced: boolean;
+      readonly networkReachable: boolean;
+      readonly httpStatus?: number;
+      readonly reason?: string;
+    }>("/cloud/preflight", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
     }),
 
   listCloudProjects: () =>
@@ -591,6 +617,7 @@ export const studioApi = {
     readonly name?: string;
     readonly workspacePath?: string;
     readonly engineKind?: ProjectEngineKind;
+    readonly mustExist?: boolean;
   }) =>
     daemonFetch<{
       readonly project: ProjectState;
@@ -701,6 +728,165 @@ export const studioApi = {
     daemonFetch<GameTuningStateView>(
       `/projects/${encodeURIComponent(projectId)}/harness/tuning/draft`,
       { method: "DELETE" },
+    ),
+
+  scanProjectTrust: (projectId: string) =>
+    daemonFetch<{ readonly hazards: readonly string[] }>(
+      `/projects/${encodeURIComponent(projectId)}/trust-scan`,
+    ),
+
+  grantProjectTrust: (projectId: string) =>
+    daemonFetch<{ readonly project: ProjectState; readonly hazards: readonly string[] }>(
+      `/projects/${encodeURIComponent(projectId)}/trust`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  getHarnessRevisions: (projectId: string) =>
+    daemonFetch<{
+      readonly latestCommitSeq: number;
+      readonly revisions: ReadonlyArray<{
+        readonly commit_seq: number;
+        readonly parent_commit_seq: number;
+        readonly source_kind: CommitSourceKind;
+        readonly owner_conversation_id: string | null;
+        readonly run_id: string | null;
+        readonly tree_cas_sha256: string;
+      }>;
+    }>(`/projects/${encodeURIComponent(projectId)}/harness/revisions`),
+
+  undoHarnessRevision: async (
+    projectId: string,
+    payload: {
+      readonly conversationId: string;
+      readonly targetUndoCommitSeq: number;
+      readonly cascadeAllSuccessors?: boolean;
+    },
+  ) => {
+    const { baseUrl, token } = getRuntimeConnection();
+    const res = await fetch(
+      `${baseUrl}/projects/${encodeURIComponent(projectId)}/harness/undo`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+    const data = await res.json();
+    return data as
+      | {
+          readonly status: "applied";
+          readonly sagaId: string;
+          readonly finalStage: UndoSagaStage;
+          readonly newProjectCommitSeq: number;
+          readonly restoredPaths: readonly string[];
+          readonly mainSyncState: MainSyncState;
+        }
+      | {
+          readonly status: "conflict";
+          readonly code: string;
+          readonly reason: string;
+          readonly blockingSuccessors?: ReadonlyArray<{
+            readonly commitSeq: number;
+            readonly sourceKind: CommitSourceKind;
+            readonly ownerConversationId: string | null;
+          }>;
+        };
+  },
+
+  getContextGraph: (projectId: string, query?: string) =>
+    daemonFetch<GameContextGraphView>(
+      `/projects/${encodeURIComponent(projectId)}/harness/context-graph${
+        query?.trim() ? `?query=${encodeURIComponent(query.trim())}` : ""
+      }`,
+    ),
+
+  listLearnedSkills: (projectId: string, includeArchived = false) =>
+    daemonFetch<{ readonly skills: readonly LearnedSkillView[] }>(
+      `/projects/${encodeURIComponent(projectId)}/harness/skills${
+        includeArchived ? "?includeArchived=1" : ""
+      }`,
+    ),
+
+  scanSkillMarkdown: (projectId: string, content: string) =>
+    daemonFetch<{
+      readonly scan: SkillSecurityScanView;
+      readonly metadata?: { readonly name: string; readonly description: string };
+      readonly formatError?: string;
+    }>(`/projects/${encodeURIComponent(projectId)}/harness/skills/scan`, {
+      method: "POST",
+      body: JSON.stringify({ content }),
+    }),
+
+  curateLearnedSkill: (
+    projectId: string,
+    payload: {
+      readonly slug: string;
+      readonly content: string;
+      readonly origin?: "agent" | "user";
+      readonly pinned?: boolean;
+      readonly approval: {
+        readonly userApprovedDiff: boolean;
+        readonly approvedContentSha256: string;
+        readonly approvedScannerVersion: string;
+      };
+    },
+  ) =>
+    daemonFetch<{ readonly record: LearnedSkillView; readonly scan: SkillSecurityScanView }>(
+      `/projects/${encodeURIComponent(projectId)}/harness/skills`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  setLearnedSkillPinned: (projectId: string, slug: string, pinned: boolean) =>
+    daemonFetch<{ readonly record: LearnedSkillView }>(
+      `/projects/${encodeURIComponent(projectId)}/harness/skills/${encodeURIComponent(slug)}`,
+      { method: "PATCH", body: JSON.stringify({ pinned }) },
+    ),
+
+  archiveStaleSkills: (projectId: string, staleAfterMs?: number) =>
+    daemonFetch<{ readonly archivedSlugs: readonly string[] }>(
+      `/projects/${encodeURIComponent(projectId)}/harness/skills/archive-stale`,
+      { method: "POST", body: JSON.stringify({ staleAfterMs }) },
+    ),
+
+  restoreLearnedSkill: (projectId: string, slug: string) =>
+    daemonFetch<{ readonly record: LearnedSkillView }>(
+      `/projects/${encodeURIComponent(projectId)}/harness/skills/${encodeURIComponent(slug)}/restore`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  listPipelines: (projectId: string) =>
+    daemonFetch<{ readonly pipelines: readonly PipelineRunView[] }>(
+      `/projects/${encodeURIComponent(projectId)}/harness/pipelines`,
+    ),
+
+  startPipeline: (
+    projectId: string,
+    payload: {
+      readonly conversationId: string;
+      readonly goal: string;
+      readonly existingPipelineRunId?: string;
+      readonly budget?: {
+        readonly maxTotalTokens?: number;
+        readonly maxCloudCredits?: number;
+      };
+    },
+  ) =>
+    daemonFetch<{ readonly pipeline: PipelineRunView }>(
+      `/projects/${encodeURIComponent(projectId)}/harness/pipelines`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  rollbackPipeline: (
+    projectId: string,
+    pipelineRunId: string,
+    rollbackFromRole: GamePipelineRoleId,
+  ) =>
+    daemonFetch<{ readonly pipeline: PipelineRunView }>(
+      `/projects/${encodeURIComponent(projectId)}/harness/pipelines/${encodeURIComponent(pipelineRunId)}/rollback`,
+      { method: "POST", body: JSON.stringify({ rollbackFromRole }) },
     ),
 
   subscribeEvents(onEvent: (evt: RuntimeSseEvent) => void): () => void {

@@ -15,22 +15,21 @@ import type { GodotAuthoritativeSceneOp } from "../../shared/harness-contracts.j
 import type { CanvasWorkspaceService } from "../canvas/canvas-service.js";
 import type { GodotPreviewManager } from "../godot/godot-service.js";
 import { terminateProjectProcess } from "../process-lifecycle.js";
+import { resolveBundledResourcePath } from "../infra/resource-paths.js";
 import type { GameContextGraphService } from "./game-context-graph.js";
 import type { GameTuningService } from "./game-tuning-service.js";
 import type { GameTurnOrchestrator } from "./game-turn-orchestrator.js";
 
 function resolvePtcWorkerMjsPath(repositoryRoot?: string): string {
+  const fromResources = resolveBundledResourcePath(
+    repositoryRoot,
+    "harness",
+    "game-ptc-worker.mjs",
+  );
+  if (existsSync(fromResources)) return fromResources;
   const selfDir = path.dirname(fileURLToPath(import.meta.url));
   const adjacent = path.join(selfDir, "game-ptc-worker.mjs");
   if (existsSync(adjacent)) return adjacent;
-  const relResources = path.resolve(selfDir, "../../../resources/harness/game-ptc-worker.mjs");
-  if (existsSync(relResources)) return relResources;
-  if (repositoryRoot) {
-    const resFallback = path.join(repositoryRoot, "resources", "harness", "game-ptc-worker.mjs");
-    if (existsSync(resFallback)) return resFallback;
-    const srcFallback = path.join(repositoryRoot, "src", "daemon", "harness", "game-ptc-worker.mjs");
-    if (existsSync(srcFallback)) return srcFallback;
-  }
   throw new Error("Unable to locate game-ptc-worker.mjs for sandboxed PTC execution.");
 }
 

@@ -60,6 +60,11 @@ export function ProviderSettingsModal(
   const [cloudStatus, setCloudStatus] = useState<MeowaCloudAccountStatus | null>(null);
   const [cloudBaseUrlInput, setCloudBaseUrlInput] = useState("");
   const [cloudApiKeyInput, setCloudApiKeyInput] = useState("");
+  const [preflightBusy, setPreflightBusy] = useState(false);
+  const [preflightMsg, setPreflightMsg] = useState<{
+    readonly ok: boolean;
+    readonly text: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -482,6 +487,51 @@ export function ProviderSettingsModal(
                   >
                     {dict.providers.cloudConnectKeyBtn}
                   </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3" style={{ borderColor: "var(--ui-border)" }}>
+                  <button
+                    type="button"
+                    disabled={preflightBusy}
+                    onClick={() => {
+                      setPreflightBusy(true);
+                      setPreflightMsg(null);
+                      void studioApi
+                        .runCloudPreflight({ probeNetwork: true })
+                        .then((res) => {
+                          setPreflightMsg({
+                            ok: res.ok,
+                            text: res.ok
+                              ? `${dict.cloudPreflight.passedLabel} (${res.sampleBuildOrigin})`
+                              : res.reason ?? "Preflight failed",
+                          });
+                        })
+                        .catch((err) => {
+                          setPreflightMsg({
+                            ok: false,
+                            text: err instanceof Error ? err.message : String(err),
+                          });
+                        })
+                        .finally(() => setPreflightBusy(false));
+                    }}
+                    className="rounded border px-3 py-1 font-medium disabled:opacity-50"
+                    style={{
+                      borderColor: "var(--ui-border-strong)",
+                      backgroundColor: "var(--ui-bg-surface)",
+                      color: "var(--ui-text-primary)",
+                    }}
+                  >
+                    {preflightBusy ? dict.cloudPreflight.runningBtn : dict.cloudPreflight.runBtn}
+                  </button>
+
+                  {preflightMsg ? (
+                    <span
+                      className="font-mono text-[11px]"
+                      style={{ color: preflightMsg.ok ? "var(--ui-success)" : "var(--ui-danger)" }}
+                    >
+                      {preflightMsg.text}
+                    </span>
+                  ) : null}
                 </div>
               </div>
             </div>

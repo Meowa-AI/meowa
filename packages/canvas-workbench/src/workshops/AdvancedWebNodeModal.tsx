@@ -1,8 +1,16 @@
-// M5 网页端高阶 Canonical 节点（animation-node / local-animation-node / image-expansion-node / workflow-node）参数工坊弹窗
+// M5 网页端高阶 Canonical 节点（animation-node / local-animation-node / image-expansion-node / workflow-node）双语工坊弹窗
 import React, { useState } from "react";
-import { Save, Sparkles, X } from "lucide-react";
+import { Plus, Save, Sparkles, Trash2, X } from "lucide-react";
 import { useCanvasWorkbench } from "../context/CanvasWorkbenchContext.js";
 import type { CanvasStandardWebNode } from "../types.js";
+
+const WORKFLOW_STAGE_PRESETS = [
+  "generate-base",
+  "remove-bg",
+  "pixelate",
+  "spine-template",
+  "sfx-generate",
+] as const;
 
 export interface AdvancedWebNodeModalProps {
   readonly node: CanvasStandardWebNode;
@@ -23,11 +31,16 @@ export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.Re
   const [expandPaddingPx, setExpandPaddingPx] = useState<number>(
     typeof node.payload.expandPaddingPx === "number" ? node.payload.expandPaddingPx : 64,
   );
-  const [workflowSteps, setWorkflowSteps] = useState<string>(
-    typeof node.payload.stepsCsv === "string"
-      ? node.payload.stepsCsv
-      : "generate-base,remove-bg,pixelate",
-  );
+  const [stepsList, setStepsList] = useState<readonly string[]>(() => {
+    const raw =
+      typeof node.payload.stepsCsv === "string"
+        ? node.payload.stepsCsv
+        : "generate-base,remove-bg,pixelate";
+    return raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  });
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
@@ -58,7 +71,7 @@ export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.Re
           {node.type === "animation-node" || node.type === "local-animation-node" ? (
             <>
               <label className="block space-y-1">
-                <span className="font-medium">Keyframe / Region Motion Tag</span>
+                <span className="font-medium">{copy.advMotionTagLabel}</span>
                 <input
                   type="text"
                   value={motionPrompt}
@@ -71,7 +84,9 @@ export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.Re
                 />
               </label>
               <label className="block space-y-1">
-                <span className="font-medium">Target FPS: {fps}</span>
+                <span className="font-medium">
+                  {copy.advTargetFpsLabel}: {fps}
+                </span>
                 <input
                   type="range"
                   min={4}
@@ -84,7 +99,9 @@ export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.Re
             </>
           ) : node.type === "image-expansion-node" ? (
             <label className="block space-y-1">
-              <span className="font-medium">Outpaint Margin (px): {expandPaddingPx}</span>
+              <span className="font-medium">
+                {copy.advOutpaintMarginLabel}: {expandPaddingPx}
+              </span>
               <input
                 type="range"
                 min={16}
@@ -96,19 +113,46 @@ export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.Re
               />
             </label>
           ) : (
-            <label className="block space-y-1">
-              <span className="font-medium">V2 Pipeline DAG Steps</span>
-              <input
-                type="text"
-                value={workflowSteps}
-                onChange={(e) => setWorkflowSteps(e.target.value)}
-                className="w-full rounded border px-2.5 py-1.5 font-mono"
-                style={{
-                  backgroundColor: "var(--ui-bg-muted)",
-                  borderColor: "var(--ui-border)",
-                }}
-              />
-            </label>
+            <div className="space-y-2.5">
+              <div className="font-medium">{copy.advWorkflowDagLabel}</div>
+              <div className="flex flex-wrap gap-1.5">
+                {WORKFLOW_STAGE_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setStepsList((prev) => [...prev, preset])}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 font-mono text-[11px]"
+                    style={{
+                      backgroundColor: "var(--ui-bg-muted)",
+                      borderColor: "var(--ui-border)",
+                    }}
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>{preset}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="space-y-1 rounded border p-2" style={{ borderColor: "var(--ui-border)" }}>
+                {stepsList.map((step, idx) => (
+                  <div
+                    key={`${step}-${idx}`}
+                    className="flex items-center justify-between rounded px-2 py-1 font-mono text-[11px]"
+                    style={{ backgroundColor: "var(--ui-bg-elevated)" }}
+                  >
+                    <span>
+                      {idx + 1}. {step}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setStepsList((prev) => prev.filter((_, i) => i !== idx))}
+                      style={{ color: "var(--ui-danger)" }}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
 
           <div className="flex justify-end pt-2">
@@ -120,7 +164,7 @@ export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.Re
                   fps,
                   motionPrompt,
                   expandPaddingPx,
-                  stepsCsv: workflowSteps,
+                  stepsCsv: stepsList.join(","),
                 });
                 onClose();
               }}

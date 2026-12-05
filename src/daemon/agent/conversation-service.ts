@@ -27,6 +27,7 @@ import {
   type ProjectState,
   type PromptMode,
   type ThreadItem,
+  type TurnCacheTelemetry,
 } from "../../shared/contracts.js";
 import type { RuntimeEventBus } from "../../shared/events.js";
 import { runNativeCliTurn } from "../agent-runtimes/drivers.js";
@@ -47,6 +48,7 @@ import {
   wrapUserPromptWithTurnEnvelope,
 } from "../harness/multimodal-context-engine.js";
 import type { MeowaMcpHub } from "../mcp/mcp-hub.js";
+import { resolveBundledResourcePath } from "../infra/resource-paths.js";
 import type { WorkspaceCheckpointStore } from "../workspace/checkpoints.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
 import type { ModelCatalogService } from "./model-service.js";
@@ -281,6 +283,71 @@ export class ConversationService {
         reason: `TOOL_GUARD_FAIL_CLOSED: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
+  }
+
+  /** 统计指定项目下所有会话的累计 Prompt Cache 命中率指标（检验 >=85% 架构目标） */
+  async getProjectCacheMetrics(projectId: string): Promise<{
+    readonly turnsMeasured: number;
+    readonly totalInputTokens: number;
+    readonly totalOutputTokens: number;
+    readonly totalCacheReadTokens: number;
+    readonly totalCacheWriteTokens: number;
+    readonly overallCacheHitRate: number;
+    readonly meets85PctTarget: boolean;
+  }> {
+    const map = await this.#ensureProjectLoaded(projectId);
+    let turnsMeasured = 0;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCacheReadTokens = 0;
+    let totalCacheWriteTokens = 0;
+
+    for (const rec of map.values()) {
+      for (const item of rec.items) {
+        if (item.type === "assistantMessage" && item.usageTelemetry) {
+          turnsMeasured += 1;
+          totalInputTokens += item.usageTelemetry.inputTokens;
+          totalOutputTokens += item.usageTelemetry.outputTokens;
+          totalCacheReadTokens += item.usageTelemetry.cacheReadTokens;
+          totalCacheWriteTokens += item.usageTelemetry.cacheWriteTokens;
+        }
+      }
+    }
+
+    const denom = totalCacheReadTokens + totalInputTokens;
+    const overallCacheHitRate =
+      denom > 0 ? Number((totalCacheReadTokens / denom).toFixed(4)) : 0;
+    return {
+      turnsMeasured,
+      totalInputTokens,
+      totalOutputTokens,
+      totalCacheReadTokens,
+      totalCacheWriteTokens,
+      overallCacheHitRate,
+      meets85PctTarget: turnsMeasured === 0 || overallCacheHitRate >= 0.85,
+    };
+  }
+
+  /** 允许单测或回放器为指定助手消息登记标准化 Token 缓存遥测快照 */
+  async recordTurnUsageTelemetry(params: {
+    readonly projectId: string;
+    readonly conversationId: string;
+    readonly assistantItemId: string;
+    readonly inputTokens: number;
+    readonly outputTokens: number;
+    readonly cacheReadTokens: number;
+    readonly cacheWriteTokens: number;
+  }): Promise<TurnCacheTelemetry> {
+    const rec = await this.#requireRecord(params.projectId, params.conversationId);
+    const telemetry = buildTurnCacheTelemetry({
+      inputTokens: params.inputTokens,
+      outputTokens: params.outputTokens,
+      cacheReadTokens: params.cacheReadTokens,
+      cacheWriteTokens: params.cacheWriteTokens,
+    });
+    this.#patchAssistantItem(rec, params.assistantItemId, { usageTelemetry: telemetry });
+    await this.#persistRecord(params.projectId, rec);
+    return telemetry;
   }
 
   /** 列出指定项目下的全部会话摘要 */
@@ -597,8 +664,30 @@ export class ConversationService {
     rec.cliResumeIds = {};
     rec.branchEpoch = (rec.branchEpoch ?? 1) + 1;
     rec.pendingRestoreNoticeCommitSeq = params.targetCommitSeq;
+    // 同步将所有高于回退目标修订号（targetCommitSeq - 1）的助手回合快照标记为已撤回
+    rec.items = rec.items.map((item) => {
+      if (
+        item.type === "assistantMessage" &&
+        item.checkpoint?.projectCommitSeq !== undefined &&
+        item.checkpoint.projectCommitSeq >= params.targetCommitSeq
+      ) {
+        return {
+          ...item,
+          checkpoint: {
+            ...item.checkpoint,
+            undone: true,
+          },
+        };
+      }
+      return item;
+    });
     rec.updatedAt = new Date().toISOString();
     await this.#persistRecord(params.projectId, rec);
+    this.#publishStatus(
+      params.projectId,
+      params.conversationId,
+      this.#isRunning(params.conversationId) ? "running" : "idle",
+    );
   }
 
   async #executeUnifiedTurn(params: {
@@ -623,6 +712,8 @@ export class ConversationService {
     const shouldCaptureCheckpoint = trusted && mode !== "plan";
     let beforeCommitId: string | undefined;
     let candidateTurn: ActiveCandidateTurnHandle | undefined;
+    let committedProjectSeq: number | undefined;
+    let turnUsage: TurnCacheTelemetry | undefined;
 
     const finalizeCheckpointIfChanged = async () => {
       if (!beforeCommitId) return undefined;
@@ -636,7 +727,7 @@ export class ConversationService {
           beforeCommitId,
           afterCommitId,
         );
-        if (changedFiles.length === 0) return undefined;
+        if (changedFiles.length === 0 && committedProjectSeq === undefined) return undefined;
         this.eventBus.publish({
           type: "workspace.changed",
           projectId: project.id,
@@ -649,6 +740,7 @@ export class ConversationService {
           afterCommitId,
           undone: false,
           files: changedFiles,
+          ...(committedProjectSeq !== undefined ? { projectCommitSeq: committedProjectSeq } : {}),
         };
       } catch {
         return undefined;
@@ -719,7 +811,7 @@ export class ConversationService {
           onThinkingDelta: params.onThinkingDelta,
         });
       } else {
-        await this.#runViaPiSdk({
+        turnUsage = await this.#runViaPiSdk({
           selectedModelRef,
           project: executionProject,
           mainProject: project,
@@ -754,6 +846,7 @@ export class ConversationService {
               `候选回合合回冲突拦截 (${committed.stage}): ${committed.reason}`,
             );
           }
+          committedProjectSeq = committed.commitOutcome.projectCommitSeq;
         }
       }
 
@@ -764,11 +857,13 @@ export class ConversationService {
           status: "error",
           errorMessage: "Stream aborted due to runaway repetition loop.",
           ...(checkpoint ? { checkpoint } : {}),
+          ...(turnUsage ? { usageTelemetry: turnUsage } : {}),
         });
       } else {
         this.#patchAssistantItem(rec, assistantItemId, {
           status: abortController.signal.aborted ? "cancelled" : "completed",
           ...(checkpoint ? { checkpoint } : {}),
+          ...(turnUsage ? { usageTelemetry: turnUsage } : {}),
         });
       }
     } catch (err) {
@@ -1137,7 +1232,7 @@ export class ConversationService {
     readonly abortController: AbortController;
     readonly onTextDelta: (delta: string) => void;
     readonly onThinkingDelta: (delta: string) => void;
-  }): Promise<void> {
+  }): Promise<TurnCacheTelemetry | undefined> {
     const authProject = params.mainProject ?? params.project;
     const entry = await this.#acquireOrCreateWarmPiSession({
       selectedModelRef: params.selectedModelRef,
@@ -1153,12 +1248,20 @@ export class ConversationService {
     };
     params.abortController.signal.addEventListener("abort", onAbort, { once: true });
 
+    const usageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, count: 0 };
     const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
-      this.#handlePiEvent(params.rec, event, params.onTextDelta, params.onThinkingDelta);
+      this.#handlePiEvent(params.rec, event, params.onTextDelta, params.onThinkingDelta, usageTotals);
     });
 
     try {
       await entry.session.prompt(params.prompt);
+      if (usageTotals.count === 0) return undefined;
+      return buildTurnCacheTelemetry({
+        inputTokens: usageTotals.input,
+        outputTokens: usageTotals.output,
+        cacheReadTokens: usageTotals.cacheRead,
+        cacheWriteTokens: usageTotals.cacheWrite,
+      });
     } finally {
       params.abortController.signal.removeEventListener("abort", onAbort);
       unsubscribe();
@@ -1174,7 +1277,20 @@ export class ConversationService {
     event: AgentSessionEvent,
     onTextDelta: (delta: string) => void,
     onThinkingDelta: (delta: string) => void,
+    usageTotals?: { input: number; output: number; cacheRead: number; cacheWrite: number; count: number },
   ): void {
+    if (event.type === "message_end" && usageTotals) {
+      const msg = (event as unknown as { message?: Record<string, unknown> }).message;
+      const usage = msg?.usage as Record<string, unknown> | undefined;
+      if (usage && typeof usage === "object") {
+        usageTotals.input += Number(usage.input ?? usage.inputTokens ?? 0) || 0;
+        usageTotals.output += Number(usage.output ?? usage.outputTokens ?? 0) || 0;
+        usageTotals.cacheRead += Number(usage.cacheRead ?? usage.cacheReadTokens ?? 0) || 0;
+        usageTotals.cacheWrite += Number(usage.cacheWrite ?? usage.cacheWriteTokens ?? 0) || 0;
+        usageTotals.count += 1;
+      }
+      return;
+    }
     if (event.type === "message_update") {
       const assistantEvt = event.assistantMessageEvent;
       if (assistantEvt.type === "text_delta" && assistantEvt.delta) {
@@ -1312,7 +1428,7 @@ export class ConversationService {
       return null;
     }
 
-    const skillsDir = path.join(this.#repositoryRoot, "resources", "skills");
+    const skillsDir = resolveBundledResourcePath(this.#repositoryRoot, "skills");
     const skillIds = [
       ...(project.engineKind === "web" ? ["web-game"] : ["godot-game"]),
       ...(project.engineKind === "hybrid" ? ["web-game"] : []),
@@ -1333,6 +1449,23 @@ export class ConversationService {
 
     return sections.length > 0 ? sections.join("\n\n") : null;
   }
+}
+
+function buildTurnCacheTelemetry(input: {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+}): TurnCacheTelemetry {
+  const denom = input.cacheReadTokens + input.inputTokens;
+  const cacheHitRate = denom > 0 ? Number((input.cacheReadTokens / denom).toFixed(4)) : 0;
+  return {
+    inputTokens: Math.max(0, Math.round(input.inputTokens)),
+    outputTokens: Math.max(0, Math.round(input.outputTokens)),
+    cacheReadTokens: Math.max(0, Math.round(input.cacheReadTokens)),
+    cacheWriteTokens: Math.max(0, Math.round(input.cacheWriteTokens)),
+    cacheHitRate,
+  };
 }
 
 function sanitizeChildProcessEnv(

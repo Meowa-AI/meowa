@@ -275,3 +275,108 @@ export interface ResourceFencingLease {
   readonly fencingToken: number;
   readonly expiresEpochMs: number;
 }
+
+/** 跨前后端共享的游戏上下文血缘图谱节点与边视图 */
+export type GameGraphNodeKind =
+  | "gdd_doc"
+  | "data_table"
+  | "tuning_config"
+  | "godot_scene"
+  | "godot_script"
+  | "web_module"
+  | "game_asset";
+
+export interface GameContextGraphNodeView {
+  readonly id: string;
+  readonly kind: GameGraphNodeKind;
+  readonly relativePath: string;
+  readonly title: string;
+  readonly metadata: Readonly<Record<string, unknown>>;
+}
+
+export interface GameContextGraphEdgeView {
+  readonly from: string;
+  readonly to: string;
+  readonly relation: string;
+  readonly detail?: string;
+}
+
+export interface GameContextGraphDiagnosticView {
+  readonly severity: "warning" | "error";
+  readonly sourcePath: string;
+  readonly targetPath: string;
+  readonly message: string;
+}
+
+export interface GameContextGraphView {
+  readonly generatedAt?: string;
+  readonly nodes?: readonly GameContextGraphNodeView[];
+  readonly edges?: readonly GameContextGraphEdgeView[];
+  readonly matchedNodes?: readonly GameContextGraphNodeView[];
+  readonly upstreamEdges?: readonly GameContextGraphEdgeView[];
+  readonly downstreamEdges?: readonly GameContextGraphEdgeView[];
+  readonly diagnostics: readonly GameContextGraphDiagnosticView[];
+}
+
+/** 跨前后端共享的项目级自进化技能与安全扫描视图 */
+export interface SkillScanFindingView {
+  readonly ruleId: string;
+  readonly category: string;
+  readonly severity: "caution" | "dangerous";
+  readonly detail: string;
+}
+
+export interface SkillSecurityScanView {
+  readonly scannerVersion: string;
+  readonly contentSha256: string;
+  readonly verdict: "safe" | "caution" | "dangerous";
+  readonly blocked: boolean;
+  readonly findings: readonly SkillScanFindingView[];
+}
+
+export interface LearnedSkillView {
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly origin: "agent" | "user";
+  readonly pinned: boolean;
+  readonly usageCount: number;
+  readonly contentSha256: string;
+  readonly scannerVersion: string;
+  readonly scanVerdict: "safe" | "caution" | "dangerous";
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly lastUsedAt: string | null;
+  readonly archivedAt: string | null;
+}
+
+/** 跨前后端共享的五工种流水线运行视图 */
+export interface PipelineStageView {
+  readonly role: GamePipelineRoleId;
+  readonly status: "completed" | "failed" | "rolled_back" | "circuit_broken";
+  readonly attempts: number;
+  readonly startCommitSeq: number;
+  readonly committedSeq: number;
+  readonly tokensSpent: number;
+  readonly cloudCreditsSpent: number;
+  readonly touchedPaths: readonly string[];
+  readonly handoffPacket?: GameRoleHandoffPacket;
+  readonly error?: string;
+}
+
+export interface PipelineRunView {
+  readonly pipelineRunId: string;
+  readonly projectId: string;
+  readonly conversationId: string;
+  readonly goal: string;
+  readonly status: "running" | "completed" | "failed" | "circuit_broken" | "rolled_back";
+  readonly initialBaseCommitSeq: number;
+  readonly latestCommitSeq: number;
+  readonly totalTokensSpent: number;
+  readonly totalCloudCreditsSpent: number;
+  readonly breakerReason?: string;
+  readonly stages: readonly PipelineStageView[];
+  readonly handoffPackets: readonly GameRoleHandoffPacket[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}

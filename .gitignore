@@ -3,7 +3,9 @@ node_modules/
 dist/
 packages/*/dist/
 release/
-resources/godot/
+release-installer/
+resources/godot/*
+!resources/godot/.gitkeep
 resources/win32-host/*.exe
 .data/
 .runtime/

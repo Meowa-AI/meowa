@@ -66,7 +66,7 @@ import { registerWebPreviewRoutes } from "./web-preview/web-preview-routes.js";
 import { WebPreviewManager } from "./web-preview/web-preview-service.js";
 import { createWebPreviewRegisteredTools } from "./web-preview/web-preview-tools.js";
 import { WorkspaceCheckpointStore } from "./workspace/checkpoints.js";
-import { ProjectRegistry } from "./workspace/projects.js";
+import { ProjectRegistry, WorkspacePathValidationError } from "./workspace/projects.js";
 import { registerTemplateRoutes } from "./workspace/template-routes.js";
 import { StarterTemplateService } from "./workspace/templates.js";
 import { WorkspaceWriteCoordinator } from "./workspace/write-coordinator.js";
@@ -609,11 +609,23 @@ export async function createMeowaDaemonApp(
   fastify.get("/projects", async () => ({ projects: projects.list() }));
 
   fastify.post<{
-    Body: { name?: string; workspacePath?: string; engineKind?: ProjectEngineKind };
-  }>("/projects", async (request) => {
-    const project = await projects.createOrOpenProject(request.body ?? {});
-    const conversation = await conversations.createConversation(project.id);
-    return { project, initialConversation: conversation };
+    Body: {
+      name?: string;
+      workspacePath?: string;
+      engineKind?: ProjectEngineKind;
+      mustExist?: boolean;
+    };
+  }>("/projects", async (request, reply) => {
+    try {
+      const project = await projects.createOrOpenProject(request.body ?? {});
+      const conversation = await conversations.createConversation(project.id);
+      return { project, initialConversation: conversation };
+    } catch (err) {
+      if (err instanceof WorkspacePathValidationError) {
+        return reply.code(400).send({ error: err.message });
+      }
+      throw err;
+    }
   });
 
   fastify.get<{ Params: { projectId: string } }>(

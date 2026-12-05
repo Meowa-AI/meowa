@@ -7,6 +7,7 @@ import { Type } from "typebox";
 import type { ProjectState } from "../../shared/contracts.js";
 import type { ExportTargetKind } from "../../shared/publish-contract.js";
 import type { RegisteredMeowaTool } from "../mcp/mcp-hub.js";
+import { resolveBundledResourcePath } from "../infra/resource-paths.js";
 import type { WorkspaceWriteCoordinator } from "../workspace/write-coordinator.js";
 import type { GameExportPackager } from "./exporter.js";
 
@@ -42,7 +43,11 @@ export function createPublishAndSdkRegisteredTools(
 
           const written: string[] = [];
           if (mode === "godot") {
-            const addonDir = path.join(deps.repositoryRoot, "resources", "godot-addon", "meowa_sdk");
+            const addonDir = resolveBundledResourcePath(
+              deps.repositoryRoot,
+              "godot-addon",
+              "meowa_sdk",
+            );
             const cfg = await readFile(path.join(addonDir, "plugin.cfg"), "utf8");
             const gd = await readFile(path.join(addonDir, "MeowaSDK.gd"), "utf8");
             const res = await deps.coordinator.writeBatchAtomically(project.workspacePath, [

@@ -9,7 +9,7 @@ import type { GameContextGraphService } from "./game-context-graph.js";
 import { runStandardGameHarnessEvalSuite } from "./game-eval-suite.js";
 import type { GameTuningService } from "./game-tuning-service.js";
 import type { GameTurnOrchestrator } from "./game-turn-orchestrator.js";
-import type { RolePipelineOrchestrator } from "./role-pipeline-orchestrator.js";
+import type { RolePipelineOrchestrator, PipelineBudgetSpec } from "./role-pipeline-orchestrator.js";
 import type {
   ProjectSkillCurator,
   SkillDiffApprovalToken,
@@ -65,6 +65,13 @@ export function registerHarnessRoutes(
     if (outcome.status === "conflict") {
       return reply.code(409).send(outcome);
     }
+    deps.getApp().events.publish({
+      type: "workspace.changed",
+      projectId: project.id,
+      reason: "undo",
+      paths: [...outcome.restoredPaths],
+      timestamp: Date.now(),
+    });
     return outcome;
   });
 
@@ -157,6 +164,15 @@ export function registerHarnessRoutes(
     return runStandardGameHarnessEvalSuite(deps.getApp());
   });
 
+  // 查询项目累计多轮对话的 Prompt Cache 命中率遥测指标
+  fastify.get<{ Params: { projectId: string } }>(
+    "/projects/:projectId/harness/cache-metrics",
+    async (request) => {
+      const project = deps.projects.require(request.params.projectId);
+      return deps.getApp().conversations.getProjectCacheMetrics(project.id);
+    },
+  );
+
   // Phase 3：预扫描候选自进化技能 Markdown 并生成哈希绑定审批令牌元数据
   fastify.post<{
     Params: { projectId: string };
@@ -238,6 +254,85 @@ export function registerHarnessRoutes(
     },
   );
 
+  // Phase 3：切换项目自进化技能置顶状态
+  fastify.patch<{
+    Params: { projectId: string; slug: string };
+    Body: { pinned: boolean };
+  }>("/projects/:projectId/harness/skills/:slug", async (request, reply) => {
+    const project = deps.projects.require(request.params.projectId);
+    try {
+      const record = await deps.skillCurator.setSkillPinned(
+        project,
+        request.params.slug,
+        Boolean(request.body?.pinned),
+      );
+      return { record };
+    } catch (err) {
+      return reply.code(409).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // Phase 3：列出当前项目下的全部五工种流水线运行记录
+  fastify.get<{ Params: { projectId: string } }>(
+    "/projects/:projectId/harness/pipelines",
+    async (request) => {
+      const project = deps.projects.require(request.params.projectId);
+      return {
+        pipelines: await deps.rolePipeline.listPipelineRuns(project),
+      };
+    },
+  );
+
+  // Phase 3：启动或断点续跑有界五工种自治流水线
+  fastify.post<{
+    Params: { projectId: string };
+    Body: {
+      conversationId: string;
+      goal: string;
+      rolesToRun?: readonly GamePipelineRoleId[];
+      budget?: Partial<PipelineBudgetSpec>;
+      existingPipelineRunId?: string;
+    };
+  }>("/projects/:projectId/harness/pipelines", async (request, reply) => {
+    const project = deps.projects.require(request.params.projectId);
+    const goal = (request.body?.goal ?? "").trim();
+    if (!goal) {
+      return reply.code(400).send({ error: "Pipeline goal cannot be empty." });
+    }
+    try {
+      const workers = deps.rolePipeline.createDefaultStageWorkers({
+        contextGraph: deps.contextGraph,
+        goal,
+      });
+      const pipeline = await deps.rolePipeline.executePipeline({
+        project,
+        conversationId: request.body.conversationId || "pipeline_ui",
+        goal,
+        rolesToRun: request.body.rolesToRun,
+        budget: request.body.budget,
+        existingPipelineRunId: request.body.existingPipelineRunId,
+        workers,
+      });
+      const touchedAll = pipeline.stages.flatMap((s) => s.touchedPaths);
+      if (touchedAll.length > 0) {
+        deps.getApp().events.publish({
+          type: "workspace.changed",
+          projectId: project.id,
+          reason: "coordinator-write",
+          paths: touchedAll,
+          timestamp: Date.now(),
+        });
+      }
+      return { pipeline };
+    } catch (err) {
+      return reply.code(409).send({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
   // Phase 3：查询五工种流水线运行状态与交接包链
   fastify.get<{ Params: { projectId: string; pipelineRunId: string } }>(
     "/projects/:projectId/harness/pipelines/:pipelineRunId",
@@ -262,6 +357,13 @@ export function registerHarnessRoutes(
         project,
         pipelineRunId: request.params.pipelineRunId,
         rollbackFromRole: request.body.rollbackFromRole,
+      });
+      deps.getApp().events.publish({
+        type: "workspace.changed",
+        projectId: project.id,
+        reason: "undo",
+        paths: [],
+        timestamp: Date.now(),
       });
       return { pipeline: updated };
     } catch (err) {

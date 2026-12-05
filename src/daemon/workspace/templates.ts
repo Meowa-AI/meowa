@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { CanonicalCanvasBoard, GameDataTableDocument } from "../../shared/canvas-contract.js";
+import type { GameTuningDocument } from "../../shared/game-tuning.js";
 import { PROJECT_PATHS } from "../../shared/project-layout.js";
 import type {
   CreateFromTemplateRequest,
@@ -15,6 +16,7 @@ import {
   buildGodotKeepImportFileContent,
   serializeGameTableToCsv,
 } from "../canvas/canvas-service.js";
+import { resolveBundledResourcePath } from "../infra/resource-paths.js";
 import type { ProjectRegistry } from "./projects.js";
 import {
   computeSha256Hex,
@@ -89,8 +91,8 @@ export class StarterTemplateService {
     private readonly projects: ProjectRegistry,
     private readonly coordinator: WorkspaceWriteCoordinator,
   ) {
-    this.#templatesRoot = path.join(repositoryRoot, "resources", "templates");
-    this.#skillsRoot = path.join(repositoryRoot, "resources", "skills");
+    this.#templatesRoot = resolveBundledResourcePath(repositoryRoot, "templates");
+    this.#skillsRoot = resolveBundledResourcePath(repositoryRoot, "skills");
   }
 
   async load(): Promise<void> {
@@ -212,6 +214,28 @@ export class StarterTemplateService {
       batch.push({ relativePath: "AGENTS.md", content: agentsMd });
     }
 
+    // 为起步模板自动预置品类专属实时手感调参表（Godot: data/tuning.json · Web: tuning.json / public/tuning.json），开局即可免重启拖动滑块调优手感
+    const hasTuningAlready = batch.some(
+      (item) =>
+        item.relativePath === "data/tuning.json" ||
+        item.relativePath === "public/tuning.json" ||
+        item.relativePath === "tuning.json",
+    );
+    if (!hasTuningAlready) {
+      const hasPublicDir = batch.some((item) => item.relativePath.startsWith("public/"));
+      const tuningRel =
+        template.engineKind === "web"
+          ? hasPublicDir
+            ? "public/tuning.json"
+            : "tuning.json"
+          : "data/tuning.json";
+      const starterTuning: GameTuningDocument = buildStarterTuningForGenre(template.genre);
+      batch.push({
+        relativePath: tuningRel,
+        content: `${JSON.stringify(starterTuning, null, 2)}\n`,
+      });
+    }
+
     // 构建预绑定了策划案、数值表、UI 与入口卡片的 Canonical 主画布
     const starterBoard: CanonicalCanvasBoard = {
       format: "meowa-canonical-canvas",
@@ -310,4 +334,35 @@ export class StarterTemplateService {
       installedSkills,
     };
   }
+}
+
+function buildStarterTuningForGenre(genre: string): GameTuningDocument {
+  if (genre === "action-platformer") {
+    return {
+      schemaVersion: 1,
+      parameters: [
+        { id: "jump_velocity", label: "Jump Velocity", type: "number", value: 420, min: 180, max: 900, step: 10 },
+        { id: "coyote_ms", label: "Coyote Time (ms)", type: "number", value: 90, min: 0, max: 250, step: 10 },
+        { id: "double_jump", label: "Enable Double Jump", type: "boolean", value: true },
+      ],
+    };
+  }
+  if (genre === "deckbuilder-roguelike") {
+    return {
+      schemaVersion: 1,
+      parameters: [
+        { id: "starting_energy", label: "Turn Energy", type: "number", value: 3, min: 1, max: 8, step: 1 },
+        { id: "hand_size", label: "Draw Count", type: "number", value: 5, min: 3, max: 10, step: 1 },
+        { id: "show_enemy_intent", label: "Show Enemy Intent", type: "boolean", value: true },
+      ],
+    };
+  }
+  return {
+    schemaVersion: 1,
+    parameters: [
+      { id: "player_speed", label: "Player Speed", type: "number", value: 240, min: 80, max: 600, step: 10 },
+      { id: "spawn_rate", label: "Enemy Spawn Rate", type: "number", value: 1.5, min: 0.2, max: 8, step: 0.1 },
+      { id: "screen_shake", label: "Screen Shake", type: "boolean", value: true },
+    ],
+  };
 }

@@ -24,6 +24,8 @@ extraResources:
       - "*.exe"
   - from: resources/godot-addon
     to: godot-addon
+  - from: resources/harness
+    to: harness
   - from: resources/godot
     to: godot
   - from: resources/skills
@@ -35,9 +37,8 @@ extraResources:
   - from: NOTICE
     to: NOTICE
 
-asar: true
-asarUnpack:
-  - "dist/daemon/**/*"
+# 关闭 asar 虚拟归档以保证 ELECTRON_RUN_AS_NODE=1 子进程、ESM 动态解析、SQLite Worker 线程与 stdio-http-relay 100% 原生磁盘路径可达
+asar: false
 
 win:
   target:

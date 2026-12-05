@@ -15,6 +15,14 @@ import {
 } from "../../shared/project-layout.js";
 import { assertRealPathInsideWorkspace } from "./write-coordinator.js";
 
+/** 导入外部工程路径校验失败错误（由路由层映射为 HTTP 400） */
+export class WorkspacePathValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkspacePathValidationError";
+  }
+}
+
 interface StoredProjectsRegistry {
   readonly version: 1;
   readonly projects: readonly ProjectState[];
@@ -85,14 +93,27 @@ export class ProjectRegistry {
     readonly engineKind?: ProjectEngineKind;
     readonly origin?: ProjectOrigin;
     readonly templateId?: string;
+    readonly mustExist?: boolean;
   }): Promise<ProjectState> {
     const id = randomUUID();
-    const isFreshManagedWorkspace = !input.workspacePath;
-    const targetWorkspace = input.workspacePath
-      ? path.resolve(input.workspacePath)
+    const trimmedWorkspacePath = input.workspacePath?.trim();
+    const isFreshManagedWorkspace = !trimmedWorkspacePath;
+    if (input.mustExist && !trimmedWorkspacePath) {
+      throw new WorkspacePathValidationError("导入已有工程时必须提供有效的本地目录路径");
+    }
+    const targetWorkspace = trimmedWorkspacePath
+      ? path.resolve(trimmedWorkspacePath)
       : path.join(this.#defaultWorkspacesDir, id);
 
-    await mkdir(targetWorkspace, { recursive: true });
+    if (input.mustExist) {
+      // 导入已有工程时严格校验目标路径必须为已存在的文件夹，避免拼写错误静默新建空目录
+      const targetStat = await stat(targetWorkspace).catch(() => null);
+      if (!targetStat || !targetStat.isDirectory()) {
+        throw new WorkspacePathValidationError(`指定的本地工程目录不存在或不是文件夹: ${targetWorkspace}`);
+      }
+    } else {
+      await mkdir(targetWorkspace, { recursive: true });
+    }
     const realWorkspace = await realpath(targetWorkspace);
 
     // 若该目录已注册过，直接返回已有项目记录
@@ -103,11 +124,13 @@ export class ProjectRegistry {
       return existing;
     }
 
-    const existingEntries = input.workspacePath
+    const existingEntries = trimmedWorkspacePath
       ? await readdir(realWorkspace).catch(() => [] as string[])
       : [];
     const isEffectivelyFreshEmptyDir =
-      !input.origin && (isFreshManagedWorkspace || existingEntries.length === 0);
+      !input.origin &&
+      !input.mustExist &&
+      (isFreshManagedWorkspace || existingEntries.length === 0);
     const origin: ProjectOrigin =
       input.origin ?? (isEffectivelyFreshEmptyDir ? "created" : "opened");
     // 仅本机新建的受信任工作区在注册时直接写入 .meowa 辅助目录；外部打开的未信任目录保持零写盘只读，直至用户显式信任或保存

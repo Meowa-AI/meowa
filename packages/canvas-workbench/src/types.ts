@@ -268,6 +268,18 @@ export interface CanvasWorkbenchCopy {
   readonly cloudImportEmpty: string;
   readonly cloudImportAction: string;
   readonly readOnlyFallbackNotice: string;
+  readonly uiTextLabel: string;
+  readonly uiValueLabel: string;
+  readonly uiColorLabel: string;
+  readonly mapWaterLabel: string;
+  readonly mapGrassLabel: string;
+  readonly mapPathLabel: string;
+  readonly mapWallLabel: string;
+  readonly mapFillModeLabel: string;
+  readonly advMotionTagLabel: string;
+  readonly advTargetFpsLabel: string;
+  readonly advOutpaintMarginLabel: string;
+  readonly advWorkflowDagLabel: string;
 }
 
 export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
@@ -324,6 +336,18 @@ export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
   cloudImportEmpty: "当前云账号下暂无云端画布项目，或尚未登录云账号。",
   cloudImportAction: "导入到本地工作区",
   readOnlyFallbackNotice: "受保护节点（只读透传）",
+  uiTextLabel: "显示文本",
+  uiValueLabel: "当前进度值",
+  uiColorLabel: "底板色值",
+  mapWaterLabel: "水域",
+  mapGrassLabel: "草地",
+  mapPathLabel: "道路",
+  mapWallLabel: "石墙",
+  mapFillModeLabel: "油漆桶区域填充",
+  advMotionTagLabel: "关键帧 / 局部区域运动描述",
+  advTargetFpsLabel: "目标帧率 (FPS)",
+  advOutpaintMarginLabel: "智能扩图外延边距 (px)",
+  advWorkflowDagLabel: "V2 异步资产管线 DAG 节点序列",
 };
 
 export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
@@ -380,4 +404,16 @@ export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
   cloudImportEmpty: "No cloud canvas projects found or cloud account is signed out.",
   cloudImportAction: "Import into Workspace",
   readOnlyFallbackNotice: "Protected Canonical Node (Read-only)",
+  uiTextLabel: "Display Text",
+  uiValueLabel: "Progress Value",
+  uiColorLabel: "Panel Color",
+  mapWaterLabel: "Water",
+  mapGrassLabel: "Grass",
+  mapPathLabel: "Path",
+  mapWallLabel: "Wall",
+  mapFillModeLabel: "Flood Fill Tool",
+  advMotionTagLabel: "Keyframe / Region Motion Tag",
+  advTargetFpsLabel: "Target FPS",
+  advOutpaintMarginLabel: "Outpaint Margin (px)",
+  advWorkflowDagLabel: "V2 Async Pipeline DAG Steps",
 };

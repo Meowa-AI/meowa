@@ -12,7 +12,7 @@
   ],
   "scripts": {
     "build": "bun run build:host && bun run build:renderer",
-    "build:host": "node scripts/build-win32-host.mjs && bun --bun node_modules/typescript/bin/tsc -p packages/godot-exporters/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p packages/game-sdk/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json",
+    "build:host": "node scripts/build-win32-host.mjs && bun --bun node_modules/typescript/bin/tsc -p packages/godot-exporters/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p packages/game-sdk/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json && bun build src/desktop/preload.cts --outfile dist/desktop/preload.cjs --format cjs --target node --external electron",
     "build:renderer": "bun --bun node_modules/vite/bin/vite.js build",
     "ensure:godot": "node scripts/ensure-bundled-godot.mjs",
     "dev": "bun --bun node_modules/concurrently/dist/bin/index.js --kill-others --names daemon,renderer --prefix-colors cyan,green \"bun run dev:daemon\" \"bun run dev:renderer\"",
@@ -21,6 +21,7 @@
     "dev:desktop": "bun run build:host && bun --bun node_modules/concurrently/dist/bin/index.js --kill-others --names renderer,desktop --prefix-colors green,cyan \"bun run dev:renderer\" \"bun --bun node_modules/electron/cli.js .\"",
     "start": "node dist/daemon/server.js",
     "start:desktop": "bun run build && bun --bun node_modules/electron/cli.js . --built-renderer",
+    "pack:dir": "bun run build && bun --bun node_modules/electron-builder/cli.js --dir",
     "typecheck": "bun --bun node_modules/typescript/bin/tsc --noEmit",
     "check:brand": "node scripts/check-brand-clean.mjs",
     "test": "bun --bun node_modules/vitest/vitest.mjs run"

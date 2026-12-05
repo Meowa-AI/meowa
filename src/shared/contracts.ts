@@ -102,12 +102,24 @@ export interface TurnFileChangeSummary {
   readonly deletions: number;
 }
 
-/** 挂载在每轮用户/助手回合上的 Checkpoint 快照记录 */
+/** 挂载在每轮用户/助手回合上的 Checkpoint 快照与全局单调修订记录 */
 export interface TurnCheckpointInfo {
   readonly beforeCommitId: string;
   readonly afterCommitId: string;
   readonly undone: boolean;
   readonly files: readonly TurnFileChangeSummary[];
+  /** 对应 Phase 1 权威单调递增修订号（存在时前端优先走四步可恢复 /harness/undo） */
+  readonly projectCommitSeq?: number;
+}
+
+/** 单轮大模型调用的 Token 与 Prompt Cache 命中遥测指标 */
+export interface TurnCacheTelemetry {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  /** 缓存命中率：cacheReadTokens / (cacheReadTokens + inputTokens)，范围 [0, 1] */
+  readonly cacheHitRate: number;
 }
 
 /** 对话线程中的单条可渲染时间线项 */
@@ -129,6 +141,7 @@ export type ThreadItem =
       readonly errorMessage?: string;
       readonly timestamp: number;
       readonly checkpoint?: TurnCheckpointInfo;
+      readonly usageTelemetry?: TurnCacheTelemetry;
     }
   | {
       readonly id: string;

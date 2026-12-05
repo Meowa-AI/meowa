@@ -58,6 +58,13 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const dragStateRef = useRef<{
+    id: string;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -163,8 +170,9 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
             style={{ borderColor: "var(--ui-border)", backgroundColor: "var(--ui-bg-muted)" }}
           >
             <div className="grid grid-cols-2 gap-1">
-              {(["panel", "label", "button", "progress-bar"] as readonly MeowaUiWidgetKind[]).map(
-                (kind) => (
+              {(
+                ["panel", "label", "button", "progress-bar", "texture-rect"] as readonly MeowaUiWidgetKind[]
+              ).map((kind) => (
                   <button
                     key={kind}
                     type="button"
@@ -236,7 +244,27 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
             style={{ backgroundColor: "var(--ui-bg-app)" }}
           >
             <div
-              className="relative overflow-hidden rounded border shadow-xl"
+              onPointerMove={(e) => {
+                const drag = dragStateRef.current;
+                if (!drag) return;
+                const dx = e.clientX - drag.startClientX;
+                const dy = e.clientY - drag.startClientY;
+                const snappedX = Math.max(0, Math.min(620, Math.round((drag.origX + dx) / 4) * 4));
+                const snappedY = Math.max(0, Math.min(340, Math.round((drag.origY + dy) / 4) * 4));
+                setWidgets((prev) =>
+                  prev.map((item) =>
+                    item.id === drag.id ? { ...item, x: snappedX, y: snappedY } : item,
+                  ),
+                );
+                setDirty(true);
+              }}
+              onPointerUp={() => {
+                dragStateRef.current = null;
+              }}
+              onPointerLeave={() => {
+                dragStateRef.current = null;
+              }}
+              className="relative select-none overflow-hidden rounded border shadow-xl"
               style={{
                 width: "640px",
                 height: "360px",
@@ -247,7 +275,17 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
               {widgets.map((w) => (
                 <div
                   key={w.id}
-                  onClick={() => setSelectedId(w.id)}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setSelectedId(w.id);
+                    dragStateRef.current = {
+                      id: w.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      origX: w.x,
+                      origY: w.y,
+                    };
+                  }}
                   style={{
                     position: "absolute",
                     left: `${w.x}px`,
@@ -261,15 +299,19 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
                           ? "#3b5dc9"
                           : w.kind === "progress-bar"
                             ? "#257179"
-                            : "transparent",
+                            : w.kind === "texture-rect"
+                              ? "#41a6f6"
+                              : "transparent",
                     borderRadius: `${w.cornerRadius ?? 4}px`,
                     outline: w.id === selectedId ? "2px solid #ffcd75" : "none",
                   }}
-                  className="flex cursor-pointer items-center justify-center text-xs font-semibold text-white"
+                  className="flex cursor-move items-center justify-center text-xs font-semibold text-white"
                 >
                   {w.kind === "progress-bar"
                     ? `${w.value ?? 75}/${w.maxValue ?? 100}`
-                    : w.text ?? ""}
+                    : w.kind === "texture-rect"
+                      ? "[TEX]"
+                      : w.text ?? ""}
                 </div>
               ))}
             </div>
@@ -304,7 +346,7 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
               ))}
               {selected.kind === "label" || selected.kind === "button" ? (
                 <label className="space-y-1">
-                  <span>Text</span>
+                  <span>{copy.uiTextLabel}</span>
                   <input
                     type="text"
                     value={selected.text ?? ""}
@@ -320,6 +362,44 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
                     style={{
                       backgroundColor: "var(--ui-bg-surface)",
                       borderColor: "var(--ui-border)",
+                    }}
+                  />
+                </label>
+              ) : null}
+              {selected.kind === "progress-bar" ? (
+                <label className="space-y-1">
+                  <span>
+                    {copy.uiValueLabel}: {selected.value ?? 75}
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={selected.maxValue ?? 100}
+                    value={selected.value ?? 75}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      setWidgets((prev) =>
+                        prev.map((w) => (w.id === selected.id ? { ...w, value: val } : w)),
+                      );
+                      setDirty(true);
+                    }}
+                    className="w-full"
+                  />
+                </label>
+              ) : null}
+              {selected.kind === "panel" ? (
+                <label className="flex items-center justify-between">
+                  <span>{copy.uiColorLabel}</span>
+                  <input
+                    type="color"
+                    value={selected.bgColorHex ?? "#1e2436"}
+                    onChange={(e) => {
+                      setWidgets((prev) =>
+                        prev.map((w) =>
+                          w.id === selected.id ? { ...w, bgColorHex: e.target.value } : w,
+                        ),
+                      );
+                      setDirty(true);
                     }}
                   />
                 </label>
@@ -363,7 +443,65 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
     return g;
   });
   const [brushTerrain, setBrushTerrain] = useState<number>(2);
+  const [fillMode, setFillMode] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const mapDraftId = useId();
+  const isPaintingRef = useRef(false);
+
+  useEffect(() => {
+    void adapter.setDraftStatus(mapDraftId, dirty, {
+      kind: "workshop-draft",
+      targetPath: `.meowa/sources/${assetId}/manifest.json`,
+      description: `Unsaved Tilemap draft: ${assetId}`,
+    });
+    return () => {
+      void adapter.setDraftStatus(mapDraftId, false);
+    };
+  }, [adapter, assetId, dirty, mapDraftId]);
+
+  const applyMapStroke = useCallback(
+    (tx: number, ty: number) => {
+      if (tx < 0 || ty < 0 || tx >= cols || ty >= rows) return;
+      setGrid((prev) => {
+        const next = new Uint8Array(prev);
+        const startIdx = ty * cols + tx;
+        const targetOld = next[startIdx]!;
+        if (targetOld === brushTerrain) return prev;
+
+        if (!fillMode) {
+          next[startIdx] = brushTerrain;
+          return next;
+        }
+
+        // BFS 4 连通油漆桶填充
+        const queue: number[] = [startIdx];
+        next[startIdx] = brushTerrain;
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          const cx = cur % cols;
+          const cy = Math.floor(cur / cols);
+          const neighbors: Array<[number, number]> = [
+            [cx - 1, cy],
+            [cx + 1, cy],
+            [cx, cy - 1],
+            [cx, cy + 1],
+          ];
+          for (const [nx, ny] of neighbors) {
+            if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+            const nIdx = ny * cols + nx;
+            if (next[nIdx] === targetOld) {
+              next[nIdx] = brushTerrain;
+              queue.push(nIdx);
+            }
+          }
+        }
+        return next;
+      });
+      setDirty(true);
+    },
+    [brushTerrain, cols, fillMode, rows],
+  );
 
   const buildMapRgba = useCallback((): Uint8Array => {
     const w = cols * tilePx;
@@ -476,13 +614,13 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
         </header>
 
         <div className="flex flex-col items-center gap-4 p-5 text-xs">
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {(
               [
-                [0, "Water"],
-                [1, "Grass"],
-                [2, "Path"],
-                [3, "Wall"],
+                [0, copy.mapWaterLabel],
+                [1, copy.mapGrassLabel],
+                [2, copy.mapPathLabel],
+                [3, copy.mapWallLabel],
               ] as const
             ).map(([tId, label]) => (
               <button
@@ -501,20 +639,40 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
                 {label}
               </button>
             ))}
+
+            <label className="ml-2 inline-flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={fillMode}
+                onChange={(e) => setFillMode(e.target.checked)}
+              />
+              <span>{copy.mapFillModeLabel}</span>
+            </label>
           </div>
 
           <canvas
             ref={canvasRef}
             width={cols * tilePx}
             height={rows * tilePx}
-            onClick={(e) => {
+            onPointerDown={(e) => {
+              isPaintingRef.current = true;
               const rect = e.currentTarget.getBoundingClientRect();
               const tx = Math.floor(((e.clientX - rect.left) / rect.width) * cols);
               const ty = Math.floor(((e.clientY - rect.top) / rect.height) * rows);
-              if (tx < 0 || ty < 0 || tx >= cols || ty >= rows) return;
-              const next = new Uint8Array(grid);
-              next[ty * cols + tx] = brushTerrain;
-              setGrid(next);
+              applyMapStroke(tx, ty);
+            }}
+            onPointerMove={(e) => {
+              if (!isPaintingRef.current || fillMode) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const tx = Math.floor(((e.clientX - rect.left) / rect.width) * cols);
+              const ty = Math.floor(((e.clientY - rect.top) / rect.height) * rows);
+              applyMapStroke(tx, ty);
+            }}
+            onPointerUp={() => {
+              isPaintingRef.current = false;
+            }}
+            onPointerLeave={() => {
+              isPaintingRef.current = false;
             }}
             className="cursor-crosshair border shadow-lg"
             style={{

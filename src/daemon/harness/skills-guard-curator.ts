@@ -453,4 +453,29 @@ export class ProjectSkillCurator {
     await this.#writeRegistry(project, skills);
     return restored;
   }
+
+  /** 切换项目自进化技能的置顶保护标记（置顶技能永久豁免自动归档淘汰） */
+  async setSkillPinned(
+    project: ProjectState,
+    slug: string,
+    pinned: boolean,
+  ): Promise<LearnedSkillRecord> {
+    if (!isProjectTrustedToRun(project)) {
+      throw new Error("UNTRUSTED_PROJECT_SKILL_CURATION_DISABLED");
+    }
+    const cleanSlug = slug.trim().toLowerCase();
+    const skills = await this.#readRegistry(project);
+    const idx = skills.findIndex((s) => s.slug === cleanSlug);
+    if (idx < 0) {
+      throw new Error(`Learned skill "${cleanSlug}" not found.`);
+    }
+    const updated: LearnedSkillRecord = {
+      ...skills[idx]!,
+      pinned,
+      updatedAt: new Date().toISOString(),
+    };
+    skills[idx] = updated;
+    await this.#writeRegistry(project, skills);
+    return updated;
+  }
 }

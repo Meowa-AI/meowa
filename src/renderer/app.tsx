@@ -37,8 +37,9 @@ import { CommunityShowcaseView } from "./components/CommunityShowcaseView.js";
 import { ExportPublishModal } from "./components/ExportPublishModal.js";
 import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
 import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
+import { TrustGateModal } from "./components/TrustGateModal.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
-import { WorkbenchPanel } from "./components/WorkbenchPanel.js";
+import { WorkbenchPanel, type WorkbenchTabId } from "./components/WorkbenchPanel.js";
 import { useStudioPreferences } from "./i18n.js";
 
 type GlobalNavSection = "projects" | "templates" | "community";
@@ -49,6 +50,19 @@ export function StudioApp(): React.ReactElement {
   const [navSection, setNavSection] = useState<GlobalNavSection>("projects");
   const [providersOpen, setProvidersOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
+  const [trustModalOpen, setTrustModalOpen] = useState(false);
+
+  // 解析是否处于独立副屏弹出窗口模式 (?popoutProject=<id>&tab=<tab>)
+  const popoutParams = useRef<{ projectId: string | null; tab: WorkbenchTabId }>({
+    projectId:
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search).get("popoutProject")
+        : null,
+    tab:
+      (typeof window !== "undefined"
+        ? (new URLSearchParams(window.location.search).get("tab") as WorkbenchTabId | null)
+        : null) ?? "canvas",
+  });
 
   const [providers, setProviders] = useState<readonly ModelProviderSummary[]>([]);
   const [models, setModels] = useState<readonly AgentModelSummary[]>([]);
@@ -57,6 +71,9 @@ export function StudioApp(): React.ReactElement {
   const [projects, setProjects] = useState<readonly ProjectState[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectState | null>(null);
   const [newProjectName, setNewProjectName] = useState("");
+  const [importPanelOpen, setImportPanelOpen] = useState(false);
+  const [importWorkspacePath, setImportWorkspacePath] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
 
   const [conversations, setConversations] = useState<readonly ConversationSummary[]>([]);
   const [activeConversation, setActiveConversation] = useState<ConversationDetail | null>(null);
@@ -97,6 +114,12 @@ export function StudioApp(): React.ReactElement {
   const refreshProjects = useCallback(async () => {
     const res = await studioApi.listProjects();
     setProjects(res.projects);
+    if (popoutParams.current.projectId) {
+      const target = res.projects.find((p) => p.id === popoutParams.current.projectId);
+      if (target) {
+        setActiveProject(target);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -183,12 +206,43 @@ export function StudioApp(): React.ReactElement {
     setActiveConversation(res.initialConversation);
   };
 
+  // 按指定本地绝对路径导入已有工程目录（桌面端原生选目录与浏览器手动路径输入共用）
+  const importExistingWorkspacePath = async (rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      setImportError(dict.home.importPathEmptyError);
+      return;
+    }
+    setImportError(null);
+    try {
+      const res = await studioApi.createProject({
+        workspacePath: trimmed,
+        mustExist: true,
+      });
+      setImportWorkspacePath("");
+      setImportPanelOpen(false);
+      await refreshProjects();
+      await openProjectWorkspace(res.project);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : dict.home.importFailedFallback);
+    }
+  };
+
   const handleOpenLocalFolder = async () => {
-    const pickedPath = await window.meowaDesktop?.pickDirectory();
-    if (!pickedPath) return;
-    const res = await studioApi.createProject({ workspacePath: pickedPath });
-    await refreshProjects();
-    await openProjectWorkspace(res.project);
+    setImportError(null);
+    if (window.meowaDesktop) {
+      const pickedPath = await window.meowaDesktop.pickDirectory();
+      if (!pickedPath) return;
+      await importExistingWorkspacePath(pickedPath);
+      return;
+    }
+    // 浏览器开发调试模式（无 Electron 宿主桥）下展开手动路径导入栏
+    setImportPanelOpen((prev) => !prev);
+  };
+
+  const handleSubmitImportPath = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await importExistingWorkspacePath(importWorkspacePath);
   };
 
   const handleNewConversation = async () => {
@@ -227,6 +281,44 @@ export function StudioApp(): React.ReactElement {
 
   const handleRequestUndo = async (checkpoint: TurnCheckpointInfo, forceOverwrite = false) => {
     if (!activeProject || !activeConversation) return;
+
+    // 优先走 Phase 1 权威单调 projectCommitSeq 四步可恢复 Undo Saga
+    if (checkpoint.projectCommitSeq !== undefined) {
+      const res = await studioApi.undoHarnessRevision(activeProject.id, {
+        conversationId: activeConversation.id,
+        targetUndoCommitSeq: checkpoint.projectCommitSeq,
+        cascadeAllSuccessors: forceOverwrite,
+      });
+
+      if (res.status === "conflict") {
+        const mappedHazards: UndoDirtyHazard[] =
+          res.blockingSuccessors && res.blockingSuccessors.length > 0
+            ? res.blockingSuccessors.map((s) => ({
+                source: "disk-conflict" as const,
+                targetPath: `revision #${String(s.commitSeq)} (${s.sourceKind})`,
+                description: res.reason,
+              }))
+            : [
+                {
+                  source:
+                    res.code === "EXTERNAL_EDITOR_UNBRIDGED"
+                      ? ("external-godot-scene" as const)
+                      : ("workshop-draft" as const),
+                  targetPath: res.code,
+                  description: res.reason,
+                },
+              ];
+        setPendingUndo({ checkpoint, hazards: mappedHazards });
+        return;
+      }
+
+      setPendingUndo(null);
+      const detail = await studioApi.getConversation(activeProject.id, activeConversation.id);
+      setActiveConversation(detail.conversation);
+      setWorkspaceRevision((r) => r + 1);
+      return;
+    }
+
     const res = await studioApi.undoTurn(activeProject.id, activeConversation.id, {
       beforeCommitId: checkpoint.beforeCommitId,
       afterCommitId: checkpoint.afterCommitId,
@@ -249,6 +341,22 @@ export function StudioApp(): React.ReactElement {
     const next = order[(order.indexOf(theme) + 1) % order.length] ?? "dark";
     setTheme(next);
   };
+
+  if (popoutParams.current.projectId && activeProject) {
+    return (
+      <div className="h-screen w-screen overflow-hidden">
+        <WorkbenchPanel
+          project={activeProject}
+          workspaceRevision={workspaceRevision}
+          maximized={true}
+          isPopout={true}
+          initialTab={popoutParams.current.tab}
+          onToggleMaximize={() => {}}
+          onWorkspaceChanged={() => setWorkspaceRevision((r) => r + 1)}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen w-screen overflow-hidden">
@@ -375,22 +483,69 @@ export function StudioApp(): React.ReactElement {
                   <FolderPlus className="h-4 w-4" />
                   <span>{dict.home.createButton}</span>
                 </button>
-                {window.meowaDesktop ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenLocalFolder()}
-                    className="inline-flex items-center gap-1.5 rounded-md border px-4 py-2 text-sm font-medium"
+                <button
+                  type="button"
+                  onClick={() => void handleOpenLocalFolder()}
+                  className="inline-flex items-center gap-1.5 rounded-md border px-4 py-2 text-sm font-medium"
+                  style={{
+                    backgroundColor: "var(--ui-bg-surface)",
+                    borderColor: "var(--ui-border-strong)",
+                    color: "var(--ui-text-primary)",
+                  }}
+                >
+                  <FolderOpen className="h-4 w-4" />
+                  <span>{dict.nav.openFolder}</span>
+                </button>
+              </form>
+
+              {importPanelOpen ? (
+                <form
+                  onSubmit={(e) => void handleSubmitImportPath(e)}
+                  className="flex flex-wrap gap-2.5"
+                >
+                  <input
+                    type="text"
+                    value={importWorkspacePath}
+                    onChange={(e) => {
+                      setImportWorkspacePath(e.target.value);
+                      if (importError) setImportError(null);
+                    }}
+                    placeholder={dict.home.importPathPlaceholder}
+                    className="min-w-[260px] flex-1 rounded-md border px-3.5 py-2 font-mono text-sm outline-none"
                     style={{
                       backgroundColor: "var(--ui-bg-surface)",
                       borderColor: "var(--ui-border-strong)",
                       color: "var(--ui-text-primary)",
                     }}
+                    autoFocus
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 rounded-md border px-4 py-2 text-sm font-medium"
+                    style={{
+                      backgroundColor: "var(--ui-bg-elevated)",
+                      borderColor: "var(--ui-border-strong)",
+                      color: "var(--ui-text-primary)",
+                    }}
                   >
                     <FolderOpen className="h-4 w-4" />
-                    <span>{dict.nav.openFolder}</span>
+                    <span>{dict.home.importButton}</span>
                   </button>
-                ) : null}
-              </form>
+                </form>
+              ) : null}
+
+              {importError ? (
+                <div
+                  className="rounded-md border px-3.5 py-2 text-xs"
+                  style={{
+                    backgroundColor: "var(--ui-bg-surface)",
+                    borderColor: "var(--ui-danger)",
+                    color: "var(--ui-danger)",
+                  }}
+                >
+                  {importError}
+                </div>
+              ) : null}
 
               <section className="space-y-3">
                 <h2 className="text-sm font-semibold" style={{ color: "var(--ui-text-secondary)" }}>
@@ -555,12 +710,7 @@ export function StudioApp(): React.ReactElement {
                 {!isProjectTrustedToRun(activeProject) ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      void studioApi.trustProject(activeProject.id).then((res) => {
-                        setActiveProject(res.project);
-                        void refreshProjects();
-                      });
-                    }}
+                    onClick={() => setTrustModalOpen(true)}
                     className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium"
                     style={{
                       borderColor: "var(--ui-warning)",
@@ -568,7 +718,7 @@ export function StudioApp(): React.ReactElement {
                     }}
                   >
                     <ShieldAlert className="h-3 w-3" />
-                    <span>{dict.preview.trustAndRunBtn}</span>
+                    <span>{dict.trustGate.reviewAndTrustBtn}</span>
                   </button>
                 ) : null}
 
@@ -593,6 +743,27 @@ export function StudioApp(): React.ReactElement {
                 ) : null}
               </div>
             </header>
+
+            {!isProjectTrustedToRun(activeProject) ? (
+              <div
+                className="flex items-center justify-between gap-2 border-b px-3.5 py-2 text-[11px]"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-warning)",
+                  color: "var(--ui-warning)",
+                }}
+              >
+                <span className="leading-snug">{dict.trustGate.bannerWarning}</span>
+                <button
+                  type="button"
+                  onClick={() => setTrustModalOpen(true)}
+                  className="shrink-0 rounded border px-2.5 py-1 font-medium"
+                  style={{ borderColor: "var(--ui-warning)" }}
+                >
+                  {dict.trustGate.reviewAndTrustBtn}
+                </button>
+              </div>
+            ) : null}
 
             <div className="flex-1 space-y-3 overflow-y-auto p-4">
               {!activeConversation || activeConversation.items.length === 0 ? (
@@ -672,6 +843,26 @@ export function StudioApp(): React.ReactElement {
                           }}
                         >
                           {item.errorMessage}
+                        </div>
+                      ) : null}
+
+                      {item.usageTelemetry ? (
+                        <div
+                          className="inline-flex items-center gap-2 rounded px-2 py-0.5 font-mono text-[10px]"
+                          style={{
+                            backgroundColor: "var(--ui-bg-muted)",
+                            color: "var(--ui-text-secondary)",
+                          }}
+                        >
+                          <span>
+                            {dict.chat.cacheHitBadge}:{" "}
+                            {Math.round(item.usageTelemetry.cacheHitRate * 100)}%
+                          </span>
+                          <span>
+                            (in:{item.usageTelemetry.inputTokens} · cached:
+                            {item.usageTelemetry.cacheReadTokens} · out:
+                            {item.usageTelemetry.outputTokens})
+                          </span>
                         </div>
                       ) : null}
 
@@ -830,9 +1021,18 @@ export function StudioApp(): React.ReactElement {
           <div className="flex-1 overflow-hidden">
             <WorkbenchPanel
               project={activeProject}
+              activeConversationId={activeConversation?.id ?? ""}
               workspaceRevision={workspaceRevision}
               maximized={workbenchMaximized}
               onToggleMaximize={() => setWorkbenchMaximized((v) => !v)}
+              onWorkspaceChanged={() => {
+                setWorkspaceRevision((r) => r + 1);
+                if (activeConversation) {
+                  void studioApi
+                    .getConversation(activeProject.id, activeConversation.id)
+                    .then((res) => setActiveConversation(res.conversation));
+                }
+              }}
               onInsertChatMention={(token) => {
                 setPromptInput((prev) =>
                   prev.trim().length > 0 ? `${prev.trimEnd()} ${token} ` : `${token} `,
@@ -860,6 +1060,19 @@ export function StudioApp(): React.ReactElement {
           open={publishOpen}
           project={activeProject}
           onClose={() => setPublishOpen(false)}
+        />
+      ) : null}
+
+      {/* 外部 / Remix 工程执行安全审查弹窗 */}
+      {activeProject ? (
+        <TrustGateModal
+          open={trustModalOpen}
+          project={activeProject}
+          onClose={() => setTrustModalOpen(false)}
+          onTrusted={(updated) => {
+            setActiveProject(updated);
+            void refreshProjects();
+          }}
         />
       ) : null}
 

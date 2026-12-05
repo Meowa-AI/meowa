@@ -1,6 +1,8 @@
 // 本地守护进程监督器：使用 Electron 内置 Node 运行时启动 Daemon，并通过一次性 stdin 传递高熵随机令牌
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { signalProcessTree } from "../daemon/process-lifecycle.js";
 import type {
   DaemonOffscreenPlaytestIpcRequest,
@@ -70,12 +72,17 @@ export class DaemonSupervisor {
       token,
     });
 
+    const electronRes = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+    const packagedResourcesDir =
+      electronRes && existsSync(path.join(electronRes, "skills")) ? electronRes : undefined;
+
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       // 强制让 Electron 可执行文件退化为标准 Node.js 运行时，不依赖用户本机安装 Node 或 Bun
       ELECTRON_RUN_AS_NODE: "1",
       // 开启子进程 PID 上报以便守护进程异常退出时由主进程兜底回收全树残留孙进程
       MEOWA_PROJECT_PROCESS_IPC: "1",
+      ...(packagedResourcesDir ? { MEOWA_RESOURCES_DIR: packagedResourcesDir } : {}),
       // 显式声明父进程已挂载 safeStorage 凭据代理 IPC 通道（避免与 Vitest 等测试池的内部 process.send 冲突）
       ...(this.options.vault ? { MEOWA_VAULT_IPC: "1" } : {}),
       ...(this.options.offscreenPlaytestRunner ? { MEOWA_OFFSCREEN_WEB_IPC: "1" } : {}),

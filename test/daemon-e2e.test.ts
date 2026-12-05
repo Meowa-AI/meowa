@@ -1,5 +1,5 @@
 // 守护进程端到端集成测试：验证鉴权拦截、自定义 BYOK 网关注册、项目初始化（.meowa/.gdignore）与文件树读取
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -88,5 +88,29 @@ describe("Meowa Local Fastify Daemon E2E", () => {
       { headers: authHeaders },
     );
     expect(treeRes.status).toBe(200);
+
+    // 5. 导入已有工程校验：不存在的目录返回 400 且不会误建文件夹；已存在目录按未信任外部工程导入
+    const missingDir = path.join(dataDir, "does-not-exist-game");
+    const missingImportRes = await fetch(`${baseUrl}/projects`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ workspacePath: missingDir, mustExist: true }),
+    });
+    expect(missingImportRes.status).toBe(400);
+    expect(await stat(missingDir).catch(() => null)).toBeNull();
+
+    const existingDir = path.join(dataDir, "existing-external-game");
+    await mkdir(existingDir, { recursive: true });
+    const importRes = await fetch(`${baseUrl}/projects`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ workspacePath: existingDir, mustExist: true }),
+    });
+    expect(importRes.status).toBe(200);
+    const importedPayload = (await importRes.json()) as {
+      project: { id: string; origin: string; trustedAt?: string };
+    };
+    expect(importedPayload.project.origin).toBe("opened");
+    expect(importedPayload.project.trustedAt).toBeUndefined();
   });
 });

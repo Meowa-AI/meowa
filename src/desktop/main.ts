@@ -29,17 +29,23 @@ const useBuiltRenderer = app.isPackaged || process.argv.includes("--built-render
 const devRendererOrigin = `http://127.0.0.1:${DEFAULT_RENDERER_PORT}`;
 
 let mainWindow: BrowserWindow | null = null;
+const trustedStudioChildWindows = new Set<BrowserWindow>();
 let supervisor: DaemonSupervisor | null = null;
 let vault: DesktopSafeCredentialVault | null = null;
 let godotWindowHost: GodotNativeWindowHost | null = null;
 let gameKeyboardLocked = false;
 
-/** 严格校验 IPC 消息发送方必须为主窗口的顶层主 Frame，拒绝任何内嵌子 Frame 调用特权接口 */
+/** 严格校验 IPC 消息发送方必须为主窗口或受信任弹出副屏窗口的顶层主 Frame，拒绝任何内嵌子 Frame 调用特权接口 */
 function assertTrustedMainFrame(event: IpcMainEvent | IpcMainInvokeEvent): void {
-  if (!mainWindow || event.sender !== mainWindow.webContents) {
-    throw new Error("安全拒绝：非主窗口来源的 IPC 请求");
+  const isMain = Boolean(mainWindow && event.sender === mainWindow.webContents);
+  const matchingChild = [...trustedStudioChildWindows].find(
+    (w) => !w.isDestroyed() && w.webContents === event.sender,
+  );
+  if (!isMain && !matchingChild) {
+    throw new Error("安全拒绝：非受信任工作台窗口来源的 IPC 请求");
   }
-  if (event.senderFrame !== mainWindow.webContents.mainFrame) {
+  const ownerContents = isMain ? mainWindow!.webContents : matchingChild!.webContents;
+  if (event.senderFrame !== ownerContents.mainFrame) {
     throw new Error("安全拒绝：非顶层 Frame 禁止访问桌面宿主特权桥");
   }
 }
@@ -208,8 +214,22 @@ async function createStudioWindow(): Promise<BrowserWindow> {
   });
 
   win.webContents.setWindowOpenHandler(({ url, frameName }) =>
-    handleStudioWindowOpen({ url, frameName }),
+    handleStudioWindowOpen({
+      url,
+      frameName,
+      preloadPath: path.join(desktopDir, "preload.cjs"),
+      allowedStudioOrigin: useBuiltRenderer ? undefined : devRendererOrigin,
+    }),
   );
+
+  win.webContents.on("did-create-window", (childWin, details) => {
+    if (details.frameName === "meowa-workbench-popout") {
+      trustedStudioChildWindows.add(childWin);
+      childWin.once("closed", () => {
+        trustedStudioChildWindows.delete(childWin);
+      });
+    }
+  });
 
   const syncNativeWindow = () => {
     godotWindowHost?.synchronize();
