@@ -384,6 +384,9 @@ export function StudioApp(): React.ReactElement {
     setTheme(next);
   };
 
+  // 是否展示项目外导航页（首页 / 官方模板 / 游戏广场）；为 true 时项目工作台隐藏但保持挂载
+  const showNavPage = !activeProject || navSection !== "projects";
+
   if (popoutParams.current.projectId && activeProject) {
     return (
       <div className="h-screen w-screen overflow-hidden">
@@ -442,7 +445,7 @@ export function StudioApp(): React.ReactElement {
       />
 
       {/* 2. 主内容视图：项目外导航页 vs 项目内三栏创作工作台 */}
-      {!activeProject || navSection !== "projects" ? (
+      {showNavPage ? (
         <main className="flex-1 overflow-y-auto p-8">
           {navSection === "projects" ? (
             <div className="mx-auto max-w-4xl space-y-8">
@@ -631,11 +634,14 @@ export function StudioApp(): React.ReactElement {
             />
           )}
         </main>
-      ) : (
-        /* 项目内三栏主工作台（支持右侧工作台一键展开至可视区 85%） */
+      ) : null}
+      {activeProject ? (
+        /* 项目内三栏主工作台（支持右侧工作台一键展开至可视区 85%）；
+           切到模板库/游戏广场等导航页时仅 CSS 隐藏而不卸载，保持运行中的游戏预览与原生嵌入窗口挂载，
+           并通过 hostVisible=false 让原生 Godot 子窗口同步隐藏，避免其浮在其它界面之上 */
         <div
           ref={splitContainerRef}
-          className="flex flex-1 overflow-hidden"
+          className={showNavPage ? "hidden" : "flex flex-1 overflow-hidden"}
           style={{ cursor: resizingChat ? "col-resize" : undefined }}
         >
           {/* 中区：多模型流式对话栏（右侧最大化时自动收敛至 15% 窄栏保活） */}
@@ -921,6 +927,7 @@ export function StudioApp(): React.ReactElement {
               project={activeProject}
               activeConversationId={activeConversation?.id ?? ""}
               workspaceRevision={workspaceRevision}
+              hostVisible={!showNavPage}
               maximized={workbenchMaximized}
               onToggleMaximize={() => setWorkbenchMaximized((v) => !v)}
               onWorkspaceChanged={() => {
@@ -939,7 +946,7 @@ export function StudioApp(): React.ReactElement {
             />
           </div>
         </div>
-      )}
+      ) : null}
 
       {/* 模型服务商配置弹窗 */}
       <ProviderSettingsModal

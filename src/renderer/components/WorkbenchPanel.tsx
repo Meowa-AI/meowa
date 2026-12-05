@@ -30,6 +30,8 @@ interface WorkbenchPanelProps {
   readonly project: ProjectState;
   readonly activeConversationId?: string;
   readonly workspaceRevision: number;
+  /** 宿主层是否可见（切到模板库等导航页时为 false，用于隐藏原生 Godot 嵌入窗口）；默认 true */
+  readonly hostVisible?: boolean;
   readonly maximized: boolean;
   readonly isPopout?: boolean;
   readonly initialTab?: WorkbenchTabId;
@@ -43,6 +45,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
     project,
     activeConversationId = "",
     workspaceRevision,
+    hostVisible = true,
     maximized,
     isPopout = false,
     initialTab = "canvas",
@@ -273,7 +276,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
         <div className={activeTab === "preview" ? "h-full w-full" : "hidden"}>
           <LivePreviewPanel
             project={project}
-            visible={activeTab === "preview"}
+            visible={hostVisible && activeTab === "preview"}
             workspaceRevision={workspaceRevision}
           />
         </div>

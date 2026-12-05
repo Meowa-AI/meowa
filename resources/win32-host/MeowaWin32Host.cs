@@ -48,6 +48,8 @@ public static class MeowaWin32Bridge {
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
     public const uint SWP_SHOWWINDOW = 0x0040;
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_HIDEWINDOW = 0x0080;
     public const uint SWP_ASYNCWINDOWPOS = 0x4000;
 
     public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
@@ -355,13 +357,17 @@ public static class MeowaWin32Bridge {
         if (!GetClientRect(slot.ParentHwnd, out cr)) return;
         double cw = Math.Max(1, cr.Right - cr.Left);
         double ch = Math.Max(1, cr.Bottom - cr.Top);
-        double sx = cw / Math.Max(1.0, slot.Vpw);
-        double sy = ch / Math.Max(1.0, slot.Vph);
+        // 注意：Electron 在 Windows 上把菜单栏（File/Edit/View/Window）绘制在 HWND 客户区内部顶端，
+        // 而渲染层 innerHeight 不含菜单栏。因此纵向不能用 ch / Vph 求缩放，否则嵌入窗口会整体上移遮挡 UI。
+        // 横向不受菜单栏影响，统一以 cw / Vpw 作为 CSS→物理像素缩放（已含 DPI 与页面缩放），
+        // 并把客户区高度减去网页内容高度后的差值视为顶部内嵌偏移（菜单栏高度）。
+        double scale = cw / Math.Max(1.0, slot.Vpw);
+        double topInset = Math.Max(0.0, ch - Math.Round(slot.Vph * scale));
 
-        int relLeft = Math.Max(0, (int)Math.Round(slot.Bx * sx));
-        int relTop = Math.Max(0, (int)Math.Round(slot.By * sy));
-        int relRight = Math.Min((int)cw, (int)Math.Round((slot.Bx + slot.Bw) * sx));
-        int relBottom = Math.Min((int)ch, (int)Math.Round((slot.By + slot.Bh) * sy));
+        int relLeft = Math.Max(0, (int)Math.Round(slot.Bx * scale));
+        int relTop = Math.Max(0, (int)Math.Round(topInset + slot.By * scale));
+        int relRight = Math.Min((int)cw, (int)Math.Round((slot.Bx + slot.Bw) * scale));
+        int relBottom = Math.Min((int)ch, (int)Math.Round(topInset + (slot.By + slot.Bh) * scale));
         int pw = relRight - relLeft;
         int ph = relBottom - relTop;
 
@@ -536,8 +542,20 @@ public static class MeowaWin32Bridge {
     private static void DetachSlotInternal(GodotWin32Slot slot) {
         ClipCursor(IntPtr.Zero);
         if (slot.GodotHwnd != IntPtr.Zero && IsWindow(slot.GodotHwnd)) {
+            // 先隐藏裁剪宿主，再隐藏 Godot 子窗口
+            if (slot.ClipHwnd != IntPtr.Zero && IsWindow(slot.ClipHwnd)) {
+                ShowWindow(slot.ClipHwnd, 0);
+            }
             ShowWindow(slot.GodotHwnd, 0);
+            // 脱离父窗口前把 WS_CHILD 改回 WS_POPUP 并去掉 WS_VISIBLE，再挪到屏幕外：
+            // 即使 Godot 进程之后自行 ShowWindow，孤立的顶层窗口也不会浮在 Studio 其它界面之上。
+            // 再次 attach 时会因缺少 WS_CHILD 而自动重新换父与改样式。
+            long detachedStyle = GetWindowLongPtr(slot.GodotHwnd, GWL_STYLE).ToInt64();
+            detachedStyle &= ~(WS_CHILD | WS_VISIBLE);
+            detachedStyle |= WS_POPUP;
+            SetWindowLongPtr(slot.GodotHwnd, GWL_STYLE, new IntPtr(detachedStyle));
             SetParent(slot.GodotHwnd, IntPtr.Zero);
+            SetWindowPos(slot.GodotHwnd, IntPtr.Zero, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
         }
         slot.GodotHwnd = IntPtr.Zero;
         if (slot.ClipHwnd != IntPtr.Zero && IsWindow(slot.ClipHwnd)) {

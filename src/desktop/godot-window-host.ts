@@ -17,24 +17,30 @@ export function readWin32HwndFromBuffer(handleBuffer: Buffer): number {
   return 0;
 }
 
-/** 将视口 CSS 逻辑像素矩形换算为 Win32 客户区物理像素矩形（自适应 125%/150%/200% DPI 缩放） */
+/**
+ * 将视口 CSS 逻辑像素矩形换算为 Win32 客户区物理像素矩形（自适应 125%/150%/200% DPI 缩放）。
+ * 与 MeowaWin32Host.cs 的 SyncSlotScreenPosition 保持同一算法：
+ * Electron 在 Windows 上把菜单栏绘制在客户区内部顶端，网页 innerHeight 不含菜单栏，
+ * 因此只用横向求缩放，并把客户区多出的高度作为顶部内嵌偏移，避免嵌入窗口上移遮挡 UI。
+ */
 export function mapViewportBoundsToClientPhysical(
   layout: GodotNativeWindowLayout,
   clientPhysicalSize: { readonly width: number; readonly height: number },
 ): { readonly x: number; readonly y: number; readonly width: number; readonly height: number } {
   const vpW = Math.max(1, layout.viewportWidth);
   const vpH = Math.max(1, layout.viewportHeight);
-  const scaleX = clientPhysicalSize.width / vpW;
-  const scaleY = clientPhysicalSize.height / vpH;
-  const left = Math.max(0, Math.round(layout.bounds.x * scaleX));
-  const top = Math.max(0, Math.round(layout.bounds.y * scaleY));
+  const scale = clientPhysicalSize.width / vpW;
+  // 客户区高度减去网页内容物理高度 = 菜单栏等顶部内嵌高度
+  const topInset = Math.max(0, clientPhysicalSize.height - Math.round(vpH * scale));
+  const left = Math.max(0, Math.round(layout.bounds.x * scale));
+  const top = Math.max(0, Math.round(topInset + layout.bounds.y * scale));
   const right = Math.min(
     clientPhysicalSize.width,
-    Math.round((layout.bounds.x + layout.bounds.width) * scaleX),
+    Math.round((layout.bounds.x + layout.bounds.width) * scale),
   );
   const bottom = Math.min(
     clientPhysicalSize.height,
-    Math.round((layout.bounds.y + layout.bounds.height) * scaleY),
+    Math.round(topInset + (layout.bounds.y + layout.bounds.height) * scale),
   );
   return {
     x: left,
