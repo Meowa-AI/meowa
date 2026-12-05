@@ -159,6 +159,8 @@ export type ThreadItem =
       readonly status: "streaming" | "completed" | "error" | "cancelled";
       readonly errorMessage?: string;
       readonly timestamp: number;
+      /** 回合结束（完成 / 失败 / 取消）时刻的毫秒时间戳，用于前端展示「已处理 X 分 Y 秒」 */
+      readonly completedAt?: number;
       readonly checkpoint?: TurnCheckpointInfo;
       readonly usageTelemetry?: TurnCacheTelemetry;
     }

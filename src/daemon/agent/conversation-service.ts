@@ -927,12 +927,14 @@ export class ConversationService {
           text: DEGENERATE_STREAM_PLACEHOLDER,
           status: "error",
           errorMessage: "Stream aborted due to runaway repetition loop.",
+          completedAt: Date.now(),
           ...(checkpoint ? { checkpoint } : {}),
           ...(turnUsage ? { usageTelemetry: turnUsage } : {}),
         });
       } else {
         this.#patchAssistantItem(rec, assistantItemId, {
           status: abortController.signal.aborted ? "cancelled" : "completed",
+          completedAt: Date.now(),
           ...(checkpoint ? { checkpoint } : {}),
           ...(turnUsage ? { usageTelemetry: turnUsage } : {}),
         });
@@ -953,6 +955,7 @@ export class ConversationService {
       this.#patchAssistantItem(rec, assistantItemId, {
         ...(params.didDegenerate() ? { text: DEGENERATE_STREAM_PLACEHOLDER } : {}),
         status: cancelled ? "cancelled" : "error",
+        completedAt: Date.now(),
         ...(cancelled ? {} : { errorMessage: message }),
         ...(checkpoint ? { checkpoint } : {}),
       });

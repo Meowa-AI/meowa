@@ -3,14 +3,11 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronRight,
-  FileDiff,
   FolderOpen,
   FolderPlus,
-  RotateCcw,
   ShieldAlert,
   Square,
   UploadCloud,
-  Wrench,
 } from "lucide-react";
 import {
   isProjectTrustedToRun,
@@ -32,7 +29,7 @@ import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
 import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
 import { TrustGateModal } from "./components/TrustGateModal.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
-import { ChatMarkdown } from "./components/ChatMarkdown.js";
+import { ChatTimeline } from "./components/ChatTimeline.js";
 import { StudioSidebar } from "./components/StudioSidebar.js";
 import { WorkbenchPanel, type WorkbenchTabId } from "./components/WorkbenchPanel.js";
 import { useStudioPreferences } from "./i18n.js";
@@ -726,7 +723,7 @@ export function StudioApp(): React.ReactElement {
               </div>
             ) : null}
 
-            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
+            <div className="flex-1 space-y-6 overflow-y-auto px-6 py-4">
               {!activeConversation || activeConversation.items.length === 0 ? (
                 <div
                   className="flex h-full items-center justify-center p-6 text-center text-[13px] leading-relaxed"
@@ -735,166 +732,10 @@ export function StudioApp(): React.ReactElement {
                   {dict.chat.emptyTimeline}
                 </div>
               ) : (
-                activeConversation.items.map((item) => {
-                  if (item.type === "userMessage") {
-                    return (
-                      <div key={item.id} className="flex justify-end">
-                        <div
-                          className="max-w-[88%] whitespace-pre-wrap rounded-xl px-3.5 py-2.5 text-[14px] leading-[1.6]"
-                          style={{
-                            backgroundColor: "var(--ui-bg-elevated)",
-                            color: "var(--ui-text-primary)",
-                          }}
-                        >
-                          {item.mode === "plan" ? (
-                            <div
-                              className="mb-1 text-[11px] font-medium"
-                              style={{ color: "var(--ui-accent)" }}
-                            >
-                              [{dict.chat.modePlan}]
-                            </div>
-                          ) : null}
-                          {item.text}
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  if (item.type === "toolCall") {
-                    return (
-                      <div
-                        key={item.id}
-                        className="flex items-center gap-2 text-[12px]"
-                        style={{ color: "var(--ui-text-muted)" }}
-                      >
-                        <Wrench className="h-3 w-3 shrink-0" strokeWidth={1.5} />
-                        <code
-                          className="rounded px-1.5 py-px text-[11px]"
-                          style={{
-                            backgroundColor: "var(--ui-bg-elevated)",
-                            color: "var(--ui-text-secondary)",
-                          }}
-                        >
-                          {item.toolName}
-                        </code>
-                        <span className="truncate opacity-80">{item.inputSummary}</span>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={item.id}
-                      className="space-y-2 text-[14px] leading-[1.65]"
-                      style={{ color: "var(--ui-text-primary)" }}
-                    >
-                      {item.thinking ? (
-                        <details className="text-[12px]" style={{ color: "var(--ui-text-muted)" }}>
-                          <summary className="cursor-pointer font-medium">
-                            {dict.chat.thinkingLabel}
-                          </summary>
-                          <div className="mt-1.5 whitespace-pre-wrap pl-2">{item.thinking}</div>
-                        </details>
-                      ) : null}
-
-                      {item.status === "streaming" && !item.text && !item.errorMessage ? (
-                        <div
-                          className="flex items-center gap-2 text-[13px] animate-pulse"
-                          style={{ color: "var(--ui-text-secondary)" }}
-                        >
-                          <span
-                            className="inline-block h-2 w-2 rounded-full"
-                            style={{ backgroundColor: "var(--ui-accent)" }}
-                          />
-                          <span>{dict.chat.runningStatus}</span>
-                          {item.modelLabel ? (
-                            <span className="font-mono text-[10px] opacity-70">
-                              ({item.modelLabel})
-                            </span>
-                          ) : null}
-                        </div>
-                      ) : null}
-
-                      {item.text ? <ChatMarkdown text={item.text} /> : null}
-
-                      {item.status === "cancelled" && !item.errorMessage ? (
-                        <div className="text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
-                          {dict.chat.cancelledLabel}
-                        </div>
-                      ) : null}
-
-                      {item.errorMessage ? (
-                        <div
-                          className="rounded-lg border px-3 py-2 text-[12px]"
-                          style={{
-                            backgroundColor: "var(--ui-bg-surface)",
-                            borderColor: "var(--ui-border)",
-                            color: "var(--ui-danger)",
-                          }}
-                        >
-                          {item.errorMessage}
-                        </div>
-                      ) : null}
-
-                      {item.usageTelemetry ? (
-                        <div
-                          className="inline-flex items-center gap-2 rounded-full px-2 py-0.5 font-mono text-[11px]"
-                          style={{
-                            backgroundColor: "var(--ui-accent-soft)",
-                            color: "var(--ui-accent)",
-                          }}
-                        >
-                          <span>
-                            {dict.chat.cacheHitBadge}:{" "}
-                            {Math.round(item.usageTelemetry.cacheHitRate * 100)}%
-                          </span>
-                          <span>
-                            (in:{item.usageTelemetry.inputTokens} · cached:
-                            {item.usageTelemetry.cacheReadTokens} · out:
-                            {item.usageTelemetry.outputTokens})
-                          </span>
-                        </div>
-                      ) : null}
-
-                      {item.checkpoint && item.checkpoint.files.length > 0 ? (
-                        <div
-                          className="mt-2 flex items-center justify-between rounded-lg border px-3 py-2 text-[12px]"
-                          style={{
-                            backgroundColor: "var(--ui-bg-surface)",
-                            borderColor: "var(--ui-border)",
-                          }}
-                        >
-                          <span className="inline-flex items-center gap-1.5">
-                            <FileDiff
-                              className="h-3.5 w-3.5"
-                              strokeWidth={1.5}
-                              style={{ color: "var(--ui-text-muted)" }}
-                            />
-                            {dict.chat.filesChanged}: {item.checkpoint.files.length}
-                          </span>
-                          {item.checkpoint.undone ? (
-                            <span style={{ color: "var(--ui-text-muted)" }}>
-                              {dict.chat.undoneLabel}
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void handleRequestUndo(item.checkpoint!)}
-                              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium"
-                              style={{
-                                backgroundColor: "var(--ui-send)",
-                                color: "var(--ui-send-fg)",
-                              }}
-                            >
-                              <RotateCcw className="h-3 w-3" strokeWidth={1.5} />
-                              <span>{dict.chat.undoButton}</span>
-                            </button>
-                          )}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })
+                <ChatTimeline
+                  items={activeConversation.items}
+                  onRequestUndo={(checkpoint) => void handleRequestUndo(checkpoint)}
+                />
               )}
             </div>
 
