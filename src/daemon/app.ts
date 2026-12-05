@@ -50,6 +50,10 @@ import { HysteresisImageOffloader } from "./harness/multimodal-context-engine.js
 import { RolePipelineOrchestrator } from "./harness/role-pipeline-orchestrator.js";
 import { ProjectSkillCurator } from "./harness/skills-guard-curator.js";
 import { resolveDefaultOffscreenWebRunner } from "./infra/offscreen-runner-client.js";
+import {
+  NativeDirectoryPickerUnavailableError,
+  pickDirectoryNatively,
+} from "./infra/native-directory-picker.js";
 import { NetworkSettingsService } from "./infra/network-settings.js";
 import { ImmutableCasStore } from "./infra/safe-fs.js";
 import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
@@ -687,6 +691,20 @@ export async function createMeowaDaemonApp(
       }
     },
   );
+
+  // 浏览器开发调试模式专用：由 Daemon 调起系统原生文件夹选择框（生产构建不注册此路由，桌面端走 Electron dialog）
+  if (development) {
+    fastify.post("/dev/pick-directory", async (_request, reply) => {
+      try {
+        return { path: await pickDirectoryNatively() };
+      } catch (cause) {
+        if (cause instanceof NativeDirectoryPickerUnavailableError) {
+          return reply.code(501).send({ error: "当前系统没有可用的原生文件夹选择对话框" });
+        }
+        throw cause;
+      }
+    });
+  }
 
   // 6. 挂载 Godot 4.6、Web / WebGL 双引擎预览、Meowa Cloud V2 资产管线与同源无限画布路由族
   registerGodotRoutes(fastify, { projects, godotPreviews });

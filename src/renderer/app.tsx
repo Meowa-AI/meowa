@@ -237,8 +237,15 @@ export function StudioApp(): React.ReactElement {
       await importExistingWorkspacePath(pickedPath);
       return;
     }
-    // 浏览器开发调试模式（无 Electron 宿主桥）下展开手动路径导入栏
-    setImportPanelOpen((prev) => !prev);
+    // 浏览器开发调试模式（无 Electron 宿主桥）：优先由本机 Daemon 弹出系统原生选择框，
+    // 仅当 Daemon 无法提供（非开发模式或系统无对话框）时才退回手动路径导入栏
+    try {
+      const { path: pickedPath } = await studioApi.pickDirectoryViaDaemon();
+      if (!pickedPath) return;
+      await importExistingWorkspacePath(pickedPath);
+    } catch {
+      setImportPanelOpen((prev) => !prev);
+    }
   };
 
   const handleSubmitImportPath = async (e: React.FormEvent) => {

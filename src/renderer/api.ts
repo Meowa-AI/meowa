@@ -650,6 +650,10 @@ export const studioApi = {
       `/v1/games/${encodeURIComponent(gameId)}/leaderboards/${encodeURIComponent(board)}/scores?limit=${limit}`,
     ),
 
+  /** 浏览器开发调试模式：请求本机 Daemon 弹出系统原生文件夹选择框，取消时 path 为 null */
+  pickDirectoryViaDaemon: () =>
+    daemonFetch<{ readonly path: string | null }>("/dev/pick-directory", { method: "POST" }),
+
   createProject: (payload: {
     readonly name?: string;
     readonly workspacePath?: string;
