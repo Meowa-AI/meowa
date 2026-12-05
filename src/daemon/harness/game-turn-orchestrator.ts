@@ -141,8 +141,12 @@ export function evaluateVerificationStopGate(params: {
 
   const validVerifyTools = new Set([
     "godot_smoke_check",
+    "godot_run_headless_check",
     "godot_playtest",
+    "godot_assert_playtest",
+    "godot_run_preview",
     "web_game_use_playtest",
+    "web_preview_playtest",
     "meowa_verify_candidate_turn",
   ]);
   const ranVerifyTool = params.executedToolNames.some((t) =>
@@ -210,6 +214,23 @@ export class GameTurnOrchestrator {
 
   getActiveTurn(runId: string): ActiveCandidateTurnHandle | undefined {
     return this.#activeTurns.get(runId);
+  }
+
+  /** 根据项目 ID 与候选工作区根目录反查当前活跃的对话候选回合句柄 */
+  findActiveTurnByCandidatePath(
+    projectId: string,
+    workspaceOrCandidatePath: string,
+  ): ActiveCandidateTurnHandle | undefined {
+    const resolvedTarget = path.resolve(workspaceOrCandidatePath);
+    for (const handle of this.#activeTurns.values()) {
+      if (
+        handle.projectId === projectId &&
+        path.resolve(handle.candidate.candidateRoot) === resolvedTarget
+      ) {
+        return handle;
+      }
+    }
+    return undefined;
   }
 
   /** 将候选树切换只读状态（供只读隔离沙箱 Plan 回合使用） */
@@ -402,6 +423,8 @@ export class GameTurnOrchestrator {
     readonly seed?: number;
     readonly runLiveEnginePreviewVerify?: boolean;
     readonly cleanupCandidateAfter?: boolean;
+    /** 正式 AI 对话回合设为 true：自动校验并签章 Agent 直接写入候选区的合法 Godot 场景/配置与补齐 .import */
+    readonly reconcileDirectAgentWrites?: boolean;
     readonly customVerifier?: (ctx: {
       readonly candidateRoot: string;
       readonly previewScope: WorkspacePreviewScope;
@@ -421,6 +444,15 @@ export class GameTurnOrchestrator {
         nextState: "importing_or_building",
         revokeLease: true,
       });
+
+      if (params.reconcileDirectAgentWrites) {
+        await this.godotSigner.reconcileAndSignDirectAgentTurnChanges({
+          runId: handle.runId,
+          projectId: handle.projectId,
+          candidateRoot: handle.candidate.candidateRoot,
+          baselineManifest: handle.candidate.baselineManifest,
+        });
+      }
 
       // 1. 真冻结与 (基线 U 账本 U 冻结树) 受保护路径 authorizedHead 并集核对
       const frozen = await this.candidates.freezeAndSealCandidate({

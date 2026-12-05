@@ -1149,8 +1149,12 @@ export class GodotPreviewManager {
     readonly steps: readonly GodotPlaytestStep[];
     readonly captureFrameAfter?: boolean;
     readonly assertions?: readonly GodotPlaytestAssertion[];
+    readonly workspaceScope?: WorkspacePreviewScope;
   }): Promise<GodotPlaytestResult> {
-    const session = this.#session(input.projectId);
+    const session = this.#session(input.projectId, input.workspaceScope ?? "main");
+    if (!session.playtestController.isConnected() && session.previewChild !== null) {
+      await session.playtestController.waitForConnection(5_000);
+    }
     return session.playtestController.executePlaytestSteps({
       steps: input.steps,
       assertions: input.assertions,

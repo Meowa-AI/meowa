@@ -8,11 +8,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { GodotAuthoritativeSceneOp } from "../../shared/harness-contracts.js";
-import { isProtectedGodotAssetPath } from "../../shared/harness-contracts.js";
+import type { GodotAuthoritativeSceneOp, HarnessEntryState } from "../../shared/harness-contracts.js";
+import {
+  isProtectedGodotAssetPath,
+  isUnifiedHarnessExcluded,
+} from "../../shared/harness-contracts.js";
 import { toPosixRelativePath } from "../../shared/project-layout.js";
 import { parseTscnSceneTree } from "../godot/tscn-parser.js";
 import { buildGodotKeepImportFileContent } from "../canvas/canvas-service.js";
+import { resolveBundledResourcePath } from "../infra/resource-paths.js";
 import { computeFileSha256, fsyncRegularFile } from "../infra/safe-fs.js";
 import type { SqliteHarnessLedger } from "../infra/sqlite-ledger.js";
 
@@ -122,6 +126,8 @@ export interface SignedGodotSceneTxnResult {
 
 export class GodotAuthoritativeSigner {
   readonly #trustedAddonHashes = new Map<string, string>();
+  readonly #trustedAddonNormalizedTexts = new Map<string, string>();
+  readonly #trustedAddonRawBuffers = new Map<string, Buffer>();
 
   constructor(
     private readonly ledger: SqliteHarnessLedger,
@@ -129,14 +135,23 @@ export class GodotAuthoritativeSigner {
   ) {}
 
   async #ensureTrustedAddonHashesLoaded(): Promise<void> {
-    if (this.#trustedAddonHashes.size > 0 || !this.repositoryRoot) return;
-    const addonDir = path.join(this.repositoryRoot, "resources", "godot-addon", "meowa_bridge");
+    if (this.#trustedAddonHashes.size > 0) return;
+    const addonDir = resolveBundledResourcePath(
+      this.repositoryRoot,
+      "godot-addon",
+      "meowa_bridge",
+    );
     if (!existsSync(addonDir)) return;
     for (const file of ["plugin.cfg", "plugin.gd", "playtest_probe.gd"]) {
       const full = path.join(addonDir, file);
       if (existsSync(full)) {
-        const sha = await computeFileSha256(full);
-        this.#trustedAddonHashes.set(`addons/meowa_bridge/${file}`, sha);
+        const rawBuf = await readFile(full);
+        const sha = createHash("sha256").update(rawBuf).digest("hex");
+        const normText = rawBuf.toString("utf8").replace(/\r\n/gu, "\n");
+        const key = `addons/meowa_bridge/${file}`;
+        this.#trustedAddonHashes.set(key, sha);
+        this.#trustedAddonNormalizedTexts.set(key, normText);
+        this.#trustedAddonRawBuffers.set(key, rawBuf);
       }
     }
   }
@@ -166,14 +181,34 @@ export class GodotAuthoritativeSigner {
           await walk(rel);
         } else if (e.isFile()) {
           if (rel.startsWith("addons/meowa_bridge/")) {
+            // Godot 4.4+ 在执行 --headless --import 时会自动为插件脚本生成单行纯文本 uid:// 伴生文件，校验纯 UID 格式后安全放行
+            if (rel.endsWith(".gd.uid") || rel.endsWith(".uid")) {
+              const uidText = await readFile(path.join(candidateRoot, rel), "utf8").catch(
+                () => "",
+              );
+              if (/^uid:\/\/[0-9a-zA-Z_-]+\s*$/u.test(uidText)) {
+                continue;
+              }
+            }
+            const candidateBridgeFile = path.join(candidateRoot, rel);
             const expectedSha = this.#trustedAddonHashes.get(rel);
-            const actualSha = await computeFileSha256(path.join(candidateRoot, rel)).catch(
+            const actualSha = await computeFileSha256(candidateBridgeFile).catch(
               () => "unreadable",
             );
-            if (!expectedSha || actualSha !== expectedSha) {
-              tamperedBridgeFiles.push(rel);
-              blockedToolScripts.push(rel);
+            if (expectedSha && actualSha === expectedSha) {
+              continue;
             }
+            // 兼容 Windows / POSIX 检出换行符（CRLF vs LF）差异，但对任何实质文本篡改保持 100% Fail-Closed 拦截
+            const expectedNorm = this.#trustedAddonNormalizedTexts.get(rel);
+            if (expectedNorm !== undefined) {
+              const actualNorm = (await readFile(candidateBridgeFile, "utf8").catch(() => ""))
+                .replace(/\r\n/gu, "\n");
+              if (actualNorm === expectedNorm) {
+                continue;
+              }
+            }
+            tamperedBridgeFiles.push(rel);
+            blockedToolScripts.push(rel);
             continue;
           }
 
@@ -530,6 +565,163 @@ export class GodotAuthoritativeSigner {
       isolation,
       advancedHeads: adv.advanced ?? [],
     };
+  }
+
+  /**
+   * 在正式 AI 对话回合进入冻结终审前，对候选工作区内由内置工具或本地 CLI 直接新建/修改/删除的 Godot 文件执行：
+   * 1. 纯净无篡改隔离核验（阻断被篡改的 addons/meowa_bridge）；
+   * 2. 新增烘焙型资产与数值 CSV 的 `.import` 元数据自动补齐（防止三分支 ImportBarrier 因缺 .import 误拒）；
+   * 3. `.tscn` CST 场景语法头与根节点完整性核验及 `project.godot` 非空核验；
+   * 4. 校验通过后将受保护路径的最新镜像原子推进登记入 SQLite 账本 authorizedHead。
+   */
+  async reconcileAndSignDirectAgentTurnChanges(params: {
+    readonly runId: string;
+    readonly projectId: string;
+    readonly candidateRoot: string;
+    readonly baselineManifest: Readonly<Record<string, HarnessEntryState>>;
+  }): Promise<void> {
+    await this.#ensureTrustedAddonHashesLoaded();
+    const candidateBridgeDir = path.join(params.candidateRoot, "addons", "meowa_bridge");
+    if (existsSync(candidateBridgeDir) && this.#trustedAddonRawBuffers.size > 0) {
+      // 确保候选工作区内的宿主协同插件始终与当前客户端内置权威版本一致（修复历史工程旧版桥接文件或 AI 误写占位脚本导致的签名冲突）
+      for (const [relKey, rawBuf] of this.#trustedAddonRawBuffers.entries()) {
+        const destFile = path.join(params.candidateRoot, relKey);
+        await mkdir(path.dirname(destFile), { recursive: true });
+        await writeFile(destFile, rawBuf);
+      }
+    }
+
+    const isolation = await this.inspectAndEnforcePureWorkerIsolation(params.candidateRoot);
+    const missingImportAssets: string[] = [];
+    const candidateProtectedPaths = new Set<string>();
+
+    const scanCandidate = async (relDir: string): Promise<void> => {
+      const fullDir = relDir ? path.join(params.candidateRoot, relDir) : params.candidateRoot;
+      const entries = await readdir(fullDir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const relPosix = relDir ? `${toPosixRelativePath(relDir)}/${entry.name}` : entry.name;
+        if (isUnifiedHarnessExcluded(relPosix)) continue;
+        if (entry.isDirectory()) {
+          await scanCandidate(relPosix);
+        } else if (entry.isFile()) {
+          if (isProtectedGodotAssetPath(relPosix)) {
+            candidateProtectedPaths.add(relPosix);
+          }
+          const ext = path.extname(relPosix).toLowerCase();
+          if (BAKED_IMPORT_EXTENSIONS.has(ext) || ext === ".csv") {
+            const importFull = path.join(params.candidateRoot, `${relPosix}.import`);
+            if (!existsSync(importFull)) {
+              missingImportAssets.push(relPosix);
+            }
+          }
+        }
+      }
+    };
+
+    await scanCandidate("");
+
+    // 自动为本轮 AI 新增但未生成 .import 的贴图/音频/CSV 补齐规范 .import 元数据
+    if (missingImportAssets.length > 0) {
+      await this.executeAuthorizedImportScan({
+        runId: params.runId,
+        projectId: params.projectId,
+        candidateRoot: params.candidateRoot,
+        commandId: `auto_import_${params.runId}_${randomUUID().slice(0, 8)}`,
+        assetRelPaths: missingImportAssets,
+      });
+      for (const assetRel of missingImportAssets) {
+        candidateProtectedPaths.add(`${assetRel}.import`);
+      }
+    }
+
+    const heads = await this.ledger.listAuthorizedHeads(params.runId);
+    const headMap = new Map(heads.map((h) => [h.rel_path, h]));
+
+    for (const baseRel of Object.keys(params.baselineManifest)) {
+      if (isProtectedGodotAssetPath(baseRel)) {
+        candidateProtectedPaths.add(baseRel);
+      }
+    }
+    for (const head of heads) {
+      if (!isUnifiedHarnessExcluded(head.rel_path) && isProtectedGodotAssetPath(head.rel_path)) {
+        candidateProtectedPaths.add(head.rel_path);
+      }
+    }
+
+    const updates: Array<{
+      relPath: string;
+      expectedGeneration: number;
+      expectedImage: string;
+      nextImage: string;
+    }> = [];
+
+    for (const relPath of [...candidateProtectedPaths].sort()) {
+      const fullPath = path.resolve(params.candidateRoot, relPath);
+      assertInsideRoot(params.candidateRoot, fullPath);
+
+      const diskExists = existsSync(fullPath);
+      const diskImg = diskExists ? await computeFileSha256(fullPath) : "absent";
+      const curHead = headMap.get(relPath);
+      const baseEntry = params.baselineManifest[relPath];
+      const baseImg = baseEntry?.kind === "present" ? baseEntry.sha256 : "absent";
+
+      const expectedGeneration = curHead ? Number(curHead.generation) : 0;
+      const expectedImage = curHead ? String(curHead.image) : baseImg;
+
+      if (diskImg === expectedImage) {
+        continue;
+      }
+
+      if (diskExists) {
+        const lower = relPath.toLowerCase();
+        if (lower.endsWith(".tscn")) {
+          const tscnText = await readFile(fullPath, "utf8");
+          if (!tscnText.trimStart().startsWith("[gd_scene")) {
+            throw new Error(`Invalid Godot .tscn header in "${relPath}": missing [gd_scene].`);
+          }
+          const parsed = parseTscnSceneTree(tscnText);
+          if (parsed.nodes.length === 0) {
+            throw new Error(`Invalid Godot .tscn "${relPath}": scene must define at least one root node.`);
+          }
+        } else if (path.basename(lower) === "project.godot") {
+          const cfgText = await readFile(fullPath, "utf8");
+          if (!cfgText.trim()) {
+            throw new Error(`Invalid "${relPath}": project.godot cannot be empty.`);
+          }
+        }
+      }
+
+      updates.push({
+        relPath,
+        expectedGeneration,
+        expectedImage,
+        nextImage: diskImg,
+      });
+    }
+
+    if (updates.length === 0) {
+      return;
+    }
+
+    const commandId = `auto_reconcile_${params.runId}_${randomUUID().slice(0, 8)}`;
+    const inputDigest = createHash("sha256")
+      .update(JSON.stringify(updates), "utf8")
+      .digest("hex");
+
+    await this.ledger.advanceAuthorizedHead({
+      runId: params.runId,
+      projectId: params.projectId,
+      commandId,
+      toolName: "agent_turn_reconcile",
+      inputDigest,
+      updates,
+      receipt: {
+        commandId,
+        reconciledCount: updates.length,
+        isolation,
+      },
+    });
   }
 }
 

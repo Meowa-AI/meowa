@@ -62,10 +62,14 @@ export function createHarnessRegisteredTools(
         execute: async (_callId, input, signal) => {
           signal?.throwIfAborted();
           const operations = input.operations as unknown as GodotAuthoritativeSceneOp[];
+          const implicitTurn = !input.runId
+            ? orchestrator.findActiveTurnByCandidatePath(project.id, project.workspacePath)
+            : undefined;
+          const targetRunId = input.runId ?? implicitTurn?.runId;
 
-          if (input.runId) {
+          if (targetRunId) {
             const signed = await orchestrator.executeSceneTxnInTurn({
-              runId: input.runId,
+              runId: targetRunId,
               commandId: input.commandId,
               sceneRelPath: input.scenePath,
               operations,
@@ -118,9 +122,14 @@ export function createHarnessRegisteredTools(
         }),
         execute: async (_callId, input, signal) => {
           signal?.throwIfAborted();
-          if (input.runId) {
+          const implicitTurn = !input.runId
+            ? orchestrator.findActiveTurnByCandidatePath(project.id, project.workspacePath)
+            : undefined;
+          const targetRunId = input.runId ?? implicitTurn?.runId;
+
+          if (targetRunId) {
             const signed = await orchestrator.executeImportScanInTurn({
-              runId: input.runId,
+              runId: targetRunId,
               commandId: input.commandId,
               assetRelPaths: input.assetPaths,
             });

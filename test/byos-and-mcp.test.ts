@@ -1,12 +1,15 @@
-// M1b 单元测试与集成测试：验证四大本地 BYOS CLI 发现（含多版本优选最新版）、每回合隔离 MCP 会话桥以及 stdio-http-relay 转发闭环
+// M1b 单元测试与集成测试：验证四大本地 BYOS CLI 发现（含多版本优选最新版）、OAuth 凭据保险箱持久化、直接文件写入 Godot 合回签章以及 stdio-http-relay 转发闭环
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMeowaDaemonApp, type MeowaDaemonApp } from "../src/daemon/app.js";
+import { ModelCatalogService } from "../src/daemon/agent/model-service.js";
 import { compareSemverStrings } from "../src/daemon/agent-runtimes/discovery.js";
+import { InMemoryCredentialVault } from "../src/shared/credential-vault.js";
 
 let activeApp: MeowaDaemonApp | null = null;
 const tempDirs: string[] = [];
@@ -157,5 +160,118 @@ describe("BYOS CLI 探测与每回合隔离 MCP 会话桥 (M1b)", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }),
     });
     expect(afterClosed.status).toBe(401);
+  });
+
+  it("内置模型服务商（如 openai-codex）OAuth 凭据通过保险箱加密持久化，重启后自动恢复且磁盘零 auth.json 明文", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "meowa-oauth-vault-"));
+    tempDirs.push(dataDir);
+    const piDir = path.join(dataDir, "pi-agent");
+    const sharedVault = new InMemoryCredentialVault();
+
+    // 模拟历史或 OAuth 登录产出的结构化 OAuth 凭据迁移与保险箱恢复闭环
+    await mkdir(piDir, { recursive: true });
+    await writeFile(
+      path.join(piDir, "auth.json"),
+      JSON.stringify({
+        "openai-codex": {
+          type: "oauth",
+          access: "test-oauth-access-token",
+          refresh: "test-oauth-refresh-token",
+          expires: Date.now() + 3600_000,
+        },
+      }),
+      "utf8",
+    );
+
+    const svc1 = new ModelCatalogService(dataDir, piDir, sharedVault);
+    await svc1.initialize();
+    // 迁移后磁盘明文 auth.json 必须被彻底擦除
+    expect(existsSync(path.join(piDir, "auth.json"))).toBe(false);
+    const avail1 = await svc1.listAvailableModels();
+    expect(avail1.models.some((m) => m.provider === "openai-codex")).toBe(true);
+    svc1.dispose();
+
+    // 全新实例从同一加密保险箱启动，必须无损恢复 OAuth 登录状态与模型目录
+    const svc2 = new ModelCatalogService(dataDir, piDir, sharedVault);
+    const providers2 = await svc2.listProviders();
+    const codexOauthProv = providers2.find((p) => p.id === "openai-codex");
+    expect(codexOauthProv?.configured).toBe(true);
+    expect(codexOauthProv?.authMethods.some((m) => m.type === "oauth")).toBe(true);
+    svc2.dispose();
+  });
+
+  it("AI 对话候选回合直接创建 project.godot、main.tscn 与贴图时自动补齐 .import 并签章合回主工作区", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "meowa-direct-godot-"));
+    tempDirs.push(dataDir);
+
+    const token = "m1b-direct-godot-commit-token-1234567890";
+    activeApp = await createMeowaDaemonApp({
+      dataDirectory: dataDir,
+      accessToken: token,
+      development: false,
+    });
+
+    const project = await activeApp.projects.createOrOpenProject({
+      name: "Direct Agent Godot Game",
+      engineKind: "godot",
+    });
+    const conv = await activeApp.conversations.createConversation(project.id);
+
+    const turn = await activeApp.turnOrchestrator.beginCandidateTurn({
+      project,
+      conversationId: conv.id,
+      driverKind: "codex-cli",
+    });
+
+    // 模拟 Codex CLI 或内置 write 工具直接在候选工作区新建完整 Godot 工程文件与 SVG 图标（未手动写 .import）
+    await mkdir(path.join(turn.candidate.candidateRoot, "scripts"), { recursive: true });
+    await writeFile(
+      path.join(turn.candidate.candidateRoot, "project.godot"),
+      '; Engine configuration file.\nconfig_version=5\n\n[application]\nconfig/name="DirectGame"\nrun/main_scene="res://main.tscn"\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(turn.candidate.candidateRoot, "main.tscn"),
+      '[gd_scene load_steps=2 format=3]\n\n[ext_resource type="Script" path="res://scripts/main.gd" id="1_main"]\n\n[node name="Main" type="Node2D"]\nscript = ExtResource("1_main")\n',
+      "utf8",
+    );
+    await writeFile(
+      path.join(turn.candidate.candidateRoot, "scripts", "main.gd"),
+      "extends Node2D\nfunc _ready() -> void:\n\tpass\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(turn.candidate.candidateRoot, "icon.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#4f46e5"/></svg>\n',
+      "utf8",
+    );
+    // 模拟 Godot 4.4+ / 4.6 --headless --import 在候选区写入桥接插件与单行 uid:// 伴生文件
+    const bridgeCandDir = path.join(turn.candidate.candidateRoot, "addons", "meowa_bridge");
+    await mkdir(bridgeCandDir, { recursive: true });
+    await writeFile(path.join(bridgeCandDir, "plugin.gd.uid"), "uid://d2abc12345ef\n", "utf8");
+    await writeFile(
+      path.join(bridgeCandDir, "playtest_probe.gd.uid"),
+      "uid://c9def67890ab\r\n",
+      "utf8",
+    );
+
+    // 验证 findActiveTurnByCandidatePath 可准确识别当前活跃候选目录
+    const matchedTurn = activeApp.turnOrchestrator.findActiveTurnByCandidatePath(
+      project.id,
+      turn.candidate.candidateRoot,
+    );
+    expect(matchedTurn?.runId).toBe(turn.runId);
+
+    const committed = await activeApp.turnOrchestrator.freezeVerifyAndCommitTurn({
+      project,
+      runId: turn.runId,
+      reconcileDirectAgentWrites: true,
+    });
+    expect(committed.status).toBe("committed");
+    expect(existsSync(path.join(project.workspacePath, "project.godot"))).toBe(true);
+    expect(existsSync(path.join(project.workspacePath, "main.tscn"))).toBe(true);
+    expect(existsSync(path.join(project.workspacePath, "scripts", "main.gd"))).toBe(true);
+    expect(existsSync(path.join(project.workspacePath, "icon.svg"))).toBe(true);
+    expect(existsSync(path.join(project.workspacePath, "icon.svg.import"))).toBe(true);
   });
 });

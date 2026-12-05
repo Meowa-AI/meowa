@@ -8,6 +8,7 @@ import type {
   SceneNodeOperation,
 } from "../../shared/godot.js";
 import type { RegisteredMeowaTool } from "../mcp/mcp-hub.js";
+import type { GameTurnOrchestrator } from "../harness/game-turn-orchestrator.js";
 import type { GodotPreviewManager } from "./godot-service.js";
 
 /** 只读型 Godot 工具集合（允许在 Plan 只读模式下探查场景结构与日志） */
@@ -110,6 +111,15 @@ function jsonTextResult(payload: unknown) {
 export function createGodotRegisteredTools(
   project: ProjectState,
   godotManager: GodotPreviewManager,
+  turnHooks?: {
+    readonly orchestrator?: GameTurnOrchestrator;
+    readonly onDeferredMainPreviewRequested?: (opts: {
+      readonly projectId: string;
+      readonly projectRoot?: string;
+      readonly scenePath?: string;
+      readonly detached?: boolean;
+    }) => void;
+  },
 ): RegisteredMeowaTool[] {
   const definitions = [
     defineTool({
@@ -143,6 +153,47 @@ export function createGodotRegisteredTools(
             "Security block: Untrusted workspace cannot launch Godot preview (@tool / GDExtension protection).",
           );
         }
+
+        // 若当前处于隔离候选工作区回合内：先补齐延迟资源并执行无头预检，通过后登记在合回真实主工作区时立即启动主预览
+        const activeTurn = turnHooks?.orchestrator?.findActiveTurnByCandidatePath(
+          project.id,
+          project.workspacePath,
+        );
+        if (activeTurn) {
+          await turnHooks!.orchestrator!.promoteTurnCandidateToFullTree(activeTurn.runId);
+          const godotBin = await godotManager.resolveGodotBinaryPath();
+          if (godotBin) {
+            const precheck = await godotManager.runHeadlessSmokeCheck({
+              projectId: project.id,
+              workspaceRoot: project.workspacePath,
+              ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+              ...(input.scenePath ? { scenePath: input.scenePath } : {}),
+              frames: 20,
+              workspaceScope: `candidate:${activeTurn.runId}`,
+            });
+            if (!precheck.ok) {
+              return jsonTextResult({
+                started: false,
+                error: "Godot preview preflight failed with runtime/parse errors. Fix these before finishing:",
+                errors: precheck.errors,
+                output: precheck.output,
+              });
+            }
+          }
+          turnHooks?.onDeferredMainPreviewRequested?.({
+            projectId: project.id,
+            ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
+            ...(input.scenePath ? { scenePath: input.scenePath } : {}),
+            detached: input.detached === true,
+          });
+          return jsonTextResult({
+            started: true,
+            stagedForMainViewport: true,
+            detail:
+              "Candidate scene passed Godot preflight and will launch automatically in the live studio viewport as soon as this turn commits.",
+          });
+        }
+
         const status = await godotManager.startPreview({
           projectId: project.id,
           workspaceRoot: project.workspacePath,
@@ -196,12 +247,20 @@ export function createGodotRegisteredTools(
             "Security block: Untrusted workspace cannot run Godot headless check (@tool / GDExtension protection).",
           );
         }
+        const activeTurn = turnHooks?.orchestrator?.findActiveTurnByCandidatePath(
+          project.id,
+          project.workspacePath,
+        );
+        if (activeTurn) {
+          await turnHooks!.orchestrator!.promoteTurnCandidateToFullTree(activeTurn.runId);
+        }
         const result = await godotManager.runHeadlessSmokeCheck({
           projectId: project.id,
           workspaceRoot: project.workspacePath,
           ...(input.projectRoot ? { projectRoot: input.projectRoot } : {}),
           ...(input.scenePath ? { scenePath: input.scenePath } : {}),
           frames: input.frames ?? 60,
+          ...(activeTurn ? { workspaceScope: `candidate:${activeTurn.runId}` } : {}),
         });
         return jsonTextResult(result);
       },
@@ -406,23 +465,51 @@ export function createGodotRegisteredTools(
           }
         });
         const assertions = (input.assertions ?? []) as readonly GodotPlaytestAssertion[];
-        const result = await godotManager.runPlaytestSteps({
-          projectId: project.id,
-          steps: normalizedSteps,
-          assertions,
-          captureFrameAfter: input.captureFrameAfter !== false,
-        });
-        const { capturedFramePngBase64, ...summary } = result;
-        if (capturedFramePngBase64) {
-          return {
-            content: [
-              { type: "text" as const, text: JSON.stringify(summary, null, 2) },
-              { type: "image" as const, data: capturedFramePngBase64, mimeType: "image/png" },
-            ],
-            details: summary,
-          };
+        const activeTurn = turnHooks?.orchestrator?.findActiveTurnByCandidatePath(
+          project.id,
+          project.workspacePath,
+        );
+        const scope = activeTurn ? (`candidate:${activeTurn.runId}` as const) : ("main" as const);
+        let autoStartedCandidatePreview = false;
+
+        if (activeTurn) {
+          await turnHooks!.orchestrator!.promoteTurnCandidateToFullTree(activeTurn.runId);
+          const curStatus = await godotManager.getStatus(project.id, scope);
+          if (!curStatus.playtestBridgeConnected && curStatus.godotBinaryAvailable) {
+            await godotManager.startPreview({
+              projectId: project.id,
+              workspaceRoot: project.workspacePath,
+              mode: "stream",
+              workspaceScope: scope,
+            });
+            autoStartedCandidatePreview = true;
+          }
         }
-        return jsonTextResult(summary);
+
+        try {
+          const result = await godotManager.runPlaytestSteps({
+            projectId: project.id,
+            steps: normalizedSteps,
+            assertions,
+            captureFrameAfter: input.captureFrameAfter !== false,
+            workspaceScope: scope,
+          });
+          const { capturedFramePngBase64, ...summary } = result;
+          if (capturedFramePngBase64) {
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify(summary, null, 2) },
+                { type: "image" as const, data: capturedFramePngBase64, mimeType: "image/png" },
+              ],
+              details: summary,
+            };
+          }
+          return jsonTextResult(summary);
+        } finally {
+          if (autoStartedCandidatePreview && activeTurn) {
+            await godotManager.disposeCandidateScope(project.id, activeTurn.runId).catch(() => undefined);
+          }
+        }
       },
     }),
 

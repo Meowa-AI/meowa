@@ -321,7 +321,10 @@ export async function createMeowaDaemonApp(
       ptcRuntime,
       skillCurator,
     }),
-    ...createGodotRegisteredTools(project, godotPreviews),
+    ...createGodotRegisteredTools(project, godotPreviews, {
+      orchestrator: turnOrchestrator,
+      onDeferredMainPreviewRequested: (opts) => conversations.requestDeferredMainGodotPreview(opts),
+    }),
     ...createWebPreviewRegisteredTools(project, webPreviews),
     ...createMeowaCloudRegisteredTools(project, {
       auth: cloudAuth,
