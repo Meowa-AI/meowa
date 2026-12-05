@@ -5,6 +5,7 @@
 // 3. 经 /api/v2/media/access 签名下载并强校验 Content-Type 白名单后，通过 WorkspaceWriteCoordinator 原子落盘到工程目录；
 // 4. 为前端 <img>/<audio>/<video> 提供免自定义 Header 的本地鉴权缓存代理流（/cloud-media/:assetId）。
 
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -20,6 +21,7 @@ import {
   computeSha256Hex,
   type WorkspaceWriteCoordinator,
 } from "../workspace/write-coordinator.js";
+import type { SqliteHarnessLedger } from "../infra/sqlite-ledger.js";
 import type { MeowaCloudAuthManager } from "./pkce-auth.js";
 import type { MeowaCloudV2Client } from "./v2-client.js";
 
@@ -64,6 +66,9 @@ export class AssetMaterializer {
   readonly #mediaCacheDir: string;
   #uploads: Record<string, string> = {};
   #jobs: TrackedV2JobRecord[] = [];
+  #ledger: SqliteHarnessLedger | null = null;
+  /** 进程内活跃计费请求去重锁（同指纹请求并发触发时直接复用在途 Promise，杜绝并发双发扣费） */
+  readonly #inFlightSubmissions = new Map<string, Promise<readonly AssetLinkRecord[]>>();
 
   constructor(
     private readonly dataDirectory: string,
@@ -73,11 +78,17 @@ export class AssetMaterializer {
     private readonly onJobMaterialized?: (
       projectId: string,
       files: readonly AssetLinkRecord[],
-    ) => void,
+      workspacePath: string,
+    ) => Promise<void> | void,
   ) {
     this.#uploadCachePath = path.join(dataDirectory, "v2-upload-sha256-cache.json");
     this.#jobsPath = path.join(dataDirectory, "v2-tracked-jobs.json");
     this.#mediaCacheDir = path.join(dataDirectory, "cloud-media-cache");
+  }
+
+  /** 绑定 SQLite 持久 outbox 账本，确保提交计费任务前先落盘确定性 Idempotency-Key */
+  setLedger(ledger: SqliteHarnessLedger): void {
+    this.#ledger = ledger;
   }
 
   async load(): Promise<void> {
@@ -198,22 +209,101 @@ export class AssetMaterializer {
       .replace(/[^a-zA-Z0-9_-]+/gu, "_")
       .replace(/^_+|_+$/gu, "");
 
-    const initialView = await this.client.submitWorkflowJob(params.workflow, mergedPayload);
-    const nowIso = new Date().toISOString();
-    const tracked: TrackedV2JobRecord = {
-      jobId: initialView.jobId,
-      projectId: params.projectId,
-      workspacePath: params.workspacePath,
-      workflow: params.workflow,
-      targetSubdir: cleanSubdir,
-      baseFilename: cleanBase || "asset",
-      status: initialView.status,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    await this.#upsertJobRecord(tracked);
+    const fingerprint = createHash("sha256")
+      .update(
+        JSON.stringify({
+          projectId: params.projectId,
+          workflow: params.workflow,
+          payload: mergedPayload,
+          targetSubdir: cleanSubdir,
+          baseFilename: cleanBase,
+        }),
+        "utf8",
+      )
+      .digest("hex");
 
-    return this.#waitAndMaterializeTrackedJob(tracked, params.signal);
+    const activeRun = this.#inFlightSubmissions.get(fingerprint);
+    if (activeRun) {
+      return activeRun;
+    }
+
+    const executeFlow = async (): Promise<readonly AssetLinkRecord[]> => {
+      // 事先将确定性 intentId/idempotencyKey 写入持久 SQLite outbox，崩溃重连时严禁随机换键重发扣费请求！
+      const intentId = `v2_intent_${fingerprint.slice(0, 32)}`;
+      const idempotencyKey = `meowa-v2-${fingerprint.slice(0, 40)}`;
+
+      if (this.#ledger) {
+        const existingIntent = await this.#ledger.recordCloudOutboxIntent({
+          intentId,
+          projectId: params.projectId,
+          idempotencyKey,
+          workflow: params.workflow,
+        });
+        if (existingIntent.state === "outcome_unknown") {
+          throw new Error(
+            `Cloud V2 outbox intent "${intentId}" is in OUTCOME_UNKNOWN state after an interrupted submission; refusing blind re-billing without manual verification.`,
+          );
+        }
+        if (existingIntent.job_id) {
+          const boundRecord = this.#jobs.find((j) => j.jobId === existingIntent.job_id);
+          if (boundRecord) {
+            return this.#waitAndMaterializeTrackedJob(boundRecord, params.signal);
+          }
+        }
+      }
+
+      let initialView;
+      try {
+        initialView = await this.client.submitWorkflowJob(
+          params.workflow,
+          mergedPayload,
+          idempotencyKey,
+        );
+      } catch (err) {
+        if (this.#ledger) {
+          await this.#ledger
+            .updateCloudOutbox({ intentId, state: "outcome_unknown" })
+            .catch(() => undefined);
+        }
+        throw err;
+      }
+
+      if (this.#ledger) {
+        await this.#ledger.updateCloudOutbox({
+          intentId,
+          state: "job_bound",
+          jobId: initialView.jobId,
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const tracked: TrackedV2JobRecord = {
+        jobId: initialView.jobId,
+        projectId: params.projectId,
+        workspacePath: params.workspacePath,
+        workflow: params.workflow,
+        targetSubdir: cleanSubdir,
+        baseFilename: cleanBase || "asset",
+        status: initialView.status,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await this.#upsertJobRecord(tracked);
+
+      const res = await this.#waitAndMaterializeTrackedJob(tracked, params.signal);
+      if (this.#ledger) {
+        await this.#ledger
+          .updateCloudOutbox({ intentId, state: "completed", jobId: initialView.jobId })
+          .catch(() => undefined);
+      }
+      return res;
+    };
+
+    const promise = executeFlow().finally(() => {
+      this.#inFlightSubmissions.delete(fingerprint);
+    });
+    this.#inFlightSubmissions.set(fingerprint, promise);
+    return promise;
   }
 
   async #waitAndMaterializeTrackedJob(
@@ -240,7 +330,7 @@ export class AssetMaterializer {
       updatedAt: new Date().toISOString(),
       materializedFiles: materialized,
     });
-    this.onJobMaterialized?.(record.projectId, materialized);
+    await this.onJobMaterialized?.(record.projectId, materialized, record.workspacePath);
     return materialized;
   }
 

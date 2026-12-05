@@ -160,7 +160,7 @@ export class MeowaCloudV2Client {
   async submitWorkflowJob(
     workflow: MeowaV2WorkflowKind,
     payload: Record<string, unknown>,
-    idempotencyKey = randomUUID(),
+    idempotencyKey: string = randomUUID(),
   ): Promise<MeowaV2JobView> {
     const baseUrl = this.auth.getCloudBaseUrl();
     const endpoint = mapWorkflowToEndpoint(workflow);

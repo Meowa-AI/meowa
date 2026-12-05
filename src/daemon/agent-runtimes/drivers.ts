@@ -22,6 +22,8 @@ export interface CliTurnExecutionInput {
   readonly runtimeId: AgentRuntimeId;
   readonly executable: DiscoveredExecutable;
   readonly project: ProjectState;
+  readonly cwdOverride?: string;
+  readonly envOverrides?: Readonly<Record<string, string>>;
   readonly prompt: string;
   readonly mode: PromptMode;
   readonly modelId: string;
@@ -89,7 +91,8 @@ export async function runNativeCliTurn(
 async function runClaudeCodeTurn(
   input: CliTurnExecutionInput,
 ): Promise<CliTurnExecutionResult> {
-  const localDir = path.join(input.project.workspacePath, PROJECT_PATHS.localTransientDir);
+  const effectiveCwd = input.cwdOverride ?? input.project.workspacePath;
+  const localDir = path.join(effectiveCwd, PROJECT_PATHS.localTransientDir);
   await mkdir(localDir, { recursive: true });
   const mcpConfigFile = path.join(localDir, `claude-mcp-${randomUUID()}.json`);
   const relay = resolveRelayScriptPath();
@@ -129,6 +132,7 @@ async function runClaudeCodeTurn(
     }
 
     const env = buildCleanCliEnv({
+      ...(input.envOverrides ?? {}),
       ...(input.executable.prefixArgs.length > 0 && process.versions.electron
         ? { ELECTRON_RUN_AS_NODE: "1" }
         : {}),
@@ -143,7 +147,7 @@ async function runClaudeCodeTurn(
     await spawnJsonLinesProcess({
       command: input.executable.command,
       args: cliArgs,
-      cwd: input.project.workspacePath,
+      cwd: effectiveCwd,
       env,
       stdinText: input.prompt,
       signal: input.signal,
@@ -192,6 +196,7 @@ async function runClaudeCodeTurn(
  * - 动态通过 -c 注入 mcp_servers.meowa 本地桥配置。
  */
 async function runCodexTurn(input: CliTurnExecutionInput): Promise<CliTurnExecutionResult> {
+  const effectiveCwd = input.cwdOverride ?? input.project.workspacePath;
   const relay = resolveRelayScriptPath();
   const relayArgsToml = JSON.stringify([...relay.runtimeArgs, input.mcpHttpEndpoint]);
 
@@ -201,7 +206,7 @@ async function runCodexTurn(input: CliTurnExecutionInput): Promise<CliTurnExecut
     "--json",
     "--skip-git-repo-check",
     "-C",
-    input.project.workspacePath,
+    effectiveCwd,
     "-s",
     input.mode === "plan" ? "read-only" : "workspace-write",
     "-c",
@@ -221,6 +226,7 @@ async function runCodexTurn(input: CliTurnExecutionInput): Promise<CliTurnExecut
   }
 
   const env = buildCleanCliEnv({
+    ...(input.envOverrides ?? {}),
     ...(input.executable.prefixArgs.length > 0 && process.versions.electron
       ? { ELECTRON_RUN_AS_NODE: "1" }
       : {}),
@@ -232,7 +238,7 @@ async function runCodexTurn(input: CliTurnExecutionInput): Promise<CliTurnExecut
   await spawnJsonLinesProcess({
     command: input.executable.command,
     args: cliArgs,
-    cwd: input.project.workspacePath,
+    cwd: effectiveCwd,
     env,
     stdinText: input.prompt,
     signal: input.signal,
@@ -263,8 +269,10 @@ async function runCodexTurn(input: CliTurnExecutionInput): Promise<CliTurnExecut
 async function runAntigravityAcpTurn(
   input: CliTurnExecutionInput,
 ): Promise<CliTurnExecutionResult> {
+  const effectiveCwd = input.cwdOverride ?? input.project.workspacePath;
   const relay = resolveRelayScriptPath();
   const env = buildCleanCliEnv({
+    ...(input.envOverrides ?? {}),
     ...(input.executable.prefixArgs.length > 0 && process.versions.electron
       ? { ELECTRON_RUN_AS_NODE: "1" }
       : {}),
@@ -274,7 +282,7 @@ async function runAntigravityAcpTurn(
     input.executable.command,
     [...input.executable.prefixArgs, "acp"],
     {
-      cwd: input.project.workspacePath,
+      cwd: effectiveCwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -458,12 +466,12 @@ async function runAntigravityAcpTurn(
     if (sessionId && agentCaps.loadSession === true) {
       await rpcCall("session/load", {
         sessionId,
-        cwd: input.project.workspacePath,
+        cwd: effectiveCwd,
         mcpServers,
       });
     } else {
       const created = await rpcCall("session/new", {
-        cwd: input.project.workspacePath,
+        cwd: effectiveCwd,
         mcpServers,
       });
       if (typeof created.sessionId === "string") {
@@ -496,6 +504,7 @@ async function runAntigravityAcpTurn(
  * - 通过 stdin 传输提示词并使用 `--` 阻断以连字符开头的提示词被解析为命令行选项。
  */
 async function runOpenCodeTurn(input: CliTurnExecutionInput): Promise<CliTurnExecutionResult> {
+  const effectiveCwd = input.cwdOverride ?? input.project.workspacePath;
   const cliArgs: string[] = [
     ...input.executable.prefixArgs,
     "run",
@@ -516,6 +525,15 @@ async function runOpenCodeTurn(input: CliTurnExecutionInput): Promise<CliTurnExe
       : input.prompt;
 
   const openCodeConfig = JSON.stringify({
+    ...(input.mode === "plan"
+      ? {
+          permission: {
+            edit: "deny",
+            write: "deny",
+            bash: "deny",
+          },
+        }
+      : {}),
     mcp: {
       [MCP_BRIDGE_SERVER_NAME]: {
         type: "remote",
@@ -529,6 +547,7 @@ async function runOpenCodeTurn(input: CliTurnExecutionInput): Promise<CliTurnExe
   });
 
   const env = buildCleanCliEnv({
+    ...(input.envOverrides ?? {}),
     ...(input.executable.prefixArgs.length > 0 && process.versions.electron
       ? { ELECTRON_RUN_AS_NODE: "1" }
       : {}),
@@ -539,7 +558,7 @@ async function runOpenCodeTurn(input: CliTurnExecutionInput): Promise<CliTurnExe
   await spawnJsonLinesProcess({
     command: input.executable.command,
     args: cliArgs,
-    cwd: input.project.workspacePath,
+    cwd: effectiveCwd,
     env,
     stdinText: promptText,
     signal: input.signal,

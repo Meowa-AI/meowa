@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const csSourcePath = path.join(repoRoot, "resources", "win32-host", "MeowaWin32Host.cs");
 const exeOutPath = path.join(repoRoot, "resources", "win32-host", "meowa-win32-host.exe");
+const swapCsSourcePath = path.join(repoRoot, "resources", "win32-host", "MeowaSafeSwap.cs");
+const swapExeOutPath = path.join(repoRoot, "resources", "win32-host", "meowa-safe-swap.exe");
 
 function findWindowsCscCompiler() {
   const windir = process.env.WINDIR ?? "C:\\Windows";
@@ -40,6 +42,21 @@ function main() {
     { stdio: "inherit", windowsHide: true },
   );
   console.log(`[build-win32-host] 已编译原生 Win32 宿主: ${exeOutPath}`);
+  if (existsSync(swapCsSourcePath)) {
+    execFileSync(
+      csc,
+      [
+        "/nologo",
+        "/optimize+",
+        "/platform:anycpu",
+        "/target:exe",
+        `/out:${swapExeOutPath}`,
+        swapCsSourcePath,
+      ],
+      { stdio: "inherit", windowsHide: true },
+    );
+    console.log(`[build-win32-host] 已编译可组合单句柄置换辅助器: ${swapExeOutPath}`);
+  }
 }
 
 main();

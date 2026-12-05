@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
 import { isProjectTrustedToRun, type ProjectState } from "../../shared/contracts.js";
+import type { WorkspacePreviewScope } from "../../shared/harness-contracts.js";
 import type {
   StartWebPreviewRequest,
   WebPlaytestResult,
@@ -177,8 +178,18 @@ export class WebPreviewManager {
     this.#headlessRunner = runner;
   }
 
-  #session(projectId: string): WebPreviewProjectSession {
-    let s = this.#sessions.get(projectId);
+  /** 是否已挂载真实离屏浏览器渲染驱动 */
+  hasHeadlessPlaytestRunner(): boolean {
+    return this.#headlessRunner !== null;
+  }
+
+  #scopeKey(projectId: string, scope: WorkspacePreviewScope = "main"): string {
+    return scope === "main" ? projectId : `${projectId}::${scope}`;
+  }
+
+  #session(projectId: string, scope: WorkspacePreviewScope = "main"): WebPreviewProjectSession {
+    const key = this.#scopeKey(projectId, scope);
+    let s = this.#sessions.get(key);
     if (!s) {
       s = {
         state: "stopped",
@@ -191,7 +202,7 @@ export class WebPreviewManager {
         upstreamUrl: null,
         diagnostics: [],
       };
-      this.#sessions.set(projectId, s);
+      this.#sessions.set(key, s);
     }
     return s;
   }
@@ -203,8 +214,8 @@ export class WebPreviewManager {
     }
   }
 
-  getStatus(projectId: string): WebPreviewStatus {
-    const session = this.#sessions.get(projectId);
+  getStatus(projectId: string, scope: WorkspacePreviewScope = "main"): WebPreviewStatus {
+    const session = this.#sessions.get(this.#scopeKey(projectId, scope));
     return {
       state: session?.state ?? "stopped",
       mode: session?.mode ?? null,
@@ -217,19 +228,28 @@ export class WebPreviewManager {
     };
   }
 
-  getDiagnostics(projectId: string, limit = 80): readonly WebPreviewDiagnostic[] {
-    const session = this.#sessions.get(projectId);
+  getDiagnostics(
+    projectId: string,
+    limit = 80,
+    scope: WorkspacePreviewScope = "main",
+  ): readonly WebPreviewDiagnostic[] {
+    const session = this.#sessions.get(this.#scopeKey(projectId, scope));
     if (!session) return [];
     return session.diagnostics.slice(-Math.max(1, Math.min(MAX_WEB_DIAGNOSTICS, limit)));
   }
 
-  /** 启动或重启项目的 Web / WebGL 预览会话 */
+  /** 启动或重启项目的 Web / WebGL 预览会话（按 (projectId, workspaceScope) 完全隔离） */
   async startPreview(
     project: ProjectState,
     request: StartWebPreviewRequest = {},
   ): Promise<WebPreviewStatus> {
-    await this.stopPreview(project.id);
-    const session = this.#session(project.id);
+    const scope = request.workspaceScope ?? "main";
+    const effectiveWorkspaceRoot = request.workspaceRootOverride
+      ? path.resolve(request.workspaceRootOverride)
+      : project.workspacePath;
+
+    await this.stopPreview(project.id, scope);
+    const session = this.#session(project.id, scope);
     session.state = "starting";
     session.lastError = undefined;
     const coopCoep = request.coopCoep === true;
@@ -239,8 +259,8 @@ export class WebPreviewManager {
       const devScript =
         request.preferMode === "static" || request.directory
           ? null
-          : await detectPackageJsonDevScript(project.workspacePath);
-      const staticRel = detectStaticDirectoryCandidate(project.workspacePath, request.directory);
+          : await detectPackageJsonDevScript(effectiveWorkspaceRoot);
+      const staticRel = detectStaticDirectoryCandidate(effectiveWorkspaceRoot, request.directory);
 
       // 安全守卫：外部导入/Remix 工程若尚未获得执行脚本信任，仅允许纯静态资源预览，拒绝自动执行 package.json 脚本
       const canRunScripts =
@@ -255,7 +275,7 @@ export class WebPreviewManager {
         const spawnSpec = await resolvePackageManagerSpawnSpec(devScript.runner, rawArgs);
 
         const child = spawn(spawnSpec.command, [...spawnSpec.fullArgs], {
-          cwd: project.workspacePath,
+          cwd: effectiveWorkspaceRoot,
           env: {
             ...process.env,
             ...spawnSpec.extraEnv,
@@ -293,11 +313,11 @@ export class WebPreviewManager {
         session.upstreamUrl = upstreamUrl;
         session.proxy = proxy;
         session.state = "running";
-        return this.getStatus(project.id);
+        return this.getStatus(project.id, scope);
       }
 
       if (staticRel) {
-        const targetDir = path.resolve(project.workspacePath, staticRel);
+        const targetDir = path.resolve(effectiveWorkspaceRoot, staticRel);
         const staticServer = await startStaticPreviewServer(targetDir, { coopCoep });
         const proxy = await createMeowaPreviewProxy({
           targetUrl: staticServer.url,
@@ -310,7 +330,7 @@ export class WebPreviewManager {
         session.mode = "static";
         session.servedDirectory = staticRel;
         session.state = "running";
-        return this.getStatus(project.id);
+        return this.getStatus(project.id, scope);
       }
 
       if (devScript && !canRunScripts) {
@@ -323,23 +343,26 @@ export class WebPreviewManager {
         "未在工程根目录、build/web 或 dist 下找到 index.html，也未检测到可运行的 package.json dev 脚本。",
       );
     } catch (err) {
-      await this.stopPreview(project.id);
-      const failedSession = this.#session(project.id);
+      await this.stopPreview(project.id, scope);
+      const failedSession = this.#session(project.id, scope);
       failedSession.state = "error";
       failedSession.lastError = err instanceof Error ? err.message : String(err);
       throw err;
     }
   }
 
-  reloadPreview(projectId: string): WebPreviewStatus {
-    const session = this.#sessions.get(projectId);
+  reloadPreview(projectId: string, scope: WorkspacePreviewScope = "main"): WebPreviewStatus {
+    const session = this.#sessions.get(this.#scopeKey(projectId, scope));
     session?.proxy?.reload();
-    return this.getStatus(projectId);
+    return this.getStatus(projectId, scope);
   }
 
-  async stopPreview(projectId: string): Promise<WebPreviewStatus> {
-    const session = this.#sessions.get(projectId);
-    if (!session) return this.getStatus(projectId);
+  async stopPreview(
+    projectId: string,
+    scope: WorkspacePreviewScope = "main",
+  ): Promise<WebPreviewStatus> {
+    const session = this.#sessions.get(this.#scopeKey(projectId, scope));
+    if (!session) return this.getStatus(projectId, scope);
 
     const proxy = session.proxy;
     const staticServer = session.staticServer;
@@ -356,25 +379,42 @@ export class WebPreviewManager {
     if (staticServer) await staticServer.close().catch(() => {});
     if (devChild) await terminateProjectProcess(devChild).catch(() => {});
 
-    return this.getStatus(projectId);
+    return this.getStatus(projectId, scope);
+  }
+
+  /** 退出候选回合验证期时强制销毁该回合对应的 candidate:<runId> 预览实例与开发服务器 */
+  async disposeCandidateScope(projectId: string, runId: string): Promise<void> {
+    const scope: WorkspacePreviewScope = `candidate:${runId}`;
+    await this.stopPreview(projectId, scope);
+    this.#sessions.delete(this.#scopeKey(projectId, scope));
   }
 
   /**
    * 执行 game_use 自动化试玩校验：
-   * 1. 若预览尚未启动则自动拉起；
+   * 1. 若预览尚未启动则自动拉起（支持独立 candidate:<runId> 作用域）；
    * 2. 优先调用已注册的桌面无头 Chromium 渲染驱动（真实截图 + 硬件级事件）；
    * 3. 其次通过预览面板中已挂载的 __meowa_preview_bridge__.js 执行合成交互与 Canvas 截图；
-   * 4. 若处于纯无界面测试环境，则执行 HTTP 抓取与基础 DOM 结构冒烟核验。
+   * 4. 若处于纯无界面测试环境，则执行 HTTP 抓取与基础 DOM 结构冒烟核验（交互步防假通过）。
    */
   async runPlaytest(
     project: ProjectState,
     steps: readonly WebPlaytestStep[],
+    options?: {
+      readonly workspaceScope?: WorkspacePreviewScope;
+      readonly workspaceRootOverride?: string;
+    },
   ): Promise<WebPlaytestResult> {
-    let status = this.getStatus(project.id);
+    const scope = options?.workspaceScope ?? "main";
+    let status = this.getStatus(project.id, scope);
     if (status.state !== "running" || !status.proxyUrl) {
-      status = await this.startPreview(project);
+      status = await this.startPreview(project, {
+        workspaceScope: scope,
+        ...(options?.workspaceRootOverride
+          ? { workspaceRootOverride: options.workspaceRootOverride }
+          : {}),
+      });
     }
-    const session = this.#session(project.id);
+    const session = this.#session(project.id, scope);
     const proxyUrl = status.proxyUrl!;
     const knownDiagIds = new Set(session.diagnostics.map((d) => d.id));
 
@@ -442,12 +482,31 @@ export class WebPreviewManager {
   }
 
   async removeProject(projectId: string): Promise<void> {
-    await this.stopPreview(projectId);
-    this.#sessions.delete(projectId);
+    const matchingKeys = [...this.#sessions.keys()].filter(
+      (k) => k === projectId || k.startsWith(`${projectId}::`),
+    );
+    for (const key of matchingKeys) {
+      const scope = key === projectId ? "main" : (key.slice(projectId.length + 2) as WorkspacePreviewScope);
+      await this.stopPreview(projectId, scope);
+      this.#sessions.delete(key);
+    }
   }
 
   async dispose(): Promise<void> {
-    const ids = [...this.#sessions.keys()];
-    await Promise.allSettled(ids.map((id) => this.removeProject(id)));
+    const keys = [...this.#sessions.keys()];
+    await Promise.allSettled(
+      keys.map(async (key) => {
+        const sep = key.indexOf("::");
+        if (sep < 0) {
+          await this.stopPreview(key, "main");
+        } else {
+          await this.stopPreview(
+            key.slice(0, sep),
+            key.slice(sep + 2) as WorkspacePreviewScope,
+          );
+        }
+        this.#sessions.delete(key);
+      }),
+    );
   }
 }

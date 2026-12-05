@@ -15,7 +15,7 @@ import type {
   ExternalMcpServerConfig,
   ExternalMcpServerStatus,
 } from "../../shared/agent-runtimes.js";
-import { APP_SLUG, MCP_BRIDGE_SERVER_NAME } from "../../shared/brand.js";
+import { APP_SLUG, ENV_KEYS, MCP_BRIDGE_SERVER_NAME } from "../../shared/brand.js";
 import type { ProjectState, PromptMode } from "../../shared/contracts.js";
 import {
   InMemoryCredentialVault,
@@ -685,10 +685,20 @@ async function callExternalMcpRpc(
     return body.result;
   }
 
-  // stdio 一次性握手 + 调用并回收子进程
+  // stdio 一次性握手 + 调用并回收子进程（强制剥离守护进程主令牌等内部敏感环境变量）
+  const sanitizedEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete sanitizedEnv[ENV_KEYS.daemonToken];
+  delete sanitizedEnv[ENV_KEYS.daemonTokenStdin];
+  for (const key of Object.keys(sanitizedEnv)) {
+    if (key.startsWith("MEOWA_")) {
+      delete sanitizedEnv[key];
+    }
+  }
+  Object.assign(sanitizedEnv, server.env ?? {});
+
   return new Promise<unknown>((resolve, reject) => {
     const child = spawn(server.command!, [...(server.args ?? [])], {
-      env: { ...process.env, ...(server.env ?? {}) },
+      env: sanitizedEnv,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });

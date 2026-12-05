@@ -36,6 +36,14 @@ import { createCanvasRegisteredTools } from "./canvas/canvas-tools.js";
 import { createGodotRegisteredTools } from "./godot/godot-agent-tools.js";
 import { registerGodotRoutes } from "./godot/godot-routes.js";
 import { GodotPreviewManager } from "./godot/godot-service.js";
+import { CandidateWorkspaceManager } from "./harness/candidate-workspace.js";
+import { CommitAndUndoCoordinator } from "./harness/commit-and-undo-coordinator.js";
+import { GameTurnOrchestrator } from "./harness/game-turn-orchestrator.js";
+import { GodotAuthoritativeSigner } from "./harness/godot-authoritative-signer.js";
+import { registerHarnessRoutes } from "./harness/harness-routes.js";
+import { createHarnessRegisteredTools } from "./harness/harness-tools.js";
+import { ImmutableCasStore } from "./infra/safe-fs.js";
+import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
 import { AssetMaterializer } from "./meowa-cloud/asset-materializer.js";
 import { registerMeowaCloudRoutes } from "./meowa-cloud/cloud-routes.js";
@@ -88,6 +96,12 @@ export interface MeowaDaemonApp {
   readonly exporter: GameExportPackager;
   readonly gameData: GameDataAndPublishService;
   readonly conversations: ConversationService;
+  readonly ledger: SqliteHarnessLedger;
+  readonly cas: ImmutableCasStore;
+  readonly candidateWorkspaces: CandidateWorkspaceManager;
+  readonly godotSigner: GodotAuthoritativeSigner;
+  readonly commitUndoCoordinator: CommitAndUndoCoordinator;
+  readonly turnOrchestrator: GameTurnOrchestrator;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
 }
@@ -125,6 +139,18 @@ export async function createMeowaDaemonApp(
   const coordinator = new WorkspaceWriteCoordinator();
   const checkpoints = new WorkspaceCheckpointStore(coordinator);
   const projects = new ProjectRegistry(options.dataDirectory);
+  const ledger = new SqliteHarnessLedger(options.dataDirectory);
+  const cas = new ImmutableCasStore(options.dataDirectory);
+  await Promise.all([ledger.initialize(), cas.initialize()]);
+  const candidateWorkspaces = new CandidateWorkspaceManager(options.dataDirectory, cas, ledger);
+  const godotSigner = new GodotAuthoritativeSigner(ledger, repositoryRoot);
+  const commitUndoCoordinator = new CommitAndUndoCoordinator(
+    repositoryRoot,
+    coordinator,
+    cas,
+    ledger,
+    candidateWorkspaces,
+  );
   const templates = new StarterTemplateService(repositoryRoot, projects, coordinator);
   const models = new ModelCatalogService(options.dataDirectory, piAgentDir, credentialVault);
   const runtimes = new AgentRuntimeManager(options.dataDirectory);
@@ -143,7 +169,17 @@ export async function createMeowaDaemonApp(
     cloudAuth,
     cloudClient,
     coordinator,
-    (projectId, files) => {
+    async (projectId, files, writtenWorkspacePath) => {
+      const proj = projects.list().find((p) => p.id === projectId);
+      if (proj && path.resolve(writtenWorkspacePath) === path.resolve(proj.workspacePath)) {
+        await commitUndoCoordinator
+          .recordDirectWorkspaceSaveRevision({
+            projectId,
+            workspaceRoot: proj.workspacePath,
+            sourceKind: "cloud_materialize",
+          })
+          .catch(() => undefined);
+      }
       events.publish({
         type: "workspace.changed",
         projectId,
@@ -153,11 +189,22 @@ export async function createMeowaDaemonApp(
       });
     },
   );
+  materializer.setLedger(ledger);
   const imageRouter = new MultiSourceImageRouter(models, cloudAuth, materializer, coordinator);
   const canvasService = new CanvasWorkspaceService(
     coordinator,
     cloudClient,
-    (projectId, changedPaths) => {
+    async (projectId, changedPaths, writtenWorkspacePath) => {
+      const proj = projects.list().find((p) => p.id === projectId);
+      if (proj && path.resolve(writtenWorkspacePath) === path.resolve(proj.workspacePath)) {
+        await commitUndoCoordinator
+          .recordDirectWorkspaceSaveRevision({
+            projectId,
+            workspaceRoot: proj.workspacePath,
+            sourceKind: "workshop_save",
+          })
+          .catch(() => undefined);
+      }
       events.publish({
         type: "workspace.changed",
         projectId,
@@ -166,6 +213,15 @@ export async function createMeowaDaemonApp(
         timestamp: Date.now(),
       });
     },
+  );
+  const turnOrchestrator = new GameTurnOrchestrator(
+    cas,
+    ledger,
+    candidateWorkspaces,
+    godotSigner,
+    commitUndoCoordinator,
+    godotPreviews,
+    webPreviews,
   );
   const exporter = new GameExportPackager(godotPreviews);
   const gameData = new GameDataAndPublishService(
@@ -183,9 +239,19 @@ export async function createMeowaDaemonApp(
   checkpoints.registerDirtyInspector((projectId, affectedPaths) =>
     canvasService.inspectUndoDirtyHazards(projectId, affectedPaths),
   );
+  commitUndoCoordinator.registerClientAckCollector((params) =>
+    canvasService.collectCanvasDirtySuspendAck(params),
+  );
+  commitUndoCoordinator.registerClientAckCollector((params) =>
+    godotPreviews.collectBridgeDirtySuspendAck(params),
+  );
+  commitUndoCoordinator.setBridgedEngineSyncHandler(({ projectId, changedPaths }) =>
+    godotPreviews.syncBridgedExternalEditor({ projectId, changedPaths }),
+  );
 
-  // 将双引擎预览试玩、Meowa V2 云端资产管线与同源无限画布工具集统一注册进 MeowaMcpHub（内置 Pi 与全部 BYOS CLI 同步获得）
+  // 将双引擎预览试玩、Meowa V2 云端资产管线、权威 Godot 场景事务与同源无限画布工具集统一注册进 MeowaMcpHub（内置 Pi 与全部 BYOS CLI 同步获得）
   mcpHub.registerToolProvider((project) => [
+    ...createHarnessRegisteredTools(project, turnOrchestrator),
     ...createGodotRegisteredTools(project, godotPreviews),
     ...createWebPreviewRegisteredTools(project, webPreviews),
     ...createMeowaCloudRegisteredTools(project, {
@@ -211,6 +277,10 @@ export async function createMeowaDaemonApp(
     piAgentDir,
     repositoryRoot,
   );
+  commitUndoCoordinator.setSessionRewindHandler((params) =>
+    conversations.rewindConversationSessionToRevision(params),
+  );
+  conversations.setTurnOrchestrator(turnOrchestrator);
 
   await Promise.all([
     projects.load(),
@@ -467,6 +537,12 @@ export async function createMeowaDaemonApp(
     gameData,
     allowedOrigins: authPolicy.allowedOrigins,
   });
+  registerHarnessRoutes(fastify, {
+    projects,
+    ledger,
+    commitUndo: commitUndoCoordinator,
+    turnOrchestrator,
+  });
 
   // 7. 游戏工程、会话与安全 Undo 路由
   fastify.get("/projects", async () => ({ projects: projects.list() }));
@@ -605,6 +681,12 @@ export async function createMeowaDaemonApp(
     exporter,
     gameData,
     conversations,
+    ledger,
+    cas,
+    candidateWorkspaces,
+    godotSigner,
+    commitUndoCoordinator,
+    turnOrchestrator,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
       const addr = fastify.server.address();
@@ -616,6 +698,7 @@ export async function createMeowaDaemonApp(
       cloudAuth.dispose();
       await Promise.allSettled([godotPreviews.dispose(), webPreviews.dispose()]);
       await fastify.close();
+      await ledger.close();
     },
   };
 }

@@ -23,6 +23,10 @@ import path from "node:path";
 import type { Duplex } from "node:stream";
 import type { UndoDirtyHazard } from "../../shared/contracts.js";
 import type {
+  ClientDirtySuspendAck,
+  WorkspacePreviewScope,
+} from "../../shared/harness-contracts.js";
+import type {
   GodotDiagnosticEntry,
   GodotEngineSettingsStatus,
   GodotHeadlessSmokeResult,
@@ -498,13 +502,60 @@ export class GodotPreviewManager {
     }
   }
 
-  #session(projectId: string): GodotProjectSession {
-    let session = this.#sessions.get(projectId);
+  #scopeKey(projectId: string, scope: WorkspacePreviewScope = "main"): string {
+    return scope === "main" ? projectId : `${projectId}::${scope}`;
+  }
+
+  #session(projectId: string, scope: WorkspacePreviewScope = "main"): GodotProjectSession {
+    const key = this.#scopeKey(projectId, scope);
+    let session = this.#sessions.get(key);
     if (!session) {
-      session = new GodotProjectSession(projectId);
-      this.#sessions.set(projectId, session);
+      session = new GodotProjectSession(key);
+      this.#sessions.set(key, session);
     }
     return session;
+  }
+
+  /** 供 CommitAndUndoCoordinator 阶段 0 收集已连桥外部 Godot 编辑器的脏状态与挂起确认 */
+  async collectBridgeDirtySuspendAck(params: {
+    readonly projectId: string;
+    readonly expectedCommitSeq: number;
+    readonly affectedPaths: readonly string[];
+  }): Promise<readonly ClientDirtySuspendAck[]> {
+    const session = this.#sessions.get(params.projectId);
+    if (!session || session.activeBridgeSocket?.readyState !== WS_OPEN) {
+      return [];
+    }
+    const hazards = await this.inspectUndoDirtyHazards(params.projectId, params.affectedPaths);
+    return [
+      {
+        clientId: `godot_bridge:${params.projectId}`,
+        clientKind: "godot_bridge",
+        observedCommitSeq: params.expectedCommitSeq,
+        dirty: hazards.length > 0,
+        suspended: hazards.length === 0,
+        dirtyPaths: hazards.map((h) => h.targetPath),
+        ...(hazards[0] ? { detail: hazards[0].description } : {}),
+      },
+    ];
+  }
+
+  /** 合回或 Undo 落盘后通知在线已连桥 Godot 执行 rescan_assets 与场景重载 */
+  async syncBridgedExternalEditor(params: {
+    readonly projectId: string;
+    readonly changedPaths: readonly string[];
+  }): Promise<{ readonly connected: boolean; readonly synced: boolean }> {
+    const session = this.#sessions.get(params.projectId);
+    if (!session || session.activeBridgeSocket?.readyState !== WS_OPEN) {
+      return { connected: false, synced: false };
+    }
+    try {
+      await session.sendEditorBridgeCommand({ action: "rescan_assets" });
+      await this.reloadScenesAfterUndo(params.projectId, params.changedPaths, true);
+      return { connected: true, synced: true };
+    } catch {
+      return { connected: true, synced: false };
+    }
   }
 
   async #ensureWsPort(): Promise<number> {
@@ -607,8 +658,12 @@ export class GodotPreviewManager {
     return false;
   }
 
-  async getStatus(projectId: string): Promise<GodotPreviewStatus> {
-    const session = this.#sessions.get(projectId);
+  async getStatus(
+    projectId: string,
+    workspaceScope: WorkspacePreviewScope = "main",
+  ): Promise<GodotPreviewStatus> {
+    const sessionKey = this.#scopeKey(projectId, workspaceScope);
+    const session = this.#sessions.get(sessionKey);
     const binaryPath = await this.resolveGodotBinaryPath();
     const daemonPort = this.#options.getDaemonPort?.() ?? this.#fallbackWsPort;
     const isEmbeddedRunning =
@@ -616,7 +671,7 @@ export class GodotPreviewManager {
       session.previewChild !== null &&
       (session.lifecycleState === "embedded-active" || session.lifecycleState === "embedded-hwnd");
     const streamWsPath = isEmbeddedRunning
-      ? `/projects/${encodeURIComponent(projectId)}/godot/stream?token=${encodeURIComponent(session.streamToken)}&gen=${String(session.generation)}`
+      ? `/projects/${encodeURIComponent(sessionKey)}/godot/stream?token=${encodeURIComponent(session.streamToken)}&gen=${String(session.generation)}`
       : null;
 
     return {
@@ -842,6 +897,8 @@ export class GodotPreviewManager {
     readonly projectRoot?: string;
     readonly scenePath?: string;
     readonly frames?: number;
+    readonly fixedFps?: number;
+    readonly workspaceScope?: WorkspacePreviewScope;
   }): Promise<GodotHeadlessSmokeResult> {
     const godotBinaryPath = await this.resolveGodotBinaryPath();
     if (!godotBinaryPath) {
@@ -849,13 +906,24 @@ export class GodotPreviewManager {
         "Godot 4 executable not found. Install Godot 4.6 or configure the Godot binary path in Meowa settings.",
       );
     }
-    const session = this.#session(input.projectId);
+    const scope = input.workspaceScope ?? "main";
+    const sessionKey = this.#scopeKey(input.projectId, scope);
+    const session = this.#session(input.projectId, scope);
     const resolvedRoot = await this.resolveTargetGodotRoot(input.workspaceRoot, input.projectRoot);
-    await this.ensureGodotProjectBridge(input.projectId, input.workspaceRoot, resolvedRoot);
+    await this.ensureGodotProjectBridge(sessionKey, input.workspaceRoot, resolvedRoot);
     await this.#ensureAssetsImported(session, godotBinaryPath, resolvedRoot);
 
     const frames = Math.max(1, Math.min(600, Math.round(input.frames ?? 60)));
-    const args = ["--headless", "--path", resolvedRoot, "--quit-after", String(frames)];
+    const fixedFps = input.fixedFps ?? 60;
+    const args = [
+      "--headless",
+      "--path",
+      resolvedRoot,
+      "--fixed-fps",
+      String(fixedFps),
+      "--quit-after",
+      String(frames),
+    ];
     if (input.scenePath?.trim()) {
       args.push(input.scenePath.trim());
     }
@@ -927,8 +995,13 @@ export class GodotPreviewManager {
     readonly mode?: GodotPreviewMode;
     readonly detached?: boolean;
     readonly locale?: string;
+    readonly workspaceScope?: WorkspacePreviewScope;
+    readonly fixedFps?: number;
+    readonly deterministicSeed?: number;
   }): Promise<GodotPreviewStatus> {
-    await this.stopPreview(input.projectId);
+    const scope = input.workspaceScope ?? "main";
+    const sessionKey = this.#scopeKey(input.projectId, scope);
+    await this.stopPreview(input.projectId, scope);
 
     const godotBinaryPath = await this.resolveGodotBinaryPath();
     if (!godotBinaryPath) {
@@ -937,13 +1010,13 @@ export class GodotPreviewManager {
       );
     }
 
-    const session = this.#session(input.projectId);
+    const session = this.#session(input.projectId, scope);
     const wsPort = await this.#ensureWsPort();
     const resolvedProjectRoot = await this.resolveTargetGodotRoot(
       input.workspaceRoot,
       input.projectRoot,
     );
-    await this.ensureGodotProjectBridge(input.projectId, input.workspaceRoot, resolvedProjectRoot);
+    await this.ensureGodotProjectBridge(sessionKey, input.workspaceRoot, resolvedProjectRoot);
     await this.#ensureAssetsImported(session, godotBinaryPath, resolvedProjectRoot);
 
     session.generation += 1;
@@ -963,6 +1036,9 @@ export class GodotPreviewManager {
     session.previewMode = effectiveMode;
 
     const args = ["--path", resolvedProjectRoot];
+    if (input.fixedFps && input.fixedFps > 0) {
+      args.push("--fixed-fps", String(Math.round(input.fixedFps)));
+    }
     if (isNativeHwnd) {
       args.push("--single-window", "--position", "-32000,-32000");
     } else if (!isDetached) {
@@ -972,7 +1048,7 @@ export class GodotPreviewManager {
       args.push(session.activeScenePath);
     }
 
-    const playtestWsUrl = `ws://127.0.0.1:${String(wsPort)}/projects/${encodeURIComponent(input.projectId)}/godot/playtest-bridge`;
+    const playtestWsUrl = `ws://127.0.0.1:${String(wsPort)}/projects/${encodeURIComponent(sessionKey)}/godot/playtest-bridge`;
 
     const child = spawn(godotBinaryPath, args, {
       cwd: resolvedProjectRoot,
@@ -987,6 +1063,9 @@ export class GodotPreviewManager {
         MEOWA_PREVIEW_OFFSCREEN: isDetached || isNativeHwnd ? "0" : "1",
         MEOWA_PREVIEW_EMBED_HWND: isNativeHwnd ? "1" : "0",
         ...(input.locale ? { MEOWA_PREVIEW_LOCALE: input.locale } : {}),
+        ...(input.deterministicSeed !== undefined
+          ? { MEOWA_PLAYTEST_SEED: String(input.deterministicSeed) }
+          : {}),
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -1022,13 +1101,16 @@ export class GodotPreviewManager {
       await session.playtestController.waitForConnection(1500);
     }
 
-    return this.getStatus(input.projectId);
+    return this.getStatus(input.projectId, scope);
   }
 
-  async stopPreview(projectId: string): Promise<GodotPreviewStatus> {
-    const session = this.#sessions.get(projectId);
+  async stopPreview(
+    projectId: string,
+    workspaceScope: WorkspacePreviewScope = "main",
+  ): Promise<GodotPreviewStatus> {
+    const session = this.#sessions.get(this.#scopeKey(projectId, workspaceScope));
     if (!session) {
-      return this.getStatus(projectId);
+      return this.getStatus(projectId, workspaceScope);
     }
     session.generation += 1;
     session.playtestController.detachSocket();
@@ -1038,7 +1120,18 @@ export class GodotPreviewManager {
     if (child) {
       await terminateProjectProcess(child).catch(() => {});
     }
-    return this.getStatus(projectId);
+    return this.getStatus(projectId, workspaceScope);
+  }
+
+  /** 退出候选回合验证期时强制销毁该回合对应的 candidate:<runId> Godot 实例 */
+  async disposeCandidateScope(projectId: string, runId: string): Promise<void> {
+    const scope: WorkspacePreviewScope = `candidate:${runId}`;
+    const key = this.#scopeKey(projectId, scope);
+    const session = this.#sessions.get(key);
+    if (!session) return;
+    await this.stopPreview(projectId, scope);
+    session.playtestController.closeAllViewers();
+    this.#sessions.delete(key);
   }
 
   async runPlaytestSteps(input: {
@@ -1196,17 +1289,24 @@ export class GodotPreviewManager {
   }
 
   async removeProject(projectId: string): Promise<void> {
-    const session = this.#sessions.get(projectId);
-    if (!session) return;
-    await this.stopPreview(projectId);
-    session.playtestController.closeAllViewers();
-    for (const pending of session.pendingBridgeAcks.values()) {
-      pending.reject(new Error("Project removed."));
+    const matchingKeys = [...this.#sessions.keys()].filter(
+      (k) => k === projectId || k.startsWith(`${projectId}::`),
+    );
+    for (const key of matchingKeys) {
+      const session = this.#sessions.get(key);
+      if (!session) continue;
+      const scope =
+        key === projectId ? "main" : (key.slice(projectId.length + 2) as WorkspacePreviewScope);
+      await this.stopPreview(projectId, scope);
+      session.playtestController.closeAllViewers();
+      for (const pending of session.pendingBridgeAcks.values()) {
+        pending.reject(new Error("Project removed."));
+      }
+      session.pendingBridgeAcks.clear();
+      session.activeBridgeSocket?.close();
+      session.activeBridgeSocket = null;
+      this.#sessions.delete(key);
     }
-    session.pendingBridgeAcks.clear();
-    session.activeBridgeSocket?.close();
-    session.activeBridgeSocket = null;
-    this.#sessions.delete(projectId);
   }
 
   async dispose(): Promise<void> {

@@ -27,6 +27,10 @@ import {
 import type { RuntimeEventBus } from "../../shared/events.js";
 import { runNativeCliTurn } from "../agent-runtimes/drivers.js";
 import type { AgentRuntimeManager } from "../agent-runtimes/runtime-service.js";
+import type {
+  ActiveCandidateTurnHandle,
+  GameTurnOrchestrator,
+} from "../harness/game-turn-orchestrator.js";
 import type { MeowaMcpHub } from "../mcp/mcp-hub.js";
 import type { WorkspaceCheckpointStore } from "../workspace/checkpoints.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
@@ -58,6 +62,7 @@ export class ConversationService {
   readonly #activeAbortControllers = new Map<string, AbortController>();
   readonly #conversationsByProject = new Map<string, Map<string, StoredConversationRecord>>();
   #daemonLoopbackOrigin = "http://127.0.0.1:43210";
+  #turnOrchestrator: GameTurnOrchestrator | null = null;
 
   constructor(
     private readonly projects: ProjectRegistry,
@@ -76,6 +81,11 @@ export class ConversationService {
   /** 在守护进程成功绑定监听端口后同步真实回环地址（供本地 BYOS CLI 回调 /mcp/session/:id） */
   setDaemonLoopbackOrigin(origin: string): void {
     this.#daemonLoopbackOrigin = origin.replace(/\/+$/u, "");
+  }
+
+  /** 挂载候选工作区事务回合编排器，使正式对话入口统一走工程外 candidateRoot 隔离与验证合回 */
+  setTurnOrchestrator(orchestrator: GameTurnOrchestrator): void {
+    this.#turnOrchestrator = orchestrator;
   }
 
   /** 列出指定项目下的全部会话摘要 */
@@ -322,6 +332,44 @@ export class ConversationService {
     );
   }
 
+  /**
+   * 在四步 Undo Saga 的 session_rewound 阶段同步回拨对话记忆状态：
+   * 1. 清空外部 CLI 会话续接 ID（归档旧分支，杜绝 Claude/Codex resume 残留已回滚的文件记忆分裂）；
+   * 2. 对内置 Pi session.jsonl 追加归档回滚锚点（将旧 session.jsonl 移至回退备份，避免模型误以为已撤回代码仍在磁盘）。
+   */
+  async rewindConversationSessionToRevision(params: {
+    readonly projectId: string;
+    readonly conversationId: string;
+    readonly targetCommitSeq: number;
+  }): Promise<void> {
+    const map = await this.#ensureProjectLoaded(params.projectId);
+    const rec = map.get(params.conversationId);
+    if (!rec) return;
+
+    // 清除外部 CLI 续接令牌，下一轮从当前真实磁盘状态干净启动
+    rec.cliResumeIds = {};
+    rec.updatedAt = new Date().toISOString();
+    await this.#persistRecord(params.projectId, rec);
+
+    // 归档内置 Pi 会话分支日志，确保后续模型对话与回滚后的磁盘严格一致
+    const project = this.projects.require(params.projectId);
+    const sessionFile = path.join(
+      project.storagePath,
+      "pi-sessions",
+      params.conversationId,
+      "session.jsonl",
+    );
+    if (existsSync(sessionFile)) {
+      const archiveFile = path.join(
+        project.storagePath,
+        "pi-sessions",
+        params.conversationId,
+        `session.rewound-to-${String(params.targetCommitSeq)}-${Date.now()}.jsonl`,
+      );
+      await rename(sessionFile, archiveFile).catch(() => undefined);
+    }
+  }
+
   async #executeUnifiedTurn(params: {
     readonly project: ProjectState;
     readonly rec: StoredConversationRecord;
@@ -339,6 +387,7 @@ export class ConversationService {
     const trusted = isProjectTrustedToRun(project);
     const shouldCaptureCheckpoint = trusted && mode !== "plan";
     let beforeCommitId: string | undefined;
+    let candidateTurn: ActiveCandidateTurnHandle | undefined;
 
     const finalizeCheckpointIfChanged = async () => {
       if (!beforeCommitId) return undefined;
@@ -379,11 +428,36 @@ export class ConversationService {
         );
       }
 
+      const needsCandidateSandbox =
+        this.#turnOrchestrator !== null &&
+        trusted &&
+        (mode !== "plan" || isAgentRuntimeId(selectedModelRef.provider));
+
+      if (needsCandidateSandbox && this.#turnOrchestrator) {
+        candidateTurn = await this.#turnOrchestrator.beginCandidateTurn({
+          project,
+          conversationId: rec.id,
+          mode,
+          driverKind: isAgentRuntimeId(selectedModelRef.provider)
+            ? selectedModelRef.provider
+            : "pi-builtin",
+        });
+        if (mode === "plan") {
+          await this.#turnOrchestrator.setTurnCandidateReadOnly(candidateTurn.runId, true);
+        }
+      }
+
+      const executionProject: ProjectState = candidateTurn
+        ? { ...project, workspacePath: candidateTurn.candidate.candidateRoot }
+        : project;
+
       if (isAgentRuntimeId(selectedModelRef.provider)) {
         await this.#runViaNativeCli({
           runtimeId: selectedModelRef.provider,
           modelId: selectedModelRef.id,
-          project,
+          project: executionProject,
+          cwdOverride: executionProject.workspacePath,
+          envOverrides: candidateTurn?.driverEnvOverrides,
           rec,
           prompt,
           mode,
@@ -394,7 +468,9 @@ export class ConversationService {
       } else {
         await this.#runViaPiSdk({
           selectedModelRef,
-          project,
+          project: executionProject,
+          mainProject: project,
+          candidateRunId: candidateTurn?.runId,
           rec,
           prompt,
           mode,
@@ -404,12 +480,39 @@ export class ConversationService {
         });
       }
 
+      if (candidateTurn && this.#turnOrchestrator) {
+        if (mode === "plan" || abortController.signal.aborted) {
+          await this.#turnOrchestrator.discardCandidateTurn(candidateTurn.runId, "cancelled");
+          candidateTurn = undefined;
+        } else {
+          const committed = await this.#turnOrchestrator.freezeVerifyAndCommitTurn({
+            project,
+            runId: candidateTurn.runId,
+          });
+          candidateTurn = undefined;
+          if (committed.status === "conflict") {
+            throw new Error(
+              `候选回合合回冲突拦截 (${committed.stage}): ${committed.reason}`,
+            );
+          }
+        }
+      }
+
       const checkpoint = await finalizeCheckpointIfChanged();
       this.#patchAssistantItem(rec, assistantItemId, {
         status: abortController.signal.aborted ? "cancelled" : "completed",
         ...(checkpoint ? { checkpoint } : {}),
       });
     } catch (err) {
+      if (candidateTurn && this.#turnOrchestrator) {
+        await this.#turnOrchestrator
+          .discardCandidateTurn(
+            candidateTurn.runId,
+            abortController.signal.aborted ? "cancelled" : "failed",
+            err instanceof Error ? err.message : String(err),
+          )
+          .catch(() => undefined);
+      }
       // 即使回合中途报错或被用户取消，只要已产生磁盘变更，依然补拍 after 快照以便用户一键 Undo 回退半成品
       const checkpoint = await finalizeCheckpointIfChanged();
       const cancelled = abortController.signal.aborted;
@@ -432,6 +535,8 @@ export class ConversationService {
     readonly runtimeId: AgentRuntimeId;
     readonly modelId: string;
     readonly project: ProjectState;
+    readonly cwdOverride?: string;
+    readonly envOverrides?: Readonly<Record<string, string>>;
     readonly rec: StoredConversationRecord;
     readonly prompt: string;
     readonly mode: PromptMode;
@@ -481,6 +586,8 @@ export class ConversationService {
         runtimeId: params.runtimeId,
         executable,
         project: params.project,
+        cwdOverride: params.cwdOverride,
+        envOverrides: params.envOverrides,
         prompt: effectivePrompt,
         mode: params.mode,
         modelId: params.modelId,
@@ -530,6 +637,8 @@ export class ConversationService {
   async #runViaPiSdk(params: {
     readonly selectedModelRef: AgentModelRef;
     readonly project: ProjectState;
+    readonly mainProject?: ProjectState;
+    readonly candidateRunId?: string;
     readonly rec: StoredConversationRecord;
     readonly prompt: string;
     readonly mode: PromptMode;
@@ -552,14 +661,17 @@ export class ConversationService {
     await mkdir(sessionDir, { recursive: true });
     const sessionManager = SessionManager.open(path.join(sessionDir, "session.jsonl"));
 
-    const trusted = isProjectTrustedToRun(params.project);
+    const authProject = params.mainProject ?? params.project;
+    const trusted = isProjectTrustedToRun(authProject);
+    // 安全红线：未信任工程必须显式设置 projectTrusted: false 并关闭扩展/技能/模板发现，阻断加载前代码执行！
     const sessionSettings = trusted
       ? SettingsManager.inMemory(
-          SettingsManager.create(params.project.workspacePath, this.#piAgentDir).getGlobalSettings(),
+          SettingsManager.create(authProject.workspacePath, this.#piAgentDir).getGlobalSettings(),
+          { projectTrusted: true },
         )
-      : SettingsManager.inMemory({});
+      : SettingsManager.inMemory({}, { projectTrusted: false });
 
-    const dynamicSkillPrompt = await this.#buildDynamicSkillGuidance(params.project);
+    const dynamicSkillPrompt = await this.#buildDynamicSkillGuidance(authProject);
     const appendPrompts = [
       `You are working inside Meowa Studio on game project "${params.project.name}" at ${params.project.workspacePath}.`,
       ...(dynamicSkillPrompt ? [dynamicSkillPrompt] : []),
@@ -570,6 +682,14 @@ export class ConversationService {
       cwd: params.project.workspacePath,
       agentDir: this.#piAgentDir,
       settingsManager: sessionSettings,
+      ...(!trusted
+        ? {
+            noExtensions: true,
+            noSkills: true,
+            noPromptTemplates: true,
+            noThemes: true,
+          }
+        : {}),
       appendSystemPrompt: appendPrompts,
       agentsFilesOverride: ({ agentsFiles }) => ({
         agentsFiles: trusted
@@ -590,17 +710,32 @@ export class ConversationService {
         : ["read", "write", "edit", "bash"];
 
     const allowedToolNames = [...baseToolNames, ...hubTools.map((t) => t.name)];
+    const baseBashDef =
+      params.mode === "plan"
+        ? null
+        : (createBashToolDefinition(params.project.workspacePath, {
+            spawnHook: (ctx) => ({
+              ...ctx,
+              env: sanitizeChildProcessEnv(ctx.env),
+            }),
+          }) as ToolDefinition);
+
+    // 若候选回合处于 lazy_overlay 模式，首次执行任意 bash 命令前自动将延迟大素材补齐为完整独立物理树
+    const wrappedBashDef: ToolDefinition | null =
+      baseBashDef && params.candidateRunId && this.#turnOrchestrator
+        ? {
+            ...baseBashDef,
+            execute: async (...execArgs: Parameters<ToolDefinition["execute"]>) => {
+              await this.#turnOrchestrator!.promoteTurnCandidateToFullTree(
+                params.candidateRunId!,
+              );
+              return baseBashDef.execute(...execArgs);
+            },
+          }
+        : baseBashDef;
+
     const customTools: ToolDefinition[] = [
-      ...(params.mode === "plan"
-        ? []
-        : [
-            createBashToolDefinition(params.project.workspacePath, {
-              spawnHook: (ctx) => ({
-                ...ctx,
-                env: sanitizeChildProcessEnv(ctx.env),
-              }),
-            }) as ToolDefinition,
-          ]),
+      ...(wrappedBashDef ? [wrappedBashDef] : []),
       ...hubTools,
     ];
 

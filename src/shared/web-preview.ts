@@ -1,4 +1,5 @@
 // Web / HTML5 / Godot WebGL 实时预览服务器、反向代理桥与自动化试玩（game_use）跨进程契约
+import type { WorkspacePreviewScope } from "./harness-contracts.js";
 
 /** Web 预览底层宿主类型：纯静态目录服务 vs 外部开发构建脚本（如 vite / bun dev） */
 export type WebPreviewServerMode = "static" | "command";
@@ -42,6 +43,10 @@ export interface StartWebPreviewRequest {
   readonly coopCoep?: boolean;
   /** 对于外部导入/Remix 工程，用户显式确认允许执行 package.json 脚本 */
   readonly trustUntrustedScripts?: boolean;
+  /** 预览实例隔离作用域（默认 "main"，候选回合验证使用 "candidate:<runId>"，互不抢占端口与会话） */
+  readonly workspaceScope?: WorkspacePreviewScope;
+  /** 候选工作区预览时覆盖的磁盘根目录（省略时使用 project.workspacePath） */
+  readonly workspaceRootOverride?: string;
 }
 
 /** game_use 自动化试玩支持的单步操作指令 */

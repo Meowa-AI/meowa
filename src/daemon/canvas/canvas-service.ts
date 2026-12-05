@@ -31,6 +31,7 @@ import {
   type ProjectState,
   type UndoDirtyHazard,
 } from "../../shared/contracts.js";
+import type { ClientDirtySuspendAck } from "../../shared/harness-contracts.js";
 import { PROJECT_PATHS } from "../../shared/project-layout.js";
 import type { MeowaCloudV2Client } from "../meowa-cloud/v2-client.js";
 import {
@@ -160,7 +161,8 @@ export class CanvasWorkspaceService {
     private readonly onWorkspaceMutated?: (
       projectId: string,
       changedPaths: readonly string[],
-    ) => void,
+      workspacePath: string,
+    ) => Promise<void> | void,
   ) {}
 
   /** 登记或清除前端正在编辑的未保存草稿状态 */
@@ -205,6 +207,35 @@ export class CanvasWorkspaceService {
       }
     }
     return hazards;
+  }
+
+  /** 供 CommitAndUndoCoordinator 阶段 0 收集画布与子工坊未保存草稿的 dirty/suspend ACK */
+  async collectCanvasDirtySuspendAck(params: {
+    readonly projectId: string;
+    readonly expectedCommitSeq: number;
+    readonly affectedPaths: readonly string[];
+  }): Promise<readonly ClientDirtySuspendAck[]> {
+    const hazards = await this.inspectUndoDirtyHazards(params.projectId, params.affectedPaths);
+    if (hazards.length === 0) {
+      return [
+        {
+          clientId: `canvas_workbench:${params.projectId}`,
+          clientKind: "canvas",
+          observedCommitSeq: params.expectedCommitSeq,
+          dirty: false,
+          suspended: true,
+        },
+      ];
+    }
+    return hazards.map((h, idx) => ({
+      clientId: `canvas_draft:${params.projectId}:${String(idx)}`,
+      clientKind: h.source === "workshop-draft" ? "workshop" : "canvas",
+      observedCommitSeq: params.expectedCommitSeq,
+      dirty: true,
+      suspended: false,
+      dirtyPaths: [h.targetPath],
+      detail: h.description,
+    }));
   }
 
   /**
@@ -287,7 +318,7 @@ export class CanvasWorkspaceService {
         ...(expectedSha256 ? { expectedSha256 } : {}),
       },
     ]);
-    this.onWorkspaceMutated?.(project.id, res.writtenPaths);
+    await this.onWorkspaceMutated?.(project.id, res.writtenPaths, project.workspacePath);
     return { board: validated, sha256: res.sha256ByPath[relPath]! };
   }
 
@@ -355,7 +386,11 @@ export class CanvasWorkspaceService {
     if (touched) {
       await this.saveBoard(params.project, { ...board, elements: nextElements });
     } else {
-      this.onWorkspaceMutated?.(params.project.id, res.writtenPaths);
+      await this.onWorkspaceMutated?.(
+        params.project.id,
+        res.writtenPaths,
+        params.project.workspacePath,
+      );
     }
 
     return { sha256: newSha, wordCount };
@@ -464,7 +499,11 @@ export class CanvasWorkspaceService {
     if (touched) {
       await this.saveBoard(params.project, { ...board, elements: nextElements });
     } else {
-      this.onWorkspaceMutated?.(params.project.id, res.writtenPaths);
+      await this.onWorkspaceMutated?.(
+        params.project.id,
+        res.writtenPaths,
+        params.project.workspacePath,
+      );
     }
 
     return {
@@ -560,7 +599,11 @@ export class CanvasWorkspaceService {
       params.project.workspacePath,
       atomicBatch,
     );
-    this.onWorkspaceMutated?.(params.project.id, writeResult.writtenPaths);
+    await this.onWorkspaceMutated?.(
+      params.project.id,
+      writeResult.writtenPaths,
+      params.project.workspacePath,
+    );
 
     return {
       assetId: safeId,
@@ -594,7 +637,7 @@ export class CanvasWorkspaceService {
     await this.coordinator.writeBatchAtomically(params.project.workspacePath, [
       { relativePath: cleanRel, content: fixed.pngBytes },
     ]);
-    this.onWorkspaceMutated?.(params.project.id, [cleanRel]);
+    await this.onWorkspaceMutated?.(params.project.id, [cleanRel], params.project.workspacePath);
     const report = await checkPixelArtPngBytes(fixed.pngBytes, params.expectations ?? {});
     return { report, fixedRelativePath: cleanRel };
   }
