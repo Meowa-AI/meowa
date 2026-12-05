@@ -6,6 +6,10 @@ import type { ProjectState } from "../../shared/contracts.js";
 import type { GodotAuthoritativeSceneOp } from "../../shared/harness-contracts.js";
 import type { RegisteredMeowaTool } from "../mcp/mcp-hub.js";
 import type { GameTurnOrchestrator } from "./game-turn-orchestrator.js";
+import {
+  HysteresisImageOffloader,
+  ToolOutputSpillManager,
+} from "./multimodal-context-engine.js";
 
 function jsonToolResult(payload: unknown) {
   return {
@@ -17,6 +21,10 @@ function jsonToolResult(payload: unknown) {
 export function createHarnessRegisteredTools(
   project: ProjectState,
   orchestrator: GameTurnOrchestrator,
+  contextServices?: {
+    readonly spillManager: ToolOutputSpillManager;
+    readonly imageOffloader: HysteresisImageOffloader;
+  },
 ): RegisteredMeowaTool[] {
   return [
     {
@@ -139,5 +147,70 @@ export function createHarnessRegisteredTools(
         },
       }),
     },
+    ...(contextServices
+      ? [
+          {
+            readOnlySafe: true,
+            definition: defineTool({
+              name: "meowa_read_spilled_output",
+              label: "Read Spilled Tool Output",
+              description:
+                "Read a specific line range from an oversized command or log output that was spilled to disk.",
+              parameters: Type.Object({
+                spillId: Type.String({ description: "Spill identifier returned in tool output." }),
+                startLine: Type.Optional(Type.Number({ minimum: 1 })),
+                endLine: Type.Optional(Type.Number({ minimum: 1 })),
+              }),
+              execute: async (_callId, input, signal) => {
+                signal?.throwIfAborted();
+                const text = await contextServices.spillManager.readSpilledRange({
+                  projectStoragePath: project.storagePath,
+                  spillId: input.spillId,
+                  startLine: input.startLine,
+                  endLine: input.endLine,
+                });
+                return { content: [{ type: "text" as const, text }], details: { spillId: input.spillId } };
+              },
+            }),
+          },
+          {
+            readOnlySafe: true,
+            definition: defineTool({
+              name: "recall_image",
+              label: "Recall Offloaded Playtest Image",
+              description:
+                "Recall a historical playtest screenshot that was batch-offloaded by the hysteresis image budget manager.",
+              parameters: Type.Object({
+                conversationId: Type.String({ description: "Active conversation ID." }),
+                imageId: Type.String({ description: "Image ID from the offloaded placeholder." }),
+                branchEpoch: Type.Optional(Type.Number({ minimum: 1 })),
+              }),
+              execute: async (_callId, input, signal) => {
+                signal?.throwIfAborted();
+                const recalled = await contextServices.imageOffloader.recallAuthorizedImage({
+                  projectStoragePath: project.storagePath,
+                  conversationId: input.conversationId,
+                  branchEpoch: input.branchEpoch,
+                  imageId: input.imageId,
+                });
+                return {
+                  content: [
+                    {
+                      type: "text" as const,
+                      text: `Recalled image ${input.imageId} (${String(recalled.byteLength)} bytes, ${recalled.mimeType}).`,
+                    },
+                    {
+                      type: "image" as const,
+                      data: recalled.base64Data,
+                      mimeType: recalled.mimeType,
+                    },
+                  ],
+                  details: { imageId: input.imageId, byteLength: recalled.byteLength },
+                };
+              },
+            }),
+          },
+        ]
+      : []),
   ];
 }

@@ -168,6 +168,7 @@ export function evaluateVerificationStopGate(params: {
 
 export interface ActiveCandidateTurnHandle {
   readonly runId: string;
+  readonly slotId: string;
   readonly projectId: string;
   readonly conversationId: string;
   readonly mode: PromptMode;
@@ -242,7 +243,7 @@ export class GameTurnOrchestrator {
         ...(errorDetail ? { errorDetail } : {}),
       })
       .catch(() => undefined);
-    await this.candidates.cleanupCandidate(handle.projectId, runId);
+    await this.candidates.cleanupCandidate(handle.projectId, handle.slotId);
   }
 
   /**
@@ -251,6 +252,7 @@ export class GameTurnOrchestrator {
   async beginCandidateTurn(params: {
     readonly project: ProjectState;
     readonly conversationId: string;
+    readonly stableSlotId?: string;
     readonly mode?: PromptMode;
     readonly driverKind?: string;
     readonly tier?: CandidateMaterializationTier;
@@ -267,6 +269,7 @@ export class GameTurnOrchestrator {
     );
 
     const runId = `run_${randomUUID()}`;
+    const slotId = params.stableSlotId?.trim() || runId;
     const driverKind = params.driverKind ?? "pi-builtin";
     const tier: CandidateMaterializationTier =
       params.tier ?? (driverKind === "pi-builtin" ? "lazy_overlay" : "full_isolated");
@@ -274,6 +277,7 @@ export class GameTurnOrchestrator {
     const candidate = await this.candidates.materializeCandidate({
       projectId: params.project.id,
       runId,
+      stableSlotId: slotId,
       mainWorkspaceRoot: params.project.workspacePath,
       tier,
       ...(params.copyWarnThresholdBytes !== undefined
@@ -314,6 +318,7 @@ export class GameTurnOrchestrator {
 
     const handle: ActiveCandidateTurnHandle = {
       runId,
+      slotId,
       projectId: params.project.id,
       conversationId: params.conversationId,
       mode,
@@ -692,7 +697,7 @@ export class GameTurnOrchestrator {
     } finally {
       this.#activeTurns.delete(handle.runId);
       if (params.cleanupCandidateAfter !== false) {
-        await this.candidates.cleanupCandidate(handle.projectId, handle.runId);
+        await this.candidates.cleanupCandidate(handle.projectId, handle.slotId);
       }
     }
   }

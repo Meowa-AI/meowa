@@ -1,8 +1,8 @@
 # Meowa 游戏开发专属 Harness 架构演进与安全规范（Game-Dev Native Harness Spec）
 
 > **目标仓库**：`D:\develop\meowa`  
-> **版本状态**：v1.1 定稿（融合 `meowa`、`meowa-desktop-app`、`deepseek-harness`、`ohmygame` 与 `hermes-agent` 五仓源码级精粹，经九轮零 P0/P1 安全收敛与四项性能/手感/缓存增强拍板）  
-> **关联文档**：[architecture-plan.md](./architecture-plan.md) · [architecture-review-report.md](./architecture-review-report.md)
+> **版本状态**：v1.2 定稿（融合 `meowa`、`meowa-desktop-app`、`deepseek-harness`、`ohmygame` 与 `hermes-agent` 五仓源码精粹，经三模独立源码交叉审计纠偏与安全收紧）  
+> **关联文档**：[architecture-plan.md](./architecture-plan.md) · [architecture-review-report.md](./architecture-review-report.md) · [game-harness-comparative-analysis.md](./game-harness-comparative-analysis.md)
 
 ---
 
@@ -76,18 +76,21 @@
 3. **`GameTuning` 免重启实时手感热调参（`data/tuning.json`）**：
    - 标准化数值参数契约（`id, label, category, value, min, max, step`），Agent 通过 MCP 工具声明关键玩法手感参数；右侧预览面板渲染实时调参抽屉，拖动滑块通过 Web `postMessage`（`window.__MEOWA_TUNING__`）与 Godot `meowa_bridge` 零延迟热推入运行态，确认后经 `CommitAndUndoCoordinator` 原子落盘并记入 `projectCommitSeq`（`workshop_save`）。
 
-### 2.6 Prompt Cache 字节稳定纪律、滞回多模态预算与 `Auxiliary` 路由
+### 2.6 Prompt Cache 字节稳定纪律、滞回多模态预算、安全 PTC 与 `Auxiliary` 路由
 
-1. **单会话字节稳定前缀铁律**：
-   - 同一会话内系统提示词（仅注入轻量 `gameDesignMetadata` 索引而非整篇 GDD）与 `tools[]` 定义保持字节级恒定；
-   - 切换 `Plan` 与 `Default` 模式不增删 `tools[]`，改在用户消息边界附加 `<mode_switch>` 标签，并由工具执行器入口硬性拦截 `Plan` 或未信任工程的一切非只读调用；外部 CLI `resume` 轮次不重复前置拼接 `SKILL.md`；内置 `Pi` 会话支持 **15 分钟空闲热驻留**（Undo 回拨时同步淘汰失效缓存）。
-2. **高低水位批量滞回 `PlaytestImageOffloader` + `recall_image` + `Spill` + `RunawayStreamWatch`**：
-   - 工具输出 `> 4 KiB` 落盘 `Spill` 并暴露按行按需读取工具；
-   - 历史试玩截图在模型投影层采用**高低水位批量滞回淘汰**（超过高水位 `16 MiB` 或 `32` 张图时一次性淘汰旧试玩帧至低水位 `8 MiB` / `16` 张，保留用户附图与最近 2 次试玩观测，存入 CAS 并暴露只读 `recall_image(imageId)` 按需回看，自动清理空图像节点兼容多供应商协议）；
-   - 流式输出挂载 `O(N)` 锚点周期复读熔断器 `RunawayStreamWatch`（校验唯一行占比 `<= 0.5` 防误伤配表），触发后立即中止并消毒历史占位。
-3. **`Auxiliary` 辅助小模型路由与 `tool_search` 渐进工具桥**：
-   - `ModelCatalogService` 增设轻量 `auxiliary` 槽位（优先自动路由已配置的 Flash / Haiku / Mini 模型，无配置时平滑回退主模型，零主对话流 UI 干扰），承接标题生成、80% 压缩摘要、卸载帧状态提取与技能策展；
-   - 常驻窄腰高频核心工具，低频工坊与外部 MCP 扩展工具支持通过本地 BM25 `tool_search / tool_describe / tool_call` 渐进按需发现。
+1. **按信任域锁定的单会话字节稳定前缀铁律（由 `test/prompt-surface.test.ts` 快照门禁强制守护）**：
+   - **信任状态为会话级常量**：未信任工程（`!trustedAt`）显式传入 `{ projectTrusted: false, noExtensions: true }`，会话固定暴露纯只读工具子集（结构性零写盘且天然不破缓存）；已信任工程（`trustedAt`）单会话内系统提示词与 `tools[]` 定义保持 **100% 字节级恒定**；
+   - **动态元数据严格归位用户消息层**：系统提示词严禁包含任何随编辑变化的 `revision`、动态 `runId` 或 `Plan` 提示词；`gameDesignMetadata`（含 GDD 版本哈希）、`<mode_switch>`、单次 `<workspace-restore-notice>`（Undo 后不擦除对话上下文，改为单次提醒重读磁盘）与跨运行时确定性 `<conversation-handoff>` 统一追加在用户消息边界；
+   - **双入口硬拦截 `Plan` 模式 + 15 分钟热驻留**：已信任工程切换 `Plan <-> Default` 时保持 `tools[]` 不变，同时在 **`Pi` `pi.on("tool_call")`（`try/catch` 均显式返回 `{ block: true }`）+ `MeowaMcpHub` 执行入口**双层硬拦截一切非只读工具与 `bash`；外部 CLI `resume` 轮次不重复拼接技能；内置 `Pi` 支持 **15 分钟空闲热驻留**（Undo、模型切换或信任变更时立即销毁失效）。
+2. **持久化分支级高低水位 `PlaytestImageOffloader`（`20MiB/64 -> 10MiB/32`）+ 空白帧像素预检 + 豁免 `read` 的 `Spill` + `RunawayStreamWatch`**：
+   - `SpillManager` **豁免 `read` 类工具**，仅对超 `16 KiB`（单文件上限 `5 MiB`）的命令/构建日志/外部 MCP 输出落盘并返回首尾摘录；
+   - 试玩与预览 PNG 截图内嵌 0ms 纯 JS 像素方差预检 `analyzePngBlankFrame`（`10,000` 像素采样，`opaqueRatio < 0.01 || luminanceVariance < 1.0 => likelyBlank: true`）；
+   - 历史试玩截图采用持久化至会话账本的**高低水位批量滞回淘汰**（超 `20 MiB` / `64` 张一次性淘汰至 `10 MiB` / `32` 张，单请求硬上限 `32 MiB`，仅保护最新一条用户消息附图 + 最近 2 次试玩观测，存入 CAS 并暴露绑定会话/分支纪元的只读 `recall_image`）；
+   - `RunawayStreamWatch` **仅挂载于可见 `text_delta` 与 `thinking_delta`**（`16,000` 字符起检、`64 KiB` 尾窗、唯一行率 `<= 0.5`），触发后立即中止并以固定无毒占位串替换，严禁挂载于工具 JSON 参数以免误杀大型关卡数据。
+3. **`Auxiliary` 同供应商优先小模型路由、`tool_search` 渐进桥与 Node `--permission` 进程级安全 PTC**：
+   - `ModelCatalogService` 增设 `auxiliary` 槽位（默认仅在同一已授权供应商内匹配轻量模型，防跨供应商静默外发，零主对话流 UI 干扰）；
+   - 低频工坊与外部 MCP 工具支持通过本地 BM25 `tool_search / tool_describe / tool_call(calls[])` 渐进按需调用（禁外部 `$ref`，底层权限二次重验）；
+   - Phase 2 `run_game_script`（PTC）**严禁在宿主进程内裸跑易逃逸的 `node:vm`**，统一运行于 **Node 24 原生 `--permission` 零文件/零网络/零子进程权限的独立受限子进程**（通过纯 stdio JSON-RPC 调用受控宿主工具桥，并在宿主侧通过 `tool_errors_since` 显影脚本内吞没的工具失败）。
 
 ### 2.7 安全红线、`safeStorage` 凭据 Broker 与 `SkillsGuard` 技能治理
 

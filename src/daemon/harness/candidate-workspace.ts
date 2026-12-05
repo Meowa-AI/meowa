@@ -143,6 +143,8 @@ export class CandidateWorkspaceManager {
   async materializeCandidate(params: {
     readonly projectId: string;
     readonly runId: string;
+    /** 可选稳定目录槽位（如单会话顺序回合共用 conv_<conversationId>，确保跨轮热会话 cwd 字节级恒定） */
+    readonly stableSlotId?: string;
     readonly mainWorkspaceRoot: string;
     readonly tier?: CandidateMaterializationTier;
     readonly lazyBinaryThresholdBytes?: number;
@@ -152,10 +154,11 @@ export class CandidateWorkspaceManager {
     const lazyThreshold =
       params.lazyBinaryThresholdBytes ?? DEFAULT_LAZY_BINARY_THRESHOLD_BYTES;
     const realMain = await realpath(params.mainWorkspaceRoot);
-    const candidateRoot = path.join(this.#candidatesBaseDir, params.projectId, params.runId, "tree");
-    const ephemeralTempDir = path.join(this.#candidatesBaseDir, params.projectId, params.runId, "tmp");
+    const slotFolder = params.stableSlotId?.trim() || params.runId;
+    const candidateRoot = path.join(this.#candidatesBaseDir, params.projectId, slotFolder, "tree");
+    const ephemeralTempDir = path.join(this.#candidatesBaseDir, params.projectId, slotFolder, "tmp");
 
-    await rm(path.join(this.#candidatesBaseDir, params.projectId, params.runId), {
+    await rm(path.join(this.#candidatesBaseDir, params.projectId, slotFolder), {
       recursive: true,
       force: true,
     });
@@ -744,8 +747,8 @@ export class CandidateWorkspaceManager {
     await walk(candidateRoot);
   }
 
-  async cleanupCandidate(projectId: string, runId: string): Promise<void> {
-    const runDir = path.join(this.#candidatesBaseDir, projectId, runId);
+  async cleanupCandidate(projectId: string, runOrSlotId: string): Promise<void> {
+    const runDir = path.join(this.#candidatesBaseDir, projectId, runOrSlotId);
     await this.setCandidateReadOnly(runDir, false).catch(() => undefined);
     await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
   }

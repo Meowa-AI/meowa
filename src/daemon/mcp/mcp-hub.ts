@@ -349,6 +349,99 @@ export class MeowaMcpHub {
     }
   }
 
+  /**
+   * 为字节恒定 Prompt Cache 会话收集工具目录：
+   * - 未信任工程（trusted === false）：物理仅暴露 readOnlySafe 工具且剔除外部 MCP（结构性防御 + 恒定表面）；
+   * - 已信任工程（trusted === true）：暴露完整恒定工具表，并通过 getDynamicMode 在每次执行入口硬性拦截 Plan 模式下的非只读调用！
+   */
+  async collectSessionStableTools(params: {
+    readonly project: ProjectState;
+    readonly trusted: boolean;
+    readonly getDynamicMode: () => PromptMode;
+  }): Promise<{
+    readonly tools: readonly ToolDefinition[];
+    readonly readOnlyToolNames: ReadonlySet<string>;
+  }> {
+    const tools: ToolDefinition[] = [];
+    const readOnlyToolNames = new Set<string>(["read", "grep", "find", "ls"]);
+
+    for (const provider of this.#providers) {
+      const items = await provider(params.project);
+      for (const item of items) {
+        if (!params.trusted && !item.readOnlySafe) {
+          continue;
+        }
+        if (item.readOnlySafe) {
+          readOnlyToolNames.add(item.definition.name);
+          tools.push(item.definition);
+          continue;
+        }
+        const rawDef = item.definition;
+        tools.push({
+          ...rawDef,
+          execute: async (...execArgs: Parameters<ToolDefinition["execute"]>) => {
+            if (params.getDynamicMode() === "plan") {
+              throw new Error(
+                `PLAN_MODE_READ_ONLY: Mutating tool "${rawDef.name}" is blocked while conversation is in Plan mode.`,
+              );
+            }
+            return rawDef.execute(...execArgs);
+          },
+        });
+      }
+    }
+
+    if (params.trusted) {
+      for (const srv of this.#externalServers) {
+        if (!srv.enabled) continue;
+        if (!this.#externalToolCache.has(srv.id)) {
+          await this.refreshExternalServerTools(srv.id).catch(() => undefined);
+        }
+        const cached = this.#externalToolCache.get(srv.id);
+        if (!cached) continue;
+
+        const safeSlug = srv.name.toLowerCase().replace(/[^a-z0-9_]+/gu, "_");
+        for (const extTool of cached.tools) {
+          const bridgedName = `ext_${safeSlug}_${extTool.name}`;
+          const cleanDesc = (extTool.description || `External MCP tool from ${srv.name}`)
+            .replace(/[\u0000-\u001F\u007F]/gu, " ")
+            .slice(0, 500);
+          tools.push(
+            defineTool({
+              name: bridgedName,
+              label: `${srv.name}: ${extTool.name}`,
+              description: cleanDesc,
+              parameters: Type.Unsafe<Record<string, unknown>>(extTool.inputSchema as never),
+              execute: async (_callId, input) => {
+                if (params.getDynamicMode() === "plan") {
+                  throw new Error(
+                    `PLAN_MODE_READ_ONLY: External MCP tool "${bridgedName}" is blocked in Plan mode.`,
+                  );
+                }
+                const res = (await callExternalMcpRpc(srv, "tools/call", {
+                  name: extTool.name,
+                  arguments: input ?? {},
+                })) as { isError?: boolean; content?: Array<{ type: "text"; text: string }> };
+                const content = Array.isArray(res?.content)
+                  ? res.content
+                  : [{ type: "text" as const, text: JSON.stringify(res ?? null) }];
+                if (res?.isError === true) {
+                  const errMsg =
+                    content.find((c) => c.type === "text")?.text ??
+                    `External MCP tool "${extTool.name}" reported an error.`;
+                  throw new Error(errMsg);
+                }
+                return { details: undefined, content };
+              },
+            }),
+          );
+        }
+      }
+    }
+
+    return { tools, readOnlyToolNames };
+  }
+
   /** 汇总当前项目在指定对话模式（常规执行 vs Plan 只读）下可用的全部自定义工具（供 Pi 与 CLI 共用） */
   async collectProjectTools(
     project: ProjectState,
@@ -513,7 +606,12 @@ export class MeowaMcpHub {
     }
 
     if (rpc.method === "tools/list") {
-      const tools = await this.collectProjectTools(lease.project, lease.mode);
+      const trusted = Boolean(lease.project.trustedAt);
+      const { tools } = await this.collectSessionStableTools({
+        project: lease.project,
+        trusted,
+        getDynamicMode: () => lease.mode,
+      });
       return {
         statusCode: 200,
         payload: {
@@ -539,7 +637,12 @@ export class MeowaMcpHub {
           ? callParams.arguments
           : {};
 
-      const tools = await this.collectProjectTools(lease.project, lease.mode);
+      const trusted = Boolean(lease.project.trustedAt);
+      const { tools, readOnlyToolNames } = await this.collectSessionStableTools({
+        project: lease.project,
+        trusted,
+        getDynamicMode: () => lease.mode,
+      });
       const target = tools.find((t) => t.name === toolName);
       if (!target) {
         return {
@@ -549,7 +652,26 @@ export class MeowaMcpHub {
             id,
             result: {
               isError: true,
-              content: [{ type: "text", text: `Tool "${toolName}" is not available in current mode.` }],
+              content: [{ type: "text", text: `Tool "${toolName}" is not available in current trust domain.` }],
+            },
+          },
+        };
+      }
+
+      if (lease.mode === "plan" && !readOnlyToolNames.has(toolName)) {
+        return {
+          statusCode: 200,
+          payload: {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `PLAN_MODE_READ_ONLY: Tool "${toolName}" is blocked while conversation is in Plan mode.`,
+                },
+              ],
             },
           },
         };

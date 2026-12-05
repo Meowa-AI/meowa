@@ -42,6 +42,7 @@ import { GameTurnOrchestrator } from "./harness/game-turn-orchestrator.js";
 import { GodotAuthoritativeSigner } from "./harness/godot-authoritative-signer.js";
 import { registerHarnessRoutes } from "./harness/harness-routes.js";
 import { createHarnessRegisteredTools } from "./harness/harness-tools.js";
+import { HysteresisImageOffloader } from "./harness/multimodal-context-engine.js";
 import { ImmutableCasStore } from "./infra/safe-fs.js";
 import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
@@ -102,6 +103,7 @@ export interface MeowaDaemonApp {
   readonly godotSigner: GodotAuthoritativeSigner;
   readonly commitUndoCoordinator: CommitAndUndoCoordinator;
   readonly turnOrchestrator: GameTurnOrchestrator;
+  readonly imageOffloader: HysteresisImageOffloader;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
 }
@@ -223,6 +225,7 @@ export async function createMeowaDaemonApp(
     godotPreviews,
     webPreviews,
   );
+  const imageOffloader = new HysteresisImageOffloader(cas);
   const exporter = new GameExportPackager(godotPreviews);
   const gameData = new GameDataAndPublishService(
     options.dataDirectory,
@@ -249,9 +252,27 @@ export async function createMeowaDaemonApp(
     godotPreviews.syncBridgedExternalEditor({ projectId, changedPaths }),
   );
 
-  // 将双引擎预览试玩、Meowa V2 云端资产管线、权威 Godot 场景事务与同源无限画布工具集统一注册进 MeowaMcpHub（内置 Pi 与全部 BYOS CLI 同步获得）
+  const conversations = new ConversationService(
+    projects,
+    models,
+    runtimes,
+    mcpHub,
+    checkpoints,
+    events,
+    piAgentDir,
+    repositoryRoot,
+  );
+  conversations.setImageOffloader(imageOffloader);
+  commitUndoCoordinator.setSessionRewindHandler((params) =>
+    conversations.rewindConversationSessionToRevision(params),
+  );
+  conversations.setTurnOrchestrator(turnOrchestrator);
+
   mcpHub.registerToolProvider((project) => [
-    ...createHarnessRegisteredTools(project, turnOrchestrator),
+    ...createHarnessRegisteredTools(project, turnOrchestrator, {
+      spillManager: conversations.spillManager,
+      imageOffloader,
+    }),
     ...createGodotRegisteredTools(project, godotPreviews),
     ...createWebPreviewRegisteredTools(project, webPreviews),
     ...createMeowaCloudRegisteredTools(project, {
@@ -266,21 +287,6 @@ export async function createMeowaDaemonApp(
       exporter,
     }),
   ]);
-
-  const conversations = new ConversationService(
-    projects,
-    models,
-    runtimes,
-    mcpHub,
-    checkpoints,
-    events,
-    piAgentDir,
-    repositoryRoot,
-  );
-  commitUndoCoordinator.setSessionRewindHandler((params) =>
-    conversations.rewindConversationSessionToRevision(params),
-  );
-  conversations.setTurnOrchestrator(turnOrchestrator);
 
   await Promise.all([
     projects.load(),
@@ -687,6 +693,7 @@ export async function createMeowaDaemonApp(
     godotSigner,
     commitUndoCoordinator,
     turnOrchestrator,
+    imageOffloader,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
       const addr = fastify.server.address();
@@ -695,6 +702,7 @@ export async function createMeowaDaemonApp(
       return bound;
     },
     close: async () => {
+      conversations.disposeAllWarmSessions();
       cloudAuth.dispose();
       await Promise.allSettled([godotPreviews.dispose(), webPreviews.dispose()]);
       await fastify.close();
