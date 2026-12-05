@@ -356,7 +356,9 @@ export async function createMeowaDaemonApp(
 
   // 1. 统一安全门禁：
   // - /mcp/session/:sessionId 使用每回合独立短生命周期租约票据鉴权（仅允许本机回环 Host 访问）；
-  // - 其余全部管理接口校验主访问令牌 + Host + Origin。
+  // - 其余全部管理接口校验主访问令牌 + Host + Origin；
+  // - 浏览器跨源 CORS 预检（OPTIONS）按规范不会携带 Authorization 头，因此需在校验 Host 与 Origin 白名单后直接放行 204，
+  //   避免桌面端（file:// 或渲染进程端口 -> 动态端口本地守护进程）所有跨源请求因预检 401 触发 Failed to fetch。
   fastify.addHook("onRequest", async (request, reply) => {
     const urlPath = request.url.split("?")[0] ?? "/";
     if (
@@ -380,6 +382,30 @@ export async function createMeowaDaemonApp(
       return;
     }
 
+    const hostAllowed = isAllowedLoopbackHost(request.headers.host, development);
+    const origin = request.headers.origin;
+    const originAllowed = isAllowedOriginHeader(origin, authPolicy);
+
+    // 对合法本机回环 Host 且在白名单内的 Origin 提前附加 CORS 响应头，
+    // 确保 204 预检及 4xx/5xx 业务错误响应均能被前端正确读取而非被浏览器拦截为 Failed to fetch
+    if (hostAllowed && origin && originAllowed) {
+      reply.header("Access-Control-Allow-Origin", origin);
+      reply.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
+      reply.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      reply.header("Vary", "Origin");
+    }
+
+    // 处理跨源 CORS 预检：仍严格执行 Host 与 Origin 白名单校验，仅豁免预检阶段不会携带的 Bearer 令牌
+    if (request.method === "OPTIONS") {
+      if (!hostAllowed) {
+        return reply.code(403).send({ error: "Invalid loopback Host header" });
+      }
+      if (!originAllowed) {
+        return reply.code(403).send({ error: "Disallowed request Origin" });
+      }
+      return reply.code(204).send();
+    }
+
     const allowQueryToken = urlPath === "/events" || urlPath.startsWith("/cloud-media/");
     const check = verifyIncomingRequestAuth(request.raw, authPolicy, {
       allowQueryToken,
@@ -388,17 +414,6 @@ export async function createMeowaDaemonApp(
       return reply.code(check.statusCode).send({
         error: check.reason ?? "Unauthorized",
       });
-    }
-
-    const origin = request.headers.origin;
-    if (origin && authPolicy.allowedOrigins.has(origin)) {
-      reply.header("Access-Control-Allow-Origin", origin);
-      reply.header("Access-Control-Allow-Headers", "Authorization, Content-Type");
-      reply.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-      reply.header("Vary", "Origin");
-    }
-    if (request.method === "OPTIONS") {
-      return reply.code(204).send();
     }
   });
 
@@ -436,12 +451,13 @@ export async function createMeowaDaemonApp(
   }));
 
   fastify.get<{ Querystring: { after?: string } }>("/events", async (request, reply) => {
+    const origin = request.headers.origin;
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
-      ...(request.headers.origin && authPolicy.allowedOrigins.has(request.headers.origin)
-        ? { "Access-Control-Allow-Origin": request.headers.origin }
+      ...(origin && isAllowedOriginHeader(origin, authPolicy)
+        ? { "Access-Control-Allow-Origin": origin, Vary: "Origin" }
         : {}),
     });
 

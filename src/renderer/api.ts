@@ -124,7 +124,8 @@ async function daemonFetch<T>(endpointPath: string, init?: RequestInit): Promise
       error?: string;
       message?: string;
     } | null;
-    throw new Error(body?.error || body?.message || `请求失败 (${response.status})`);
+    // Fastify 标准异常体形如 { error: "Internal Server Error", message: "具体原因" }，优先展示详细 message
+    throw new Error(body?.message || body?.error || `请求失败 (${response.status})`);
   }
 
   return (await response.json()) as T;

@@ -1,4 +1,7 @@
 // M0 & M1a 安全信任边界、Canonical 画布正交契约与社区沙箱域名隔离单元测试
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
@@ -6,6 +9,7 @@ import {
   verifyIncomingRequestAuth,
   type DaemonAuthPolicy,
 } from "../src/daemon/access.js";
+import { createMeowaDaemonApp } from "../src/daemon/app.js";
 import { ENV_KEYS } from "../src/shared/brand.js";
 import { isRegisteredCanvasNodeType } from "../src/shared/canvas-contract.js";
 import { assertIsolatedGameSandboxOrigin } from "../src/shared/cloud-v2-contract.js";
@@ -96,6 +100,89 @@ describe("Daemon 安全鉴权与防 DNS Rebinding / 跨源探测守卫", () => {
     );
     expect(good.ok).toBe(true);
     expect(good.statusCode).toBe(200);
+  });
+
+  it("跨源 CORS 预检（OPTIONS）放行白名单 Origin 且拦截未授权来源与非法 Host", async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "meowa-cors-test-"));
+    const existingWorkspace = path.join(tempDir, "local-game");
+    const dataDir = path.join(tempDir, "daemon-data");
+    await mkdir(existingWorkspace, { recursive: true });
+
+    const daemon = await createMeowaDaemonApp({
+      dataDirectory: dataDir,
+      accessToken: prodPolicy.accessToken,
+      development: false,
+      allowedOrigins: ["http://127.0.0.1:43220", "file://", "null"],
+    });
+
+    try {
+      // 1. 桌面端渲染进程发送不带 Authorization 头的 CORS 预检请求必须返回 204 与 CORS 头
+      for (const allowedOrigin of ["http://127.0.0.1:43220", "file://", "null"]) {
+        const preflight = await daemon.fastify.inject({
+          method: "OPTIONS",
+          url: "/projects",
+          headers: {
+            host: "127.0.0.1:54321",
+            origin: allowedOrigin,
+            "access-control-request-method": "POST",
+            "access-control-request-headers": "authorization, content-type",
+          },
+        });
+        expect(preflight.statusCode).toBe(204);
+        expect(preflight.headers["access-control-allow-origin"]).toBe(allowedOrigin);
+        expect(preflight.headers["access-control-allow-headers"]).toContain("Authorization");
+        expect(preflight.headers["access-control-allow-methods"]).toContain("POST");
+      }
+
+      // 2. 未授权外部 Origin 发送 OPTIONS 预检仍必须返回 403 且禁止下发 ACAO 头
+      const evilOriginPreflight = await daemon.fastify.inject({
+        method: "OPTIONS",
+        url: "/projects",
+        headers: {
+          host: "127.0.0.1:54321",
+          origin: "https://abcd1234.meowaplay.com",
+          "access-control-request-method": "POST",
+        },
+      });
+      expect(evilOriginPreflight.statusCode).toBe(403);
+      expect(evilOriginPreflight.headers["access-control-allow-origin"]).toBeUndefined();
+
+      // 3. 非法 Host（DNS Rebinding）发送 OPTIONS 预检仍必须返回 403
+      const evilHostPreflight = await daemon.fastify.inject({
+        method: "OPTIONS",
+        url: "/projects",
+        headers: {
+          host: "attacker-rebind.com:54321",
+          origin: "http://127.0.0.1:43220",
+          "access-control-request-method": "POST",
+        },
+      });
+      expect(evilHostPreflight.statusCode).toBe(403);
+      expect(evilHostPreflight.headers["access-control-allow-origin"]).toBeUndefined();
+
+      // 4. 预检通过后，携带 Bearer 令牌打开本地项目目录（POST /projects）成功并返回 CORS 头
+      const openProjectRes = await daemon.fastify.inject({
+        method: "POST",
+        url: "/projects",
+        headers: {
+          host: "127.0.0.1:54321",
+          origin: "http://127.0.0.1:43220",
+          authorization: `Bearer ${prodPolicy.accessToken}`,
+          "content-type": "application/json",
+        },
+        payload: {
+          workspacePath: existingWorkspace,
+          mustExist: true,
+        },
+      });
+      expect(openProjectRes.statusCode).toBe(200);
+      expect(openProjectRes.headers["access-control-allow-origin"]).toBe("http://127.0.0.1:43220");
+      const body = openProjectRes.json() as { project?: { workspacePath?: string } };
+      expect(body.project?.workspacePath).toBe(existingWorkspace);
+    } finally {
+      await daemon.close();
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });
 
