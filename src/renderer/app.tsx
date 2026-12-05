@@ -32,6 +32,7 @@ import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
 import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
 import { TrustGateModal } from "./components/TrustGateModal.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
+import { ChatMarkdown } from "./components/ChatMarkdown.js";
 import { StudioSidebar } from "./components/StudioSidebar.js";
 import { WorkbenchPanel, type WorkbenchTabId } from "./components/WorkbenchPanel.js";
 import { useStudioPreferences } from "./i18n.js";
@@ -78,6 +79,39 @@ export function StudioApp(): React.ReactElement {
   const [promptMode, setPromptMode] = useState<PromptMode>("default");
   const [chatError, setChatError] = useState<string | null>(null);
   const [workbenchMaximized, setWorkbenchMaximized] = useState(false);
+  // 对话栏宽度（可拖拽分隔条调整，持久化到 localStorage）
+  const [chatWidth, setChatWidth] = useState<number>(readInitialChatWidth);
+  const [resizingChat, setResizingChat] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CHAT_WIDTH_STORAGE_KEY, String(chatWidth));
+    } catch {
+      // 忽略受限环境写入异常
+    }
+  }, [chatWidth]);
+
+  // 按下分隔条后跟随指针调整对话栏宽度；左右两侧各保留最小可用宽度
+  const handleChatResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    const container = splitContainerRef.current;
+    if (!container || workbenchMaximized) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const left = container.getBoundingClientRect().left;
+    const maxWidth = Math.max(CHAT_MIN_WIDTH, container.clientWidth - WORKBENCH_MIN_WIDTH);
+    setResizingChat(true);
+    const onMove = (ev: PointerEvent) => {
+      setChatWidth(clampNumber(Math.round(ev.clientX - left), CHAT_MIN_WIDTH, maxWidth));
+    };
+    const onUp = () => {
+      setResizingChat(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
   const [workspaceRevision, setWorkspaceRevision] = useState(0);
 
   // 安全 Undo 冲突确认弹窗状态
@@ -602,13 +636,17 @@ export function StudioApp(): React.ReactElement {
         </main>
       ) : (
         /* 项目内三栏主工作台（支持右侧工作台一键展开至可视区 85%） */
-        <div className="flex flex-1 overflow-hidden">
+        <div
+          ref={splitContainerRef}
+          className="flex flex-1 overflow-hidden"
+          style={{ cursor: resizingChat ? "col-resize" : undefined }}
+        >
           {/* 中区：多模型流式对话栏（右侧最大化时自动收敛至 15% 窄栏保活） */}
           <section
-            className="flex shrink-0 flex-col overflow-hidden border-r"
+            className="flex shrink-0 flex-col overflow-hidden"
             style={{
-              width: workbenchMaximized ? "15%" : "420px",
-              minWidth: workbenchMaximized ? "220px" : "340px",
+              width: workbenchMaximized ? "15%" : `${chatWidth}px`,
+              minWidth: workbenchMaximized ? "220px" : `${CHAT_MIN_WIDTH}px`,
               backgroundColor: "var(--ui-bg-app)",
               borderColor: "var(--ui-border)",
             }}
@@ -777,7 +815,7 @@ export function StudioApp(): React.ReactElement {
                         </div>
                       ) : null}
 
-                      {item.text ? <div className="whitespace-pre-wrap">{item.text}</div> : null}
+                      {item.text ? <ChatMarkdown text={item.text} /> : null}
 
                       {item.status === "cancelled" && !item.errorMessage ? (
                         <div className="text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
@@ -1007,8 +1045,37 @@ export function StudioApp(): React.ReactElement {
             </footer>
           </section>
 
-          {/* 右区：多 Tab 游戏创作工作台（默认自适应剩余宽度，点击最大化扩展至 85%） */}
-          <div className="flex-1 overflow-hidden">
+          {/* 对话栏 / 工作台分隔条：1px 细线，悬停或拖拽时加粗为品牌紫；双击恢复默认宽度 */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            onPointerDown={handleChatResizeStart}
+            onDoubleClick={() => setChatWidth(CHAT_DEFAULT_WIDTH)}
+            className="group relative z-10 w-px shrink-0"
+            style={{
+              backgroundColor: "var(--ui-border)",
+              cursor: workbenchMaximized ? "default" : "col-resize",
+            }}
+          >
+            {/* 扩大命中区域到 9px，避免 1px 线难以抓取 */}
+            <div className="absolute inset-y-0 -left-1 -right-1" />
+            {!workbenchMaximized ? (
+              <div
+                className="pointer-events-none absolute inset-y-0 -left-px -right-px opacity-0 transition-opacity group-hover:opacity-100"
+                style={{
+                  backgroundColor: "var(--ui-accent)",
+                  opacity: resizingChat ? 1 : undefined,
+                }}
+              />
+            ) : null}
+          </div>
+
+          {/* 右区：多 Tab 游戏创作工作台（默认自适应剩余宽度，点击最大化扩展至 85%）；
+              拖拽期间屏蔽指针，防止 iframe / 嵌入预览吞掉 pointermove 事件 */}
+          <div
+            className="flex-1 overflow-hidden"
+            style={{ pointerEvents: resizingChat ? "none" : undefined }}
+          >
             <WorkbenchPanel
               project={activeProject}
               activeConversationId={activeConversation?.id ?? ""}
@@ -1078,4 +1145,25 @@ export function StudioApp(): React.ReactElement {
       />
     </div>
   );
+}
+
+/** 对话栏宽度持久化键与尺寸边界 */
+const CHAT_WIDTH_STORAGE_KEY = "meowa.studio.chatWidth";
+const CHAT_DEFAULT_WIDTH = 420;
+const CHAT_MIN_WIDTH = 320;
+const WORKBENCH_MIN_WIDTH = 360;
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/** 读取上次保存的对话栏宽度，非法值回退默认 420px */
+function readInitialChatWidth(): number {
+  try {
+    const saved = Number(window.localStorage.getItem(CHAT_WIDTH_STORAGE_KEY));
+    if (Number.isFinite(saved) && saved >= CHAT_MIN_WIDTH) return Math.round(saved);
+  } catch {
+    // 忽略受限环境读取异常
+  }
+  return CHAT_DEFAULT_WIDTH;
 }
