@@ -214,11 +214,34 @@ public static class MeowaWin32Bridge {
         return IntPtr.Zero;
     }
 
+    private const uint WM_ACTIVATE = 0x0006;
+    private const int WA_INACTIVE = 0;
+    private const int WA_CLICKACTIVE = 2;
+
+    // 向嵌入的 Godot 子窗口投递合成的 WM_ACTIVATE。
+    // 原因：WS_CHILD 窗口永远收不到系统的 WM_ACTIVATE，而 Godot 只在该消息中置位 window_focused；
+    // 该标志为 false 时，MOUSE_MODE_CAPTURED 下的鼠标相对移动（WM_INPUT / WM_MOUSEMOVE）会被整体丢弃，
+    // 表现为键盘可用但鼠标无法转动视角。用 PostMessage 而非 SendMessage，避免跨进程同步阻塞宿主 GUI 线程。
+    private static void PostGodotActivation(IntPtr godotHwnd, bool active) {
+        if (godotHwnd == IntPtr.Zero || !IsWindow(godotHwnd)) return;
+        PostMessageW(godotHwnd, WM_ACTIVATE, new IntPtr(active ? WA_CLICKACTIVE : WA_INACTIVE), IntPtr.Zero);
+    }
+
     private static IntPtr HostWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
-        if (msg == 0x0007 || (msg == 0x0006 && (wParam.ToInt64() & 0xFFFFL) != 0)) {
+        if (msg == WM_ACTIVATE && (wParam.ToInt64() & 0xFFFFL) == WA_INACTIVE) {
+            // 裁剪宿主失去激活（用户点回 Studio 等）：同步通知 Godot 失焦，让其释放捕获与光标裁剪
+            IntPtr child = FindChildGodotForClip(hWnd);
+            if (child != IntPtr.Zero) {
+                ClipCursor(IntPtr.Zero);
+                PostGodotActivation(child, false);
+            }
+        }
+        if (msg == 0x0007 || (msg == WM_ACTIVATE && (wParam.ToInt64() & 0xFFFFL) != WA_INACTIVE)) {
             IntPtr child = FindChildGodotForClip(hWnd);
             if (child != IntPtr.Zero) {
                 FocusGodotWindowOnGui(child);
+                // 裁剪宿主被激活时把激活状态转交给 Godot，使其进入聚焦状态并重新应用鼠标捕获模式
+                if (msg == WM_ACTIVATE) PostGodotActivation(child, true);
                 return IntPtr.Zero;
             }
         }
@@ -511,6 +534,8 @@ public static class MeowaWin32Bridge {
             if (slot.ClipHwnd == IntPtr.Zero || slot.GodotHwnd == IntPtr.Zero || !IsWindow(slot.GodotHwnd)) return false;
             SetForegroundWindow(slot.ClipHwnd);
             FocusGodotWindowOnGui(slot.GodotHwnd);
+            // 裁剪宿主若早已处于前台则不会再收到 WM_ACTIVATE，这里显式补发一次激活，保证 Godot 处于聚焦状态
+            PostGodotActivation(slot.GodotHwnd, true);
             return true;
         });
     }
@@ -520,6 +545,10 @@ public static class MeowaWin32Bridge {
             ClipCursor(IntPtr.Zero);
             IntPtr parentHwnd = new IntPtr(parentVal);
             if (!IsWindow(parentHwnd)) return false;
+            // 焦点交还 Studio 前，先通知挂在该父窗口下的所有 Godot 子窗口失焦，避免其继续捕获鼠标
+            foreach (var kv in _slots) {
+                if (kv.Value.ParentHwnd == parentHwnd) PostGodotActivation(kv.Value.GodotHwnd, false);
+            }
             IntPtr fg = GetForegroundWindow();
             uint fgPid = 0;
             uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
@@ -542,6 +571,8 @@ public static class MeowaWin32Bridge {
     private static void DetachSlotInternal(GodotWin32Slot slot) {
         ClipCursor(IntPtr.Zero);
         if (slot.GodotHwnd != IntPtr.Zero && IsWindow(slot.GodotHwnd)) {
+            // 脱离前通知 Godot 失焦，防止游戏在后台继续处于鼠标捕获状态
+            PostGodotActivation(slot.GodotHwnd, false);
             // 先隐藏裁剪宿主，再隐藏 Godot 子窗口
             if (slot.ClipHwnd != IntPtr.Zero && IsWindow(slot.ClipHwnd)) {
                 ShowWindow(slot.ClipHwnd, 0);
