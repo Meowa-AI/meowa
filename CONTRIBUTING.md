@@ -53,7 +53,7 @@ feat(cloud)!: drop legacy sync upload endpoint
 
 ### 规则
 
-1. **标题行**：英文、小写动词原形开头（add / fix / remove / use / handle …）、结尾不加句号，整行不超过 **72** 个字符。
+1. **标题行**：英文、小写动词原形开头（add / fix / remove / use / handle …）、结尾不加句号，整行不超过 **200** 个字符。
 2. **一次提交只做一件事**：一个大功能拆成多次小提交，不要用一条 `complete Phase X ...` 打包所有改动。
 3. **正文**：与标题之间空一行，说明"为什么"而不是复述"改了什么"；正文可以使用中文。
 4. **破坏性变更**：在 type/scope 后加 `!`，或在脚注写 `BREAKING CHANGE: <说明>`。

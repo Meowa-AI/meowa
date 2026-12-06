@@ -33,7 +33,7 @@ describe("validateCommitMessage", () => {
     ["大写开头", "fix(ui): Add button"],
     ["句号结尾", "fix(ui): add button."],
     ["中文标题", "fix(ui): 修复按钮"],
-    ["标题过长", `feat(ui): ${"a".repeat(70)}`],
+    ["标题过长", `feat(ui): ${"a".repeat(200)}`],
     ["标题与正文未空行", "fix(ui): add button\nbody text"],
     ["空信息", "# only comments\n"],
   ])("拦截：%s", (_label, message) => {

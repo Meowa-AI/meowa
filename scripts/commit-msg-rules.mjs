@@ -58,8 +58,8 @@ export const COMMIT_SCOPES = Object.freeze([
   "release", // 版本发布
 ]);
 
-/** 标题行最大长度（与 GitHub 列表不截断的长度保持一致） */
-export const MAX_HEADER_LENGTH = 72;
+/** 标题行最大长度（放宽到 200 字符，便于写清完整的改动描述） */
+export const MAX_HEADER_LENGTH = 200;
 
 // 标题行格式：type(scope[,scope])!: subject
 const HEADER_PATTERN = /^(?<type>[a-z]+)(?:\((?<scope>[^()]*)\))?(?<breaking>!)?: (?<subject>.*)$/u;
