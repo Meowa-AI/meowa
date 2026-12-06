@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronRight,
+  ClipboardList,
   FolderOpen,
   ShieldAlert,
   Square,
@@ -26,6 +27,8 @@ import { studioApi } from "./api.js";
 import { AppTitleBar } from "./components/AppTitleBar.js";
 import { HelpButton, openExternalLink } from "./components/HelpButton.js";
 import { HomeView } from "./components/HomeView.js";
+import { NewProjectDialog } from "./components/NewProjectDialog.js";
+import { GameDesignerView } from "./components/GameDesignerView.js";
 import { CommunityShowcaseView } from "./components/CommunityShowcaseView.js";
 import { ExportPublishModal } from "./components/ExportPublishModal.js";
 import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
@@ -48,6 +51,19 @@ export function StudioApp(): React.ReactElement {
   // 首页新建项目进行中 / 失败提示
   const [creatingProject, setCreatingProject] = useState(false);
   const [homeError, setHomeError] = useState<string | null>(null);
+  // 新建项目向导弹窗（连接本地工程 / 立项 / 原型 / 模板）
+  const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
+  // 打开了立项视图（策划 Agent）的项目 ID 集合；按项目记忆，切换标签后回来仍停留在立项视图
+  const [plannerOpenIds, setPlannerOpenIds] = useState<ReadonlySet<string>>(() => new Set());
+  const setPlannerOpen = useCallback((projectId: string, open: boolean) => {
+    setPlannerOpenIds((prev) => {
+      if (prev.has(projectId) === open) return prev;
+      const next = new Set(prev);
+      if (open) next.add(projectId);
+      else next.delete(projectId);
+      return next;
+    });
+  }, []);
   const [providersOpen, setProvidersOpen] = useState(false);
   // Version B 侧栏折叠状态（240px ↔ 56px）
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -299,15 +315,18 @@ export function StudioApp(): React.ReactElement {
     [openTabIds, activeTabId, activeProject, projects, openProjectWorkspace],
   );
 
-  // 新建空白项目（标签栏 + / 首页大卡 / Ctrl+N）并在新标签打开
-  const handleCreateBlankProject = async () => {
+  // 新建项目向导 →「立项」：新建空白项目并直接进入策划 Agent 立项视图
+  const handleStartPlanning = async () => {
     if (creatingProject) return;
     setCreatingProject(true);
     setHomeError(null);
     try {
       const res = await studioApi.createProject({});
+      setPlannerOpen(res.project.id, true);
       openCreatedProject(res.project, res.initialConversation);
+      setNewProjectDialogOpen(false);
     } catch (err) {
+      setNewProjectDialogOpen(false);
       setActiveTabId(null);
       setNavSection("home");
       setHomeError(err instanceof Error ? err.message : dict.homeView.createFailed);
@@ -509,6 +528,8 @@ export function StudioApp(): React.ReactElement {
 
   // 是否展示项目外导航页（首页 / 项目 / 官方模板 / 游戏广场）；为 true 时项目工作台隐藏但保持挂载
   const showNavPage = activeTabId === null || !activeProject;
+  // 当前项目是否处于立项视图（此时对话栏与工作台隐藏但保持挂载）
+  const showPlanner = !showNavPage && activeProject !== null && plannerOpenIds.has(activeProject.id);
 
   // 标签栏数据：名称取最新项目列表；当前项目有运行中回合时显示呼吸圆点
   const titleBarTabs = openTabIds.map((id) => {
@@ -542,7 +563,7 @@ export function StudioApp(): React.ReactElement {
     const key = e.key.toLowerCase();
     if (key === "n" && !e.shiftKey) {
       e.preventDefault();
-      void handleCreateBlankProject();
+      setNewProjectDialogOpen(true);
     } else if (key === "o" && !e.shiftKey) {
       e.preventDefault();
       void handleOpenLocalFolder();
@@ -592,7 +613,7 @@ export function StudioApp(): React.ReactElement {
         }}
         onSelectTab={selectTab}
         onCloseTab={handleCloseTab}
-        onNewProject={() => void handleCreateBlankProject()}
+        onNewProject={() => setNewProjectDialogOpen(true)}
         onOpenProject={() => void handleOpenLocalFolder()}
         onFeedback={() => openExternalLink(MEOWA_HELP_LINKS.feedback)}
       />
@@ -636,7 +657,7 @@ export function StudioApp(): React.ReactElement {
                 projects={projects}
                 busy={creatingProject}
                 error={homeError ?? importError}
-                onNewProject={() => void handleCreateBlankProject()}
+                onNewProject={() => setNewProjectDialogOpen(true)}
                 onImportProject={() => void handleOpenLocalFolder()}
                 onOpenProject={(proj) => void openProjectWorkspace(proj)}
                 onSubmitIdea={(idea) => void handleSubmitIdea(idea)}
@@ -698,7 +719,7 @@ export function StudioApp(): React.ReactElement {
            并通过 hostVisible=false 让原生 Godot 子窗口同步隐藏，避免其浮在其它界面之上 */
         <div
           ref={splitContainerRef}
-          className={showNavPage ? "hidden" : "flex flex-1 overflow-hidden"}
+          className={showNavPage || showPlanner ? "hidden" : "flex flex-1 overflow-hidden"}
           style={{ cursor: resizingChat ? "col-resize" : undefined }}
         >
           {/* 中区：多模型流式对话栏（右侧最大化时自动收敛至 15% 窄栏保活） */}
@@ -727,6 +748,19 @@ export function StudioApp(): React.ReactElement {
                 </span>
               </div>
               <div className="flex items-center gap-2">
+                {/* 进入立项视图（策划 Agent） */}
+                <button
+                  type="button"
+                  onClick={() => setPlannerOpen(activeProject.id, true)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                  style={{
+                    backgroundColor: "var(--ui-bg-elevated)",
+                    color: "var(--ui-text-secondary)",
+                  }}
+                >
+                  <ClipboardList className="h-3 w-3" strokeWidth={1.5} />
+                  <span>{dict.gameDesigner.openPlanner}</span>
+                </button>
                 {!isProjectTrustedToRun(activeProject) ? (
                   <button
                     type="button"
@@ -984,7 +1018,7 @@ export function StudioApp(): React.ReactElement {
               project={activeProject}
               activeConversationId={activeConversation?.id ?? ""}
               workspaceRevision={workspaceRevision}
-              hostVisible={!showNavPage}
+              hostVisible={!showNavPage && !showPlanner}
               maximized={workbenchMaximized}
               onToggleMaximize={() => setWorkbenchMaximized((v) => !v)}
               onWorkspaceChanged={() => {
@@ -1004,8 +1038,28 @@ export function StudioApp(): React.ReactElement {
           </div>
         </div>
       ) : null}
+      {showPlanner && activeProject ? (
+        <GameDesignerView
+          key={activeProject.id}
+          project={activeProject}
+          onClose={() => setPlannerOpen(activeProject.id, false)}
+          onOpenSettings={() => setProvidersOpen(true)}
+        />
+      ) : null}
 
       </div>
+
+      {/* 新建项目向导弹窗 */}
+      <NewProjectDialog
+        open={newProjectDialogOpen}
+        busy={creatingProject}
+        onClose={() => setNewProjectDialogOpen(false)}
+        onConnectLocal={() => {
+          setNewProjectDialogOpen(false);
+          void handleOpenLocalFolder();
+        }}
+        onStartPlanning={() => void handleStartPlanning()}
+      />
 
       {/* 模型服务商配置弹窗 */}
       <ProviderSettingsModal

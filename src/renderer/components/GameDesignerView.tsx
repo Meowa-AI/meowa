@@ -1,0 +1,590 @@
+// 立项视图：左侧立项文档（云端设计文档树 + Markdown 阅读），右侧策划 Agent 对话（含选择题卡片）
+// 运行中每 3 秒经本机守护进程轮询云端事件；每轮结束后文档自动镜像到工作区 design/kickoff/
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUp, ClipboardList, FileText, RefreshCw, Square, X } from "lucide-react";
+import {
+  GAME_DESIGNER_ERROR_CODES,
+  type GameDesignerDocContent,
+  type GameDesignerMessage,
+  type GameDesignerState,
+} from "../../shared/game-designer-contract.js";
+import type { ProjectState } from "../../shared/contracts.js";
+import { studioApi } from "../api.js";
+import { useStudioPreferences } from "../i18n.js";
+import { ChatMarkdown } from "./ChatMarkdown.js";
+
+/** 轮询云端运行事件的间隔（与网页端一致） */
+const POLL_INTERVAL_MS = 3_000;
+
+interface GameDesignerViewProps {
+  readonly project: ProjectState;
+  /** 返回项目工作台 */
+  readonly onClose: () => void;
+  /** 打开设置中心（用于连接云账号） */
+  readonly onOpenSettings: () => void;
+}
+
+type AskMessage = Extract<GameDesignerMessage, { role: "ask" }>;
+
+export function GameDesignerView(props: GameDesignerViewProps): React.ReactElement {
+  const { project, onClose, onOpenSettings } = props;
+  const { dict, locale } = useStudioPreferences();
+  const t = dict.gameDesigner;
+
+  const [state, setState] = useState<GameDesignerState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [input, setInput] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [selectedDocPath, setSelectedDocPath] = useState<string | null>(null);
+  const [doc, setDoc] = useState<GameDesignerDocContent | null>(null);
+  const [docLoading, setDocLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  // 每道选择题的已选项与补充说明（按本地 ask 条目 id 记录）
+  const [askSelections, setAskSelections] = useState<Record<string, readonly string[]>>({});
+  const [askFreeText, setAskFreeText] = useState<Record<string, string>>({});
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  // 把守护进程返回的稳定错误码映射为双语文案
+  const describeError = useCallback(
+    (err: unknown): string => {
+      const message = err instanceof Error ? err.message : String(err);
+      switch (message) {
+        case GAME_DESIGNER_ERROR_CODES.cloudNotConnected:
+          return t.errorCloudNotConnected;
+        case GAME_DESIGNER_ERROR_CODES.creditsExhausted:
+          return t.errorCreditsExhausted;
+        case GAME_DESIGNER_ERROR_CODES.alreadyRunning:
+          return t.errorAlreadyRunning;
+        case GAME_DESIGNER_ERROR_CODES.askExpired:
+          return t.errorAskExpired;
+        default:
+          return message || t.errorGeneric;
+      }
+    },
+    [t],
+  );
+
+  // 切换项目时重新加载状态
+  useEffect(() => {
+    let cancelled = false;
+    setState(null);
+    setDoc(null);
+    setSelectedDocPath(null);
+    setError(null);
+    void studioApi
+      .getGameDesignerState(project.id)
+      .then((res) => {
+        if (!cancelled) setState(res);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(describeError(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.id, describeError]);
+
+  // 运行中定时轮询；结束一轮后刷新当前文档
+  const running = state?.running ?? false;
+  useEffect(() => {
+    if (!running) return undefined;
+    let stopped = false;
+    const timer = window.setInterval(() => {
+      void studioApi
+        .pollGameDesigner(project.id)
+        .then((res) => {
+          if (!stopped) setState(res);
+        })
+        .catch((err: unknown) => {
+          if (!stopped) setError(describeError(err));
+        });
+    }, POLL_INTERVAL_MS);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [running, project.id, describeError]);
+
+  // 文档树变化时：未选中则默认打开第一篇有内容的设计文档；已选中则在修订号变化后重新读取
+  const docs = state?.docs ?? [];
+  const selectedSummary = docs.find((d) => d.path === selectedDocPath) ?? null;
+  useEffect(() => {
+    if (selectedDocPath || docs.length === 0) return;
+    const first = docs.find((d) => d.lineCount > 0) ?? docs[0];
+    if (first) setSelectedDocPath(first.path);
+  }, [docs, selectedDocPath]);
+
+  const selectedRevision = selectedSummary?.revision;
+  useEffect(() => {
+    if (!selectedDocPath) return undefined;
+    let cancelled = false;
+    setDocLoading(true);
+    void studioApi
+      .readGameDesignerDoc(project.id, selectedDocPath)
+      .then((res) => {
+        if (!cancelled) setDoc(res);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(describeError(err));
+      })
+      .finally(() => {
+        if (!cancelled) setDocLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project.id, selectedDocPath, selectedRevision, describeError]);
+
+  // 新消息到达时滚动到底部
+  const messageCount = state?.messages.length ?? 0;
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messageCount, running]);
+
+  const language = locale === "en" ? "en" : "zh";
+
+  const handleSend = async () => {
+    const text = input.trim();
+    if (!text || submitting || running) return;
+    setSubmitting(true);
+    setError(null);
+    setInput("");
+    try {
+      setState(
+        await studioApi.submitGameDesignerMessage(project.id, {
+          kind: "user_message",
+          prompt: text,
+          language,
+        }),
+      );
+    } catch (err) {
+      // 发送失败时恢复输入，便于直接重试
+      setInput(text);
+      setError(describeError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAnswer = async (ask: AskMessage) => {
+    const selected = askSelections[ask.id] ?? [];
+    const freeText = askFreeText[ask.id]?.trim() ?? "";
+    if ((selected.length === 0 && !freeText) || submitting || running) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      setState(
+        await studioApi.submitGameDesignerMessage(project.id, {
+          kind: "ask_user_submission",
+          askMessageId: ask.id,
+          selectedOptionIds: selected,
+          ...(freeText ? { freeText } : {}),
+          language,
+        }),
+      );
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    try {
+      setState(await studioApi.cancelGameDesigner(project.id));
+    } catch (err) {
+      setError(describeError(err));
+    }
+  };
+
+  const handleSyncDocs = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    setError(null);
+    try {
+      setState(await studioApi.syncGameDesignerDocs(project.id));
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  // 工具调用名称 → 进度文案
+  const activityLabel = (tool: string | undefined): string => {
+    switch (tool) {
+      case "apply_patch":
+        return t.activityWriting;
+      case "read_design_doc":
+      case "list_design_docs":
+        return t.activityReading;
+      case "web_search":
+        return t.activitySearching;
+      case "retrieve_game_reports":
+      case "analyze_game_reports":
+        return t.activityResearching;
+      default:
+        return t.activityThinking;
+    }
+  };
+
+  const messages = state?.messages ?? [];
+  const cloudNotConnected = error === t.errorCloudNotConnected;
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ backgroundColor: "var(--ui-bg-app)" }}>
+      {/* 顶栏：标题 + 同步文档 + 返回工作台 */}
+      <header
+        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-5"
+        style={{ borderColor: "var(--ui-border)" }}
+      >
+        <div className="flex min-w-0 items-center gap-2 text-[13px]">
+          <ClipboardList className="h-4 w-4 shrink-0" strokeWidth={1.6} style={{ color: "var(--ui-accent)" }} />
+          <span className="font-medium">{t.title}</span>
+          <span className="truncate" style={{ color: "var(--ui-text-muted)" }}>
+            {project.name}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleSyncDocs()}
+            disabled={!state?.bound || syncing || running}
+            title={t.syncDocsHint}
+            className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] hover:bg-[var(--ui-bg-hover)] disabled:opacity-40"
+            style={{ color: "var(--ui-text-secondary)" }}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} strokeWidth={1.7} />
+            <span>{t.syncDocs}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] hover:bg-[var(--ui-bg-hover)]"
+            style={{ color: "var(--ui-text-secondary)" }}
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.7} />
+            <span>{t.backToWorkbench}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* 左：立项文档 */}
+        <section className="flex min-w-0 flex-1 overflow-hidden">
+          <nav
+            className="w-[220px] shrink-0 overflow-y-auto border-r px-2 py-3"
+            style={{ borderColor: "var(--ui-border)" }}
+          >
+            <div className="px-2 pb-2 text-[11px] font-medium" style={{ color: "var(--ui-text-muted)" }}>
+              {t.docsTitle}
+            </div>
+            {docs.length === 0 ? (
+              <p className="px-2 text-[12px] leading-relaxed" style={{ color: "var(--ui-text-muted)" }}>
+                {t.docsEmpty}
+              </p>
+            ) : (
+              docs.map((d) => {
+                const active = d.path === selectedDocPath;
+                return (
+                  <button
+                    key={d.path}
+                    type="button"
+                    onClick={() => setSelectedDocPath(d.path)}
+                    title={d.workspacePath ?? d.path}
+                    className="flex w-full items-start gap-1.5 rounded-md px-2 py-1.5 text-left text-[12px] hover:bg-[var(--ui-bg-hover)]"
+                    style={{
+                      backgroundColor: active ? "var(--ui-bg-elevated)" : undefined,
+                      color: d.lineCount > 0 ? "var(--ui-text-primary)" : "var(--ui-text-muted)",
+                    }}
+                  >
+                    <FileText className="mt-px h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                    <span className="min-w-0">
+                      <span className="block truncate">{d.label}</span>
+                      {d.phaseLabel ? (
+                        <span className="block truncate text-[10px]" style={{ color: "var(--ui-text-muted)" }}>
+                          {d.phaseLabel} · {d.role === "analysis" ? t.docRoleAnalysis : t.docRoleDesign}
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+            {state && state.syncConflicts.length > 0 ? (
+              <div
+                className="mx-1 mt-3 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
+                style={{ borderColor: "var(--ui-border)", color: "var(--ui-warning)" }}
+              >
+                {t.syncConflicts}
+                <ul className="mt-1 space-y-0.5 font-mono">
+                  {state.syncConflicts.map((p) => (
+                    <li key={p} className="truncate" title={p}>
+                      {p}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </nav>
+          <article className="min-w-0 flex-1 overflow-y-auto px-8 py-6 text-[14px] leading-[1.7]">
+            {doc && selectedDocPath ? (
+              <>
+                {selectedSummary?.workspacePath ? (
+                  <div className="mb-3 font-mono text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+                    {selectedSummary.workspacePath}
+                  </div>
+                ) : null}
+                {doc.content.trim() ? (
+                  <ChatMarkdown text={doc.content} />
+                ) : (
+                  <p style={{ color: "var(--ui-text-muted)" }}>{t.docEmptyContent}</p>
+                )}
+              </>
+            ) : (
+              <div
+                className="flex h-full flex-col items-center justify-center gap-2 text-center text-[13px]"
+                style={{ color: "var(--ui-text-muted)" }}
+              >
+                <ClipboardList className="h-8 w-8" strokeWidth={1.3} />
+                <span>{docLoading ? t.docLoading : t.docPlaceholder}</span>
+              </div>
+            )}
+          </article>
+        </section>
+
+        {/* 右：策划 Agent 对话 */}
+        <section
+          className="flex w-[400px] shrink-0 flex-col overflow-hidden border-l"
+          style={{ borderColor: "var(--ui-border)" }}
+        >
+          <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[13.5px] leading-[1.65]">
+            {messages.length === 0 && !running ? (
+              <div className="pt-6 text-center">
+                <div className="text-[15px] font-semibold">{t.welcomeTitle}</div>
+                <p className="mt-2 text-[12.5px]" style={{ color: "var(--ui-text-muted)" }}>
+                  {t.welcomeSubtitle}
+                </p>
+                <div className="mt-5 flex flex-col gap-2">
+                  {[t.ideaExample1, t.ideaExample2, t.ideaExample3].map((idea) => (
+                    <button
+                      key={idea}
+                      type="button"
+                      onClick={() => setInput(idea)}
+                      className="rounded-lg border px-3 py-2 text-left text-[12.5px] hover:bg-[var(--ui-bg-hover)]"
+                      style={{ borderColor: "var(--ui-border)", color: "var(--ui-text-secondary)" }}
+                    >
+                      {idea}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {messages.map((m) => {
+              if (m.role === "user") {
+                return (
+                  <div key={m.id} className="flex justify-end">
+                    <div
+                      className="max-w-[85%] whitespace-pre-wrap rounded-[14px] px-3.5 py-2"
+                      style={{ backgroundColor: "var(--ui-bg-elevated)" }}
+                    >
+                      {m.text}
+                    </div>
+                  </div>
+                );
+              }
+              if (m.role === "assistant") {
+                return <ChatMarkdown key={m.id} text={m.text} />;
+              }
+              if (m.role === "ask") {
+                const selected = askSelections[m.id] ?? [];
+                const canSubmit =
+                  !m.answered && !running && !submitting &&
+                  (selected.length > 0 || Boolean(askFreeText[m.id]?.trim()));
+                return (
+                  <div
+                    key={m.id}
+                    className="rounded-[12px] border p-3"
+                    style={{
+                      borderColor: m.answered ? "var(--ui-border)" : "var(--ui-accent)",
+                      backgroundColor: "var(--ui-bg-surface)",
+                      opacity: m.answered ? 0.65 : 1,
+                    }}
+                  >
+                    <ChatMarkdown text={m.prompt} />
+                    <div className="mt-2 flex flex-col gap-1.5">
+                      {m.options.map((opt) => {
+                        const checked = selected.includes(opt.id);
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={m.answered}
+                            onClick={() =>
+                              setAskSelections((prev) => ({ ...prev, [m.id]: [opt.id] }))
+                            }
+                            className="rounded-lg border px-3 py-2 text-left text-[12.5px] enabled:hover:bg-[var(--ui-bg-hover)]"
+                            style={{
+                              borderColor: checked ? "var(--ui-accent)" : "var(--ui-border)",
+                              backgroundColor: checked ? "var(--ui-accent-soft)" : undefined,
+                            }}
+                          >
+                            <span className="font-medium">{opt.label}</span>
+                            {opt.description ? (
+                              <span className="mt-0.5 block text-[11.5px]" style={{ color: "var(--ui-text-muted)" }}>
+                                {opt.description}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {!m.answered ? (
+                      <div className="mt-2 flex items-center gap-2">
+                        {m.allowFreeText ? (
+                          <input
+                            type="text"
+                            value={askFreeText[m.id] ?? ""}
+                            onChange={(e) =>
+                              setAskFreeText((prev) => ({ ...prev, [m.id]: e.target.value }))
+                            }
+                            placeholder={t.askFreeTextPlaceholder}
+                            className="min-w-0 flex-1 rounded-md border bg-transparent px-2.5 py-1.5 text-[12px] outline-none"
+                            style={{ borderColor: "var(--ui-border)" }}
+                          />
+                        ) : (
+                          <span className="flex-1" />
+                        )}
+                        <button
+                          type="button"
+                          disabled={!canSubmit}
+                          onClick={() => void handleAnswer(m)}
+                          className="rounded-md px-3 py-1.5 text-[12px] font-medium disabled:opacity-40"
+                          style={{ backgroundColor: "var(--ui-send)", color: "var(--ui-send-fg)" }}
+                        >
+                          {t.askSubmit}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              }
+              // 运行状态条目：完成摘要 / 取消 / 失败
+              const color =
+                m.kind === "error"
+                  ? "var(--ui-danger)"
+                  : m.kind === "cancelled"
+                    ? "var(--ui-text-muted)"
+                    : "var(--ui-text-secondary)";
+              const label =
+                m.kind === "error" ? t.statusError : m.kind === "cancelled" ? t.statusCancelled : t.statusFinish;
+              return (
+                <div
+                  key={m.id}
+                  className="rounded-lg border px-3 py-2 text-[12.5px]"
+                  style={{ borderColor: "var(--ui-border)", color }}
+                >
+                  <div className="font-medium">{label}</div>
+                  {m.text ? (
+                    <div className="mt-1" style={{ color: "var(--ui-text-secondary)" }}>
+                      <ChatMarkdown text={m.text} />
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+
+            {running ? (
+              <div className="flex items-center gap-2 text-[12.5px]" style={{ color: "var(--ui-text-muted)" }}>
+                <span
+                  className="inline-block h-2 w-2 animate-pulse rounded-full"
+                  style={{ backgroundColor: "var(--ui-accent)" }}
+                />
+                <span>{activityLabel(state?.activity)}</span>
+              </div>
+            ) : null}
+          </div>
+
+          <footer className="shrink-0 space-y-2 px-4 pb-4 pt-1">
+            {error ? (
+              <div
+                className="flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-[12px] leading-relaxed"
+                style={{
+                  borderColor: "var(--ui-border)",
+                  color: "var(--ui-danger)",
+                  backgroundColor: "var(--ui-bg-surface)",
+                }}
+              >
+                <span className="flex-1">{error}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {cloudNotConnected ? (
+                    <button
+                      type="button"
+                      onClick={onOpenSettings}
+                      className="rounded border px-1.5 py-0.5 font-medium"
+                      style={{ borderColor: "var(--ui-border-strong)", color: "var(--ui-text-primary)" }}
+                    >
+                      {t.openSettings}
+                    </button>
+                  ) : null}
+                  <button type="button" onClick={() => setError(null)} className="opacity-70 hover:opacity-100">
+                    ✕
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            <div
+              className="ui-composer rounded-[20px] border p-3"
+              style={{
+                backgroundColor: "var(--ui-bg-surface)",
+                borderColor: "var(--ui-border-strong)",
+                boxShadow: "var(--ui-shadow-sm)",
+              }}
+            >
+              <textarea
+                rows={3}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                placeholder={t.inputPlaceholder}
+                className="ui-composer-input w-full resize-none bg-transparent px-1 text-[14px] leading-[1.6] outline-none"
+                style={{ color: "var(--ui-text-primary)" }}
+              />
+              <div className="mt-1 flex justify-end">
+                {running ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancel()}
+                    title={dict.chat.cancel}
+                    className="inline-grid h-8 w-8 place-items-center rounded-full"
+                    style={{ backgroundColor: "var(--ui-send)", color: "var(--ui-send-fg)" }}
+                  >
+                    <Square className="h-3 w-3" fill="currentColor" strokeWidth={1.5} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!input.trim() || submitting}
+                    onClick={() => void handleSend()}
+                    title={dict.chat.send}
+                    className="inline-grid h-8 w-8 place-items-center rounded-full disabled:opacity-30"
+                    style={{ backgroundColor: "var(--ui-send)", color: "var(--ui-send-fg)" }}
+                  >
+                    <ArrowUp className="h-4 w-4" strokeWidth={2} />
+                  </button>
+                )}
+              </div>
+            </div>
+          </footer>
+        </section>
+      </div>
+    </div>
+  );
+}

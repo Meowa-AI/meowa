@@ -23,6 +23,11 @@ import type {
   TrackedV2JobRecord,
 } from "../shared/cloud-v2-contract.js";
 import type {
+  GameDesignerDocContent,
+  GameDesignerState,
+  GameDesignerSubmitRequest,
+} from "../shared/game-designer-contract.js";
+import type {
   AgentModelRef,
   AgentModelSummary,
   AgentReasoningLevel,
@@ -667,6 +672,41 @@ export const studioApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  /** 策划 Agent（立项）：读取本地状态快照 */
+  getGameDesignerState: (projectId: string) =>
+    daemonFetch<GameDesignerState>(`/projects/${encodeURIComponent(projectId)}/game-designer`),
+
+  /** 策划 Agent：提交一轮消息或选择题回答 */
+  submitGameDesignerMessage: (projectId: string, payload: GameDesignerSubmitRequest) =>
+    daemonFetch<GameDesignerState>(
+      `/projects/${encodeURIComponent(projectId)}/game-designer/messages`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  /** 策划 Agent：增量拉取运行事件（终态后自动同步立项文档到工作区） */
+  pollGameDesigner: (projectId: string) =>
+    daemonFetch<GameDesignerState>(
+      `/projects/${encodeURIComponent(projectId)}/game-designer/poll`,
+      { method: "POST", body: "{}" },
+    ),
+
+  cancelGameDesigner: (projectId: string) =>
+    daemonFetch<GameDesignerState>(
+      `/projects/${encodeURIComponent(projectId)}/game-designer/cancel`,
+      { method: "POST", body: "{}" },
+    ),
+
+  syncGameDesignerDocs: (projectId: string) =>
+    daemonFetch<GameDesignerState>(
+      `/projects/${encodeURIComponent(projectId)}/game-designer/sync-docs`,
+      { method: "POST", body: "{}" },
+    ),
+
+  readGameDesignerDoc: (projectId: string, docPath: string) =>
+    daemonFetch<GameDesignerDocContent>(
+      `/projects/${encodeURIComponent(projectId)}/game-designer/doc?path=${encodeURIComponent(docPath)}`,
+    ),
 
   listProjectFiles: (projectId: string) =>
     daemonFetch<{ readonly tree: readonly WorkspaceFileNode[] }>(
