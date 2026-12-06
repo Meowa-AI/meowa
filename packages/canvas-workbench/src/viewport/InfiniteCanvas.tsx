@@ -101,6 +101,9 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
         readonly startClientX: number;
         readonly startClientY: number;
         readonly initialPositions: ReadonlyMap<string, { x: number; y: number }>;
+        readonly pointerId: number;
+        // 是否已越过拖拽阈值（越过后才捕获指针并真正移动节点，避免吞掉 click/dblclick）
+        dragging: boolean;
       }
     | {
         readonly mode: "marquee";
@@ -640,6 +643,18 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
               y: act.origPanY + (e.clientY - act.startClientY),
             });
           } else if (act.mode === "drag-nodes") {
+            if (!act.dragging) {
+              // 移动未超过 4px 视为点击，不触发拖拽与落盘
+              const dist = Math.hypot(e.clientX - act.startClientX, e.clientY - act.startClientY);
+              if (dist < 4) return;
+              act.dragging = true;
+              // 确认是拖拽后再捕获指针，保证拖出视口时仍能持续跟随
+              try {
+                viewportRef.current?.setPointerCapture(act.pointerId);
+              } catch {
+                // 指针已释放时忽略
+              }
+            }
             const dxWorld = (e.clientX - act.startClientX) / zoom;
             const dyWorld = (e.clientY - act.startClientY) / zoom;
             onChangeBoard({
@@ -704,7 +719,12 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
                 key={el.id}
                 onPointerDown={(e) => {
                   e.stopPropagation();
-                  viewportRef.current?.setPointerCapture(e.pointerId);
+                  // 卡片内的按钮等交互控件不触发拖拽，保证其 click 能正常派发
+                  if ((e.target as HTMLElement | null)?.closest("button, input, textarea, select, a")) {
+                    return;
+                  }
+                  // 注意：此处不能立即 setPointerCapture，否则后续 click/dblclick 会被重定向到视口，
+                  // 导致「打开工坊」按钮与双击无响应；改为在 onPointerMove 超过拖拽阈值后再延迟捕获
                   let nextSel = selectedIds;
                   if (e.shiftKey) {
                     const copySet = new Set(selectedIds);
@@ -731,6 +751,8 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
                     startClientX: e.clientX,
                     startClientY: e.clientY,
                     initialPositions,
+                    pointerId: e.pointerId,
+                    dragging: false,
                   };
                 }}
                 onDoubleClick={(e) => {
