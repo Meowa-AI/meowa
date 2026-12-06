@@ -90,3 +90,17 @@ export const MEOWA_HELP_LINKS = {
   changelog: `${MEOWA_WEBSITE_URL}/changelog`,
   community: `${MEOWA_WEBSITE_URL}/community`,
 } as const;
+
+/** 项目内图标栏跳转的官网页面（与网页版侧栏路由保持一致，经系统浏览器打开） */
+export const MEOWA_WEB_PAGES = {
+  workflows: `${MEOWA_WEBSITE_URL}/workflows`,
+  tutorials: `${MEOWA_WEBSITE_URL}/tutorial`,
+  inviteRewards: `${MEOWA_WEBSITE_URL}/?homeDialog=share`,
+  latestEvents: `${MEOWA_WEBSITE_URL}/?homeDialog=activity`,
+} as const;
+
+/** 官方社群入口（与网页版侧栏一致；QQ 1 群已满，默认指向 2 群） */
+export const MEOWA_COMMUNITY_CHANNELS = {
+  discord: "https://discord.gg/bW6UY3qA2Z",
+  qqGroup: "https://qm.qq.com/q/3ZvtmVnWgw",
+} as const;

@@ -4,7 +4,12 @@ import {
   ArrowUp,
   ChevronRight,
   ClipboardList,
+  Compass,
   FolderOpen,
+  Gamepad2,
+  Images,
+  LayoutDashboard,
+  Store,
   ShieldAlert,
   Square,
   UploadCloud,
@@ -22,7 +27,7 @@ import {
   type UiThemeMode,
   type UndoDirtyHazard,
 } from "../shared/contracts.js";
-import { MEOWA_HELP_LINKS } from "../shared/brand.js";
+import { MEOWA_COMMUNITY_CHANNELS, MEOWA_HELP_LINKS, MEOWA_WEB_PAGES } from "../shared/brand.js";
 import { studioApi } from "./api.js";
 import { AppTitleBar } from "./components/AppTitleBar.js";
 import { HelpButton, openExternalLink } from "./components/HelpButton.js";
@@ -37,7 +42,15 @@ import { TrustGateModal } from "./components/TrustGateModal.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
 import { ChatTimeline } from "./components/ChatTimeline.js";
 import { StudioSidebar, type StudioNavSection } from "./components/StudioSidebar.js";
-import { WorkbenchPanel, type WorkbenchTabId } from "./components/WorkbenchPanel.js";
+import {
+  WorkbenchPanel,
+  type WorkbenchFocusRequest,
+  type WorkbenchPageTab,
+  type WorkbenchTabId,
+} from "./components/WorkbenchPanel.js";
+import { ProjectRail, type ProjectRailItemId } from "./components/ProjectRail.js";
+import { ProjectConversationList } from "./components/ProjectConversationList.js";
+import { ComingSoonPage } from "./components/ComingSoonPage.js";
 import { useStudioPreferences } from "./i18n.js";
 
 export function StudioApp(): React.ReactElement {
@@ -67,6 +80,13 @@ export function StudioApp(): React.ReactElement {
   const [providersOpen, setProvidersOpen] = useState(false);
   // Version B 侧栏折叠状态（240px ↔ 56px）
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // 项目内左侧图标栏：默认收起为 60px 纯图标，展开状态持久化
+  const [railExpanded, setRailExpanded] = useState<boolean>(readInitialRailExpanded);
+  // 由图标栏在右侧工作台打开的页面 Tab（按打开顺序）与外部切换请求
+  const [openPageTabs, setOpenPageTabs] = useState<readonly ProjectPageTabId[]>([]);
+  const [workbenchFocus, setWorkbenchFocus] = useState<WorkbenchFocusRequest | null>(null);
+  // 云端账号展示名（取邮箱前缀；未登录为 null），用于图标栏底部账号入口
+  const [accountName, setAccountName] = useState<string | null>(null);
   const [publishOpen, setPublishOpen] = useState(false);
   const [trustModalOpen, setTrustModalOpen] = useState(false);
 
@@ -520,6 +540,152 @@ export function StudioApp(): React.ReactElement {
     setWorkspaceRevision((r) => r + 1);
   };
 
+  // 持久化图标栏展开状态
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(RAIL_EXPANDED_STORAGE_KEY, railExpanded ? "1" : "0");
+    } catch {
+      // 忽略受限环境写入异常
+    }
+  }, [railExpanded]);
+
+  // 读取云端账号展示名（设置弹窗关闭后刷新一次，以便登录 / 退出后同步）
+  useEffect(() => {
+    if (providersOpen) return;
+    let cancelled = false;
+    studioApi
+      .getCloudAccount(false)
+      .then((status) => {
+        if (cancelled) return;
+        setAccountName(status.connected ? (status.email?.split("@")[0] ?? null) : null);
+      })
+      .catch(() => {
+        if (!cancelled) setAccountName(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [providersOpen]);
+
+  // 在右侧工作台打开（或聚焦）页面 Tab
+  const openPageTab = (id: ProjectPageTabId) => {
+    setOpenPageTabs((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    setWorkbenchFocus((prev) => ({ tab: `page:${id}`, nonce: (prev?.nonce ?? 0) + 1 }));
+  };
+  const focusWorkbenchTab = (tab: WorkbenchTabId) => {
+    setWorkbenchFocus((prev) => ({ tab, nonce: (prev?.nonce ?? 0) + 1 }));
+  };
+
+  // 图标栏点击分发：切换中栏 / 右侧开 Tab / 系统浏览器打开
+  const handleRailSelect = (item: ProjectRailItemId) => {
+    if (!activeProject) return;
+    switch (item) {
+      case "project":
+        setPlannerOpen(activeProject.id, false);
+        return;
+      case "designer":
+        setPlannerOpen(activeProject.id, true);
+        return;
+      case "canvas":
+        setPlannerOpen(activeProject.id, false);
+        focusWorkbenchTab("canvas");
+        return;
+      case "skills":
+        // Skill 管理位于工作台「研发管线」页签
+        setPlannerOpen(activeProject.id, false);
+        focusWorkbenchTab("harness");
+        return;
+      case "assetLibrary":
+      case "materialMarket":
+      case "featureGuide":
+      case "gamePlaza":
+      case "templates":
+        setPlannerOpen(activeProject.id, false);
+        openPageTab(item);
+        return;
+      case "workflows":
+      case "tutorials":
+      case "inviteRewards":
+      case "latestEvents":
+        openExternalLink(MEOWA_WEB_PAGES[item]);
+        return;
+      case "discord":
+      case "qqGroup":
+        openExternalLink(MEOWA_COMMUNITY_CHANNELS[item]);
+        return;
+    }
+  };
+
+  // 页面 Tab 的标题、图标与内容
+  const pageTabIconCls = "h-3.5 w-3.5";
+  const comingSoonIconCls = "h-6 w-6";
+  const workbenchPageTabs: WorkbenchPageTab[] = openPageTabs.map((id) => {
+    const label = dict.projectRail[id];
+    switch (id) {
+      case "templates":
+        return {
+          id,
+          label,
+          icon: <LayoutDashboard className={pageTabIconCls} strokeWidth={1.5} />,
+          content: (
+            <div className="p-6">
+              <TemplateGalleryView onCreatedProject={openCreatedProject} />
+            </div>
+          ),
+        };
+      case "gamePlaza":
+        return {
+          id,
+          label,
+          icon: <Gamepad2 className={pageTabIconCls} strokeWidth={1.5} />,
+          content: (
+            <div className="p-6">
+              <CommunityShowcaseView onRemixedProject={openCreatedProject} />
+            </div>
+          ),
+        };
+      case "assetLibrary":
+        return {
+          id,
+          label,
+          icon: <Images className={pageTabIconCls} strokeWidth={1.5} />,
+          content: (
+            <ComingSoonPage
+              icon={<Images className={comingSoonIconCls} strokeWidth={1.5} />}
+              title={label}
+              description={dict.projectRail.assetLibraryDesc}
+            />
+          ),
+        };
+      case "materialMarket":
+        return {
+          id,
+          label,
+          icon: <Store className={pageTabIconCls} strokeWidth={1.5} />,
+          content: (
+            <ComingSoonPage
+              icon={<Store className={comingSoonIconCls} strokeWidth={1.5} />}
+              title={label}
+              description={dict.projectRail.materialMarketDesc}
+            />
+          ),
+        };
+      case "featureGuide":
+        return {
+          id,
+          label,
+          icon: <Compass className={pageTabIconCls} strokeWidth={1.5} />,
+          content: (
+            <ComingSoonPage
+              icon={<Compass className={comingSoonIconCls} strokeWidth={1.5} />}
+              title={label}
+              description={dict.projectRail.featureGuideDesc}
+            />
+          ),
+        };
+    }
+  });
+
   const cycleTheme = () => {
     const order: readonly UiThemeMode[] = ["light", "dark", "eyecare"];
     const next = order[(order.indexOf(theme) + 1) % order.length] ?? "light";
@@ -619,33 +785,64 @@ export function StudioApp(): React.ReactElement {
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* 1. 全局侧栏：导航 + 当前项目对话列表（工作台最大化时自动折叠） */}
-      <StudioSidebar
-        collapsed={sidebarCollapsed || workbenchMaximized}
-        onToggleCollapsed={() => {
-          if (workbenchMaximized) setWorkbenchMaximized(false);
-          setSidebarCollapsed((v) => !v);
-        }}
-        activeNav={showNavPage ? navSection : null}
-        onNavigate={(section) => {
-          // 切到导航页时项目工作台仅隐藏不卸载，标签仍保留在标签栏
-          setActiveTabId(null);
-          setNavSection(section);
-        }}
-        activeProject={showNavPage ? null : activeProject}
-        conversations={conversations}
-        activeConversationId={activeConversation?.id ?? null}
-        onSelectConversation={(conv) => {
-          if (!activeProject) return;
-          void studioApi
-            .getConversation(activeProject.id, conv.id)
-            .then((res) => setActiveConversation(res.conversation));
-        }}
-        onNewConversation={() => void handleNewConversation()}
-        settingsOpen={providersOpen}
-        onOpenSettings={() => setProvidersOpen(true)}
-        onCycleTheme={cycleTheme}
-      />
+      {/* 1. 左侧栏：导航页使用全局侧栏；项目内为图标栏 + 对话列表（工作台最大化时收起图标栏并隐藏对话列表） */}
+      {showNavPage ? (
+        <StudioSidebar
+          collapsed={sidebarCollapsed || workbenchMaximized}
+          onToggleCollapsed={() => {
+            if (workbenchMaximized) setWorkbenchMaximized(false);
+            setSidebarCollapsed((v) => !v);
+          }}
+          activeNav={showNavPage ? navSection : null}
+          onNavigate={(section) => {
+            // 切到导航页时项目工作台仅隐藏不卸载，标签仍保留在标签栏
+            setActiveTabId(null);
+            setNavSection(section);
+          }}
+          activeProject={showNavPage ? null : activeProject}
+          conversations={conversations}
+          activeConversationId={activeConversation?.id ?? null}
+          onSelectConversation={(conv) => {
+            if (!activeProject) return;
+            void studioApi
+              .getConversation(activeProject.id, conv.id)
+              .then((res) => setActiveConversation(res.conversation));
+          }}
+          onNewConversation={() => void handleNewConversation()}
+          settingsOpen={providersOpen}
+          onOpenSettings={() => setProvidersOpen(true)}
+          onCycleTheme={cycleTheme}
+        />
+      ) : activeProject ? (
+        <>
+          <ProjectRail
+            expanded={railExpanded && !workbenchMaximized}
+            onToggleExpanded={() => {
+              if (workbenchMaximized) setWorkbenchMaximized(false);
+              setRailExpanded((v) => !v);
+            }}
+            activeItem={showPlanner ? "designer" : "project"}
+            projectRunning={conversations.some((c) => c.status === "running")}
+            onSelect={handleRailSelect}
+            settingsOpen={providersOpen}
+            onOpenSettings={() => setProvidersOpen(true)}
+            accountName={accountName}
+          />
+          {/* 中栏对话列表：立项视图或工作台最大化时隐藏 */}
+          {!showPlanner && !workbenchMaximized ? (
+            <ProjectConversationList
+              conversations={conversations}
+              activeConversationId={activeConversation?.id ?? null}
+              onSelectConversation={(conv) => {
+                void studioApi
+                  .getConversation(activeProject.id, conv.id)
+                  .then((res) => setActiveConversation(res.conversation));
+              }}
+              onNewConversation={() => void handleNewConversation()}
+            />
+          ) : null}
+        </>
+      ) : null}
 
       {/* 2. 主内容视图：项目外导航页 vs 项目内三栏创作工作台 */}
       {showNavPage ? (
@@ -1029,6 +1226,11 @@ export function StudioApp(): React.ReactElement {
                     .then((res) => setActiveConversation(res.conversation));
                 }
               }}
+              pageTabs={workbenchPageTabs}
+              focusRequest={workbenchFocus}
+              onClosePageTab={(id) =>
+                setOpenPageTabs((prev) => prev.filter((tabId) => tabId !== id))
+              }
               onInsertChatMention={(token) => {
                 setPromptInput((prev) =>
                   prev.trim().length > 0 ? `${prev.trimEnd()} ${token} ` : `${token} `,
@@ -1129,6 +1331,20 @@ function readInitialChatWidth(): number {
   return CHAT_DEFAULT_WIDTH;
 }
 
+
+/** 图标栏可在右侧工作台打开的页面 Tab */
+type ProjectPageTabId = "assetLibrary" | "materialMarket" | "featureGuide" | "gamePlaza" | "templates";
+
+/** 项目内图标栏展开状态持久化键（默认收起） */
+const RAIL_EXPANDED_STORAGE_KEY = "meowa.studio.projectRailExpanded";
+
+function readInitialRailExpanded(): boolean {
+  try {
+    return window.localStorage.getItem(RAIL_EXPANDED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 /** 已打开项目标签持久化键 */
 const OPEN_TABS_STORAGE_KEY = "meowa.studio.openTabs";
