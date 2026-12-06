@@ -60,6 +60,8 @@ import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
 import { AssetMaterializer } from "./meowa-cloud/asset-materializer.js";
 import { registerMeowaCloudRoutes } from "./meowa-cloud/cloud-routes.js";
+import { registerGameDesignerRoutes } from "./meowa-cloud/game-designer-routes.js";
+import { GameDesignerService } from "./meowa-cloud/game-designer-service.js";
 import { createMeowaCloudRegisteredTools } from "./meowa-cloud/cloud-tools.js";
 import { MultiSourceImageRouter } from "./meowa-cloud/image-router.js";
 import { MeowaCloudAuthManager } from "./meowa-cloud/pkce-auth.js";
@@ -217,6 +219,28 @@ export async function createMeowaDaemonApp(
     },
   );
   materializer.setLedger(ledger);
+  // 策划 Agent（立项）：代理云端 /api/v2/game-designer/*，立项文档镜像到工作区 design/kickoff/
+  const gameDesigner = new GameDesignerService({
+    dataDirectory: options.dataDirectory,
+    cloudAuth,
+    coordinator,
+    onWorkspaceWritten: async (project, writtenPaths) => {
+      await commitUndoCoordinator
+        .recordDirectWorkspaceSaveRevision({
+          projectId: project.id,
+          workspaceRoot: project.workspacePath,
+          sourceKind: "cloud_materialize",
+        })
+        .catch(() => undefined);
+      events.publish({
+        type: "workspace.changed",
+        projectId: project.id,
+        reason: "coordinator-write",
+        paths: [...writtenPaths],
+        timestamp: Date.now(),
+      });
+    },
+  });
   const imageRouter = new MultiSourceImageRouter(models, cloudAuth, materializer, coordinator);
   const canvasService = new CanvasWorkspaceService(
     coordinator,
@@ -716,6 +740,7 @@ export async function createMeowaDaemonApp(
     materializer,
     imageRouter,
   });
+  registerGameDesignerRoutes(fastify, { projects, gameDesigner });
   registerCanvasRoutes(fastify, { projects, canvasService });
   registerTemplateRoutes(fastify, { templates, projects, conversations });
   registerPublishRoutes(fastify, {
