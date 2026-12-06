@@ -44,3 +44,4 @@
   - 一次提交只做一件事，大改动按模块 / 步骤拆成多次提交，严禁 `complete Phase X ...` 式的巨型提交。
   - 严禁使用 `--no-verify` 绕过钩子；若钩子未生效（`git config core.hooksPath` 不是 `.githooks`），先执行 `node scripts/install-git-hooks.mjs`。
   - 推送前运行 `bun run check:commit` 复核未推送的提交。
+- **分支策略**：日常开发一律在 `dev` 分支提交与推送；`main` 仅用于稳定版本，由 `dev` 合并更新，严禁直接在 `main` 上开发或强制推送。
