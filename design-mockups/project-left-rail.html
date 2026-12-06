@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Meowa Desktop · 项目内左侧图标栏设计稿</title>
+<style>
+  /* 设计稿：项目内四区布局（图标栏 / 对话列表 / 对话详情 / 右侧多 Tab 工作台） */
+  :root {
+    --bg: #121212; --rail: #171717; --panel: #1a1a1c; --surface: #1f1f22;
+    --border: #ffffff14; --text: #e7e7eb; --muted: #8c8c96; --heading: #9ebfc5;
+    --icon: #c4cabb; --hover: #ffffff0d; --active: linear-gradient(100deg,#2c2f3f,#252734);
+    --brand: #ff3d7f;
+    --k-panel: #8ee7d6; --k-tab: #bdbbff; --k-ext: #f7b267; --k-dialog: #7dd3fc;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0b0c; color: var(--text);
+    font: 14px/1.5 'PingFang SC','Microsoft YaHei',Arial,sans-serif; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  svg.i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: 0 0 auto; }
+
+  /* ---------- 评审工具条（非产品 UI） ---------- */
+  .review-bar { height: 44px; display: flex; align-items: center; gap: 16px; padding: 0 16px;
+    background: #222; border-bottom: 1px dashed #444; font-size: 12px; color: #aaa; }
+  .review-bar b { color: #fff; font-size: 13px; }
+  .review-bar label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  .legend { display: inline-flex; gap: 12px; margin-left: auto; }
+  .legend span::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; background: var(--c); }
+
+  /* ---------- 应用外框 ---------- */
+  .app { display: flex; flex-direction: column; height: calc(100% - 44px); background: var(--bg); }
+  .titlebar { height: 36px; flex: 0 0 36px; display: flex; align-items: center; gap: 4px; padding: 0 10px;
+    background: #0f0f10; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  .titlebar .ptab { padding: 4px 12px; border-radius: 6px 6px 0 0; }
+  .titlebar .ptab.on { background: var(--bg); color: #fff; }
+  .titlebar .win { margin-left: auto; letter-spacing: 14px; }
+  .body { flex: 1; display: flex; min-height: 0; }
+
+  /* ---------- ① 左侧图标栏 ---------- */
+  .rail { width: 60px; flex: 0 0 60px; background: var(--rail); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; align-items: stretch; padding: 10px 8px 10px;
+    transition: width .3s cubic-bezier(.4,0,.6,1), flex-basis .3s cubic-bezier(.4,0,.6,1); overflow: hidden; }
+  .expanded .rail { width: 200px; flex-basis: 200px; }
+  .logo { display: flex; align-items: center; gap: 8px; height: 40px; margin-bottom: 10px; padding: 0 2px; }
+  .logo img { width: 40px; height: 40px; flex: 0 0 40px; border-radius: 10px; }
+  .logo .word { font-weight: 700; font-size: 16px; white-space: nowrap; opacity: 0; transition: opacity .16s; }
+  .expanded .logo .word { opacity: 1; }
+  .nav { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; display: flex; flex-direction: column; gap: 8px; }
+  .group { display: flex; flex-direction: column; gap: 2px; }
+  .group h6 { margin: 0 0 4px; font-size: 10px; font-weight: 500; color: var(--heading); text-align: center; white-space: nowrap; }
+  .expanded .group h6 { text-align: left; padding-left: 12px; font-size: 12px; }
+  .sep { height: 1px; background: var(--border); margin: 2px 6px; }
+  .item { position: relative; display: flex; align-items: center; gap: 12px; height: 34px; min-height: 34px; width: 100%;
+    padding: 0 10px; border-radius: 6px; color: var(--text); white-space: nowrap; text-align: left; }
+  .item > svg.i { color: var(--icon); }
+  .item:hover { background: var(--hover); }
+  .item.on { background: var(--active); color: #fff; }
+  .item.on > svg.i { color: #fff; }
+  .item.on::before { content: ''; position: absolute; left: -8px; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0; background: var(--brand); }
+  .item .label { opacity: 0; font-weight: 500; transition: opacity .16s; overflow: hidden; text-overflow: ellipsis; }
+  .expanded .item .label { opacity: 1; }
+  .item .dot { position: absolute; top: 6px; left: 26px; width: 7px; height: 7px; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 2px var(--rail); }
+  .item .kind { position: absolute; right: 4px; bottom: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--c); display: none; }
+  .show-kind .item .kind { display: block; }
+  .canvas-row { display: flex; flex-direction: column; gap: 4px; }
+  .expanded .canvas-row { flex-direction: row; }
+  .canvas-row .create { width: 36px; flex: 0 0 36px; justify-content: center; padding: 0; height: 28px; margin: 0 auto; border: 1px dashed #ffffff26; }
+  .expanded .canvas-row .create { height: 36px; margin: 0; }
+  .canvas-row .create svg.i { width: 16px; height: 16px; }
+  .brand-tile > svg { width: 20px; height: 20px; padding: 3px; border-radius: 5px; color: #fff; flex: 0 0 20px; }
+  .discord > svg { background: #5865f2; } .qq > svg { background: #0e9edb; }
+  .foot { display: flex; flex-direction: column; gap: 4px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .credits { display: flex; align-items: center; justify-content: center; gap: 8px; height: 28px; border-radius: 6px;
+    background: linear-gradient(135deg,#bdbbff24,#ffffff08); font-size: 11px; color: #e8e6ff; white-space: nowrap; overflow: hidden; }
+  .avatar { width: 28px; height: 28px; border-radius: 8px; flex: 0 0 28px; display: grid; place-items: center;
+    background: linear-gradient(135deg,#ff3d7f,#7b61ff); font-size: 12px; font-weight: 700; color: #fff; }
+  .user { height: 44px; padding: 0 6px; }
+  /* 悬浮提示（收起态） */
+  .tip { position: fixed; z-index: 99; pointer-events: none; padding: 5px 9px; border-radius: 6px; background: #2c2f3f;
+    color: #fff; font-size: 12px; white-space: nowrap; box-shadow: 0 6px 20px #0008; opacity: 0; transition: opacity .1s; }
+  .tip small { display: block; color: var(--muted); font-size: 11px; }
+
+  /* ---------- ② 对话列表（中栏，内容随图标栏切换） ---------- */
+  .list { width: 248px; flex: 0 0 248px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+  .list header { height: 48px; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; font-weight: 600; }
+  .list header .btn { font-size: 12px; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; }
+  .search { margin: 0 12px 8px; height: 30px; border-radius: 6px; background: var(--surface); color: var(--muted); font-size: 12px; display: flex; align-items: center; padding: 0 10px; }
+  .conv { padding: 0 8px; overflow-y: auto; }
+  .conv .sec { font-size: 11px; color: var(--muted); padding: 10px 8px 4px; }
+  .conv .c { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 6px; font-size: 13px; color: #cfcfd6; }
+  .conv .c:hover { background: var(--hover); }
+  .conv .c.on { background: #ffffff14; color: #fff; }
+  .conv .c span:first-child { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .conv .c em { font-style: normal; font-size: 11px; color: var(--muted); }
+  .conv .c .live { width: 6px; height: 6px; border-radius: 50%; background: #3ddc97; }
+
+  /* ---------- ③ 对话详情 ---------- */
+  .chat { flex: 1 1 0; min-width: 360px; display: flex; flex-direction: column; border-right: 1px solid var(--border); }
+  .chat header { height: 48px; display: flex; align-items: center; padding: 0 18px; font-weight: 600; border-bottom: 1px solid var(--border); }
+  .msgs { flex: 1; padding: 24px; display: flex; flex-direction: column; gap: 18px; overflow: auto; }
+  .bubble { align-self: flex-end; max-width: 72%; background: #000; border: 1px solid #ffffff1f; border-radius: 12px; padding: 10px 14px; font-size: 13px; }
+  .ans { font-size: 13px; color: #cfcfd6; }
+  .ph { height: 10px; border-radius: 5px; background: #ffffff12; margin: 8px 0; }
+  .composer { margin: 0 20px 18px; height: 88px; border: 1px solid #ffffff1f; border-radius: 12px; background: var(--surface); padding: 12px; color: var(--muted); font-size: 13px; }
+
+  /* ---------- ④ 右侧多 Tab 工作台 ---------- */
+  .work { flex: 1.25 1 0; min-width: 420px; display: flex; flex-direction: column; }
+  .tabs { height: 40px; display: flex; align-items: flex-end; gap: 2px; padding: 0 8px; border-bottom: 1px solid var(--border); background: #141416; }
+  .tab { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 8px 8px 0 0; font-size: 12px; color: var(--muted); }
+  .tab svg.i { width: 14px; height: 14px; }
+  .tab.on { background: var(--bg); color: #fff; }
+  .tab .x { opacity: .5; margin-left: 4px; }
+  .tab.add { color: var(--muted); }
+  .stage { flex: 1; display: grid; place-items: center; color: #555; font-size: 13px;
+    background: radial-gradient(#ffffff10 1px, transparent 1px) 0 0/18px 18px; }
+</style>
+</head>
+<body>
+
+<!-- 评审用工具条 -->
+<div class="review-bar">
+  <b>项目内 · 左侧图标栏设计稿</b>
+  <label><input type="checkbox" id="tExpand" autocomplete="off" /> 展开态（200px，带文字）</label>
+  <label><input type="checkbox" id="tKind" checked /> 显示点击行为标注</label>
+  <div class="legend">
+    <span style="--c:var(--k-panel)">切换中栏内容</span>
+    <span style="--c:var(--k-tab)">右侧开 Tab</span>
+    <span style="--c:var(--k-dialog)">弹窗</span>
+    <span style="--c:var(--k-ext)">系统浏览器打开</span>
+  </div>
+</div>
+
+<div class="app show-kind" id="app">
+  <div class="titlebar">
+    <span class="ptab">首页</span><span class="ptab on">像素地牢 Roguelike</span><span class="ptab">卡牌 Demo</span><span class="ptab">+</span>
+    <span class="win">—▢✕</span>
+  </div>
+
+  <div class="body">
+    <!-- ① 左侧图标栏 -->
+    <aside class="rail" aria-label="主导航">
+      <div class="logo" data-tip="回到首页|退出项目视图，回到导航页">
+        <img src="./assets/meowa-mark.png" alt="Meowa" /><span class="word">Meowa</span>
+      </div>
+
+      <nav class="nav" id="nav"></nav>
+
+      <div class="foot">
+        <button class="item" data-tip="设置|模型供应商、语言、主题、快捷键" data-kind="dialog">
+          <svg class="i" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          <span class="label">设置</span><i class="kind" style="--c:var(--k-dialog)"></i>
+        </button>
+        <button class="item user" data-tip="账号|头像菜单：个人中心 / 退出登录" data-kind="dialog">
+          <span class="avatar">J</span><span class="label">Jesse · 会员</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- ② 中栏：对话列表（随图标栏的“切换中栏”类项目变化） -->
+    <section class="list">
+      <header><span id="listTitle">对话</span><span class="btn">＋ 新对话</span></header>
+      <div class="search">⌕ 搜索对话</div>
+      <div class="conv" id="conv"></div>
+    </section>
+
+    <!-- ③ 对话详情 -->
+    <section class="chat">
+      <header>生成地牢 Boss 的八向行走帧</header>
+      <div class="msgs">
+        <div class="bubble">给地牢 Boss「骨龙」生成 64px 八向行走动画，并放进画布的角色区。</div>
+        <div class="ans">好的，我会先在画布中创建角色节点，再调用像素帧动画生成……
+          <div class="ph" style="width:92%"></div><div class="ph" style="width:78%"></div><div class="ph" style="width:64%"></div>
+        </div>
+        <div class="bubble">把待机动作也补上，导出成 Godot SpriteFrames。</div>
+        <div class="ans"><div class="ph" style="width:86%"></div><div class="ph" style="width:52%"></div></div>
+      </div>
+      <div class="composer">和 Meowa 一起做游戏…</div>
+    </section>
+
+    <!-- ④ 右侧多 Tab 工作台 -->
+    <section class="work">
+      <div class="tabs">
+        <span class="tab on"><svg class="i" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>Meowa 画布<span class="x">✕</span></span>
+        <span class="tab"><svg class="i" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg>Godot 预览<span class="x">✕</span></span>
+        <span class="tab"><svg class="i" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>design/玩法.md<span class="x">✕</span></span>
+        <span class="tab"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>教程<span class="x">✕</span></span>
+        <span class="tab add">＋</span>
+      </div>
+      <div class="stage">右侧 Tab 工作台（画布 / Godot 预览 / 文档 / 网页 …）</div>
+    </section>
+  </div>
+</div>
+
+<div class="tip" id="tip"></div>
+
+<script>
+// lucide 图标路径（与网页版 MeowaSidebar 使用的图标保持一致）
+const I = {
+  chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+  star: '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>',
+  canvas: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/>',
+  plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+  compass: '<circle cx="12" cy="12" r="10"/><path d="m16.24 7.76-2.12 6.36-6.36 2.12 2.12-6.36 6.36-2.12z"/>',
+  sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/>',
+  image: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
+  workflow: '<rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/>',
+  book: '<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>',
+  pin: '<path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/>',
+  game: '<line x1="6" x2="10" y1="11" y2="11"/><line x1="8" x2="8" y1="9" y2="13"/><line x1="15" x2="15.01" y1="12" y2="12"/><line x1="18" x2="18.01" y1="10" y2="10"/><path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/>',
+  gift: '<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"/>',
+  layout: '<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
+  images: '<path d="M18 22H4a2 2 0 0 1-2-2V6"/><path d="m22 13-1.296-1.296a2.41 2.41 0 0 0-3.408 0L11 18"/><circle cx="12" cy="8" r="2"/><rect width="16" height="16" x="6" y="2" rx="2"/>',
+  store: '<path d="m2 7 4.41-4.41A2 2 0 0 1 7.83 2h8.34a2 2 0 0 1 1.42.59L22 7"/><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><path d="M15 22v-4a2 2 0 0 0-2-2h-2a2 2 0 0 0-2 2v4"/><path d="M2 7h20"/><path d="M22 7v3a2 2 0 0 1-2 2 2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 16 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 12 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 8 12a2.7 2.7 0 0 1-1.59-.63.7.7 0 0 0-.82 0A2.7 2.7 0 0 1 4 12a2 2 0 0 1-2-2V7"/>',
+  send: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
+};
+const DISCORD = '<svg viewBox="0 0 127.14 96.36"><path fill="currentColor" d="M107.7 8.07A105.15 105.15 0 0 0 81.47 0a72.06 72.06 0 0 0-3.36 6.83 97.68 97.68 0 0 0-29.11 0A72.37 72.37 0 0 0 45.64 0a105.89 105.89 0 0 0-26.25 8.09C2.79 32.65-1.71 56.6.54 80.21a105.730 105.73 0 0 0 32.17 16.15 77.7 77.7 0 0 0 6.89-11.11 68.42 68.42 0 0 1-10.85-5.18c.91-.66 1.8-1.34 2.66-2a75.57 75.57 0 0 0 64.32 0c.87.71 1.76 1.39 2.66 2a68.68 68.68 0 0 1-10.87 5.19 77 77 0 0 0 6.890 11.1 105.25 105.25 0 0 0 32.19-16.14c2.64-27.38-4.51-51.11-18.9-72.15ZM42.45 65.69C36.18 65.69 31 60 31 53s5-12.74 11.43-12.74S54 46 53.89 53s-5.05 12.69-11.44 12.69Zm42.24 0C78.41 65.69 73.25 60 73.25 53s5-12.74 11.44-12.74S96.23 46 96.12 53s-5.04 12.69-11.43 12.69Z"/></svg>';
+const QQ = '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M21.395 15.035a40 40 0 0 0-.803-2.264l-1.079-2.695c.001-.032.014-.562.014-.836C19.526 4.632 17.351 0 12 0S4.474 4.632 4.474 9.241c0 .274.013.804.014.836l-1.08 2.695a39 39 0 0 0-.802 2.264c-1.021 3.283-.69 4.643-.438 4.673.54.065 2.103-2.472 2.103-2.472 0 1.469.756 3.387 2.394 4.771-.612.188-1.363.479-1.845.835-.434.32-.379.646-.301.778.343.578 5.883.369 7.482.189 1.6.18 7.14.389 7.483-.189.078-.132.132-.458-.301-.778-.483-.356-1.233-.646-1.846-.836 1.637-1.384 2.393-3.302 2.393-4.771 0 0 1.563 2.537 2.103 2.472.251-.03.581-1.39-.438-4.673"/></svg>';
+
+// 图标栏信息架构：kind = panel(切换中栏) / tab(右侧开 Tab) / dialog(弹窗) / ext(系统浏览器)
+const groups = [
+  { label: '', items: [
+    { id: 'project', label: '项目', icon: 'folder', kind: 'panel', dot: true, tip: '当前项目：中栏显示本项目对话列表' },
+    { id: 'assets', label: '资产库', icon: 'images', kind: 'tab', tip: '自己之前生成的资产，右侧开 Tab，可拖入画布' },
+    { id: 'market', label: '素材广场', icon: 'store', kind: 'tab', tip: '外部素材，右侧开 Tab，可导入到当前项目' },
+  ] },
+  { label: '创作', items: [
+    { id: 'canvas', label: 'Meowa画布', icon: 'canvas', kind: 'tab', create: true, tip: '在右侧打开本项目画布；＋ 新建画布' },
+    { id: 'guide', label: '功能导航', icon: 'compass', kind: 'tab', tip: '帧动画 / 角色设计 / 通用生图 / 万能编辑 …' },
+    { id: 'designer', label: '策划agent', icon: 'sparkles', kind: 'panel', tip: '中栏切到策划对话，产出 design/*.md' },
+    { id: 'skill', label: 'Meowa Skill', icon: 'image', kind: 'tab', tip: 'Skill 市场与已装 Skill' },
+    { id: 'workflow', label: 'Meowa 工作流', icon: 'workflow', kind: 'tab', tip: '社区工作流，一键套用到画布' },
+    { id: 'tutorial', label: '教程与文档', icon: 'book', kind: 'tab', tip: '右侧以网页 Tab 打开；API 文档并入此页' },
+  ] },
+  { label: '社区', items: [
+    { id: 'games', label: '游戏广场', icon: 'game', kind: 'tab', tip: '社区游戏，右侧以网页 Tab 打开' },
+    { id: 'templates', label: '模板', icon: 'layout', kind: 'tab', tip: '模板库，右侧开 Tab，可一键套用到当前项目' },
+    { id: 'invite', label: '邀请奖励', icon: 'gift', kind: 'dialog', tip: '弹窗展示邀请链接与奖励' },
+    { id: 'events', label: '最新活动', icon: 'send', kind: 'tab', tip: '右侧以网页 Tab 打开' },
+    { id: 'join', label: '加入社群', brand: 'discord', kind: 'ext', tip: '悬停弹出 Discord / QQ群，系统浏览器打开' },
+  ] },
+];
+const KIND_COLOR = { panel: 'var(--k-panel)', tab: 'var(--k-tab)', dialog: 'var(--k-dialog)', ext: 'var(--k-ext)' };
+const KIND_TEXT = { panel: '切换中栏', tab: '右侧开 Tab', dialog: '弹窗', ext: '系统浏览器' };
+const svg = d => `<svg class="i" viewBox="0 0 24 24">${d}</svg>`;
+
+// 渲染图标栏
+const nav = document.getElementById('nav');
+nav.innerHTML = groups.map((g, gi) => `
+  ${gi > 0 ? '<div class="sep"></div>' : ''}
+  <section class="group">${g.label ? `<h6>${g.label}</h6>` : ''}
+    ${g.items.map(it => {
+      const btn = `<button class="item ${it.brand ? 'brand-tile ' + it.brand : ''}" data-id="${it.id}" data-kind="${it.kind}"
+        data-tip="${it.label}|${KIND_TEXT[it.kind]} · ${it.tip}">
+        ${it.brand ? (it.brand === 'discord' ? DISCORD : QQ) : svg(I[it.icon])}
+        <span class="label">${it.label}</span>${it.dot ? '<i class="dot"></i>' : ''}
+        <i class="kind" style="--c:${KIND_COLOR[it.kind]}"></i></button>`;
+      return it.create ? `<div class="canvas-row">${btn}<button class="item create" data-tip="新建Meowa画布|右侧开 Tab">${svg(I.plus)}</button></div>` : btn;
+    }).join('')}
+  </section>`).join('');
+
+// 中栏示例数据：点击“切换中栏”类图标时替换内容
+const lists = {
+  project: { title: '对话', rows: [['今天', [['生成地牢 Boss 的八向行走帧', '运行中', true, true], ['给主角加受击闪白特效', '12:40']]], ['昨天', [['整理关卡数值表', '昨天'], ['设计 UI 主菜单', '昨天'], ['导出 Godot 场景', '昨天']]], ['更早', [['确定美术风格', '12/03'], ['立项：像素地牢 Roguelike', '12/01']]]] },
+  designer: { title: '策划agent', rows: [['策划对话', [['核心循环与成长曲线', '运行中', true, true], ['怪物生态与掉落', '12/05'], ['首关节奏设计', '12/04']]]] },
+};
+function renderList(id) {
+  const l = lists[id]; if (!l) return;
+  document.getElementById('listTitle').textContent = l.title;
+  document.getElementById('conv').innerHTML = l.rows.map(([sec, rows]) => `<div class="sec">${sec}</div>` +
+    rows.map(([t, m, on, live]) => `<div class="c ${on ? 'on' : ''}"><span>${t}</span>${live ? '<i class="live"></i>' : ''}<em>${m}</em></div>`).join('')).join('');
+}
+
+// 交互：切换中栏类图标高亮；其余图标仅示意
+let current = 'project';
+function setActive(id) {
+  current = id;
+  document.querySelectorAll('.nav .item[data-id]').forEach(b => b.classList.toggle('on', b.dataset.id === id));
+  renderList(id);
+}
+nav.addEventListener('click', e => {
+  const b = e.target.closest('.item[data-id]'); if (!b) return;
+  if (b.dataset.kind === 'panel') setActive(b.dataset.id);
+  else flash(b);
+});
+function flash(b) { b.animate([{ background: '#bdbbff33' }, { background: 'transparent' }], { duration: 400 }); }
+setActive('project');
+
+// 悬浮提示
+const tip = document.getElementById('tip');
+document.addEventListener('mouseover', e => {
+  const el = e.target.closest('[data-tip]');
+  if (!el) { tip.style.opacity = 0; return; }
+  const [t, s] = el.dataset.tip.split('|');
+  tip.innerHTML = `${t}${s ? `<small>${s}</small>` : ''}`;
+  const r = el.getBoundingClientRect();
+  tip.style.left = (r.right + 10) + 'px'; tip.style.top = (r.top + r.height / 2 - 18) + 'px'; tip.style.opacity = 1;
+});
+
+// 评审开关
+const app = document.getElementById('app');
+// 默认收起：刷新时强制复位，避免浏览器恢复上次的勾选状态
+document.getElementById('tExpand').checked = false;
+document.getElementById('tExpand').onchange = e => app.classList.toggle('expanded', e.target.checked);
+document.getElementById('tKind').onchange = e => app.classList.toggle('show-kind', e.target.checked);
+</script>
+</body>
+</html>
