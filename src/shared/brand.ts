@@ -53,4 +53,40 @@ export const DESKTOP_IPC_CHANNELS = {
   godotDetach: "meowa:godot-detach",
   godotFocusChild: "meowa:godot-focus-child",
   godotFocusHost: "meowa:godot-focus-host",
+  /** 自绘标签栏的窗口控制（最小化 / 最大化 / 关闭 / 重新加载 / 开发者工具 / 缩放 / 撤销重做） */
+  windowControl: "meowa:window-control",
+  /** 读取当前窗口最大化 / 焦点状态 */
+  getWindowState: "meowa:get-window-state",
+  /** 主窗口最大化状态变化推送（用于切换「最大化 / 还原」图标） */
+  windowStateChanged: "meowa:window-state-changed",
+} as const;
+
+/** 自绘标签栏可请求主进程执行的窗口动作白名单 */
+export const DESKTOP_WINDOW_ACTIONS = [
+  "minimize",
+  "toggleMaximize",
+  "close",
+  "reload",
+  "toggleDevTools",
+  "zoomIn",
+  "zoomOut",
+  "zoomReset",
+  "undo",
+  "redo",
+] as const;
+export type DesktopWindowAction = (typeof DESKTOP_WINDOW_ACTIONS)[number];
+
+/** 主窗口状态快照 */
+export interface DesktopWindowState {
+  readonly maximized: boolean;
+  readonly focused: boolean;
+}
+
+/** 官网与帮助菜单外链（仅 https，经主进程 openExternalUrl 打开） */
+export const MEOWA_WEBSITE_URL = "https://meowa.ai";
+export const MEOWA_HELP_LINKS = {
+  feedback: `${MEOWA_WEBSITE_URL}/feedback`,
+  tutorials: `${MEOWA_WEBSITE_URL}/docs`,
+  changelog: `${MEOWA_WEBSITE_URL}/changelog`,
+  community: `${MEOWA_WEBSITE_URL}/community`,
 } as const;

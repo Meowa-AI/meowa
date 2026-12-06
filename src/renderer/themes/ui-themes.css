@@ -17,68 +17,86 @@
   --ui-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 
-/* 浅色（默认）：暖米白底 + 白卡片 + 单一暖紫品牌色 */
+/* 浅色（默认）：中性灰白底 + 白卡片 + Meowa 品牌洋红（与 Logo 同色） */
 :root,
 [data-ui-theme="light"] {
-  --ui-bg-app: #faf9f7;
+  --ui-bg-app: #f7f7f6;
+  --ui-bg-titlebar: #f0f0ef;
   --ui-bg-surface: #ffffff;
-  --ui-bg-elevated: #f4f2ee;
-  --ui-bg-muted: #f4f2ee;
-  --ui-bg-hover: #eeebe6;
-  --ui-bg-canvas: #f7f5f1;
-  --ui-canvas-dot: #dedad3;
-  --ui-border: #ebe7e1;
-  --ui-border-strong: #ddd8d0;
-  --ui-text-primary: #1f1c18;
-  --ui-text-secondary: #5f5a52;
-  --ui-text-muted: #9a948a;
-  --ui-accent: #6e56cf;
-  --ui-accent-hover: #5d46bd;
-  --ui-accent-soft: #f1edfc;
+  --ui-bg-elevated: #f1f1f0;
+  --ui-bg-muted: #f1f1f0;
+  --ui-bg-hover: #ebebea;
+  --ui-bg-canvas: #f3f3f2;
+  --ui-canvas-dot: #dcdcda;
+  --ui-hero-dot: rgba(0, 0, 0, 0.07);
+  --ui-folder-back: #bdbdbb;
+  --ui-folder-front-top: #ececea;
+  --ui-folder-front-bottom: #cfcfcd;
+  --ui-border: #e6e6e4;
+  --ui-border-strong: #d9d9d7;
+  --ui-text-primary: #171717;
+  --ui-text-secondary: #4b4b4b;
+  --ui-text-muted: #9a9a98;
+  --ui-accent: #d61357;
+  --ui-accent-hover: #b80f4a;
+  --ui-accent-soft: #fde8ef;
   --ui-accent-fg: #ffffff;
-  --ui-paw: #f07a5a;
-  --ui-send: #1f1c18;
+  --ui-paw: #d61357;
+  --ui-send: #171717;
   --ui-send-fg: #ffffff;
   --ui-danger: #d0503c;
   --ui-success: #3f9a6b;
   --ui-warning: #c98a2b;
-  --ui-shadow-sm: 0 1px 2px rgba(31, 28, 24, 0.05);
-  --ui-shadow-md: 0 4px 16px -4px rgba(31, 28, 24, 0.1), 0 1px 2px rgba(31, 28, 24, 0.05);
+  --ui-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --ui-shadow-md: 0 4px 16px -4px rgba(0, 0, 0, 0.1), 0 1px 2px rgba(0, 0, 0, 0.05);
+  --ui-shadow-pop: 0 12px 32px -8px rgba(0, 0, 0, 0.16), 0 1px 2px rgba(0, 0, 0, 0.06);
   color-scheme: light;
 }
 
-/* 深色：暖调炭黑，保持与浅色相同的层级关系 */
+/* 深色：中性炭黑，无彩色倾向，品牌洋红略提亮以保证对比度 */
 [data-ui-theme="dark"] {
-  --ui-bg-app: #17161a;
-  --ui-bg-surface: #1f1e23;
-  --ui-bg-elevated: #27262c;
-  --ui-bg-muted: #27262c;
-  --ui-bg-hover: #2f2e35;
-  --ui-bg-canvas: #1b1a1f;
-  --ui-canvas-dot: #34323a;
-  --ui-border: #2c2a31;
-  --ui-border-strong: #3a3840;
-  --ui-text-primary: #ece9e4;
-  --ui-text-secondary: #b3ada4;
-  --ui-text-muted: #7d776f;
-  --ui-accent: #9d88f2;
-  --ui-accent-hover: #b1a0f5;
-  --ui-accent-soft: #2a2540;
-  --ui-accent-fg: #17161a;
-  --ui-paw: #f28b6e;
-  --ui-send: #ece9e4;
-  --ui-send-fg: #17161a;
+  --ui-bg-app: #141414;
+  --ui-bg-titlebar: #141414;
+  --ui-bg-surface: #1e1e1e;
+  --ui-bg-elevated: #262626;
+  --ui-bg-muted: #262626;
+  --ui-bg-hover: #2a2a2a;
+  --ui-bg-canvas: #171717;
+  --ui-canvas-dot: #2c2c2c;
+  --ui-hero-dot: rgba(255, 255, 255, 0.06);
+  --ui-folder-back: #8a8a8a;
+  --ui-folder-front-top: #d6d6d6;
+  --ui-folder-front-bottom: #a9a9a9;
+  --ui-border: #2a2a2a;
+  --ui-border-strong: #383838;
+  --ui-text-primary: #f2f2f2;
+  --ui-text-secondary: #b8b8b8;
+  --ui-text-muted: #7a7a7a;
+  --ui-accent: #e8457e;
+  --ui-accent-hover: #f0628f;
+  --ui-accent-soft: #3a1d29;
+  --ui-accent-fg: #ffffff;
+  --ui-paw: #e8457e;
+  --ui-send: #f2f2f2;
+  --ui-send-fg: #141414;
   --ui-danger: #e2665a;
   --ui-success: #5bb985;
   --ui-warning: #d9a248;
   --ui-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
   --ui-shadow-md: 0 6px 20px -6px rgba(0, 0, 0, 0.55), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --ui-shadow-pop: 0 12px 32px -8px rgba(0, 0, 0, 0.6);
   color-scheme: dark;
 }
 
 /* 护眼米黄：在暖调体系上进一步降低亮度与蓝光 */
 [data-ui-theme="eyecare"] {
   --ui-bg-app: #f4efe1;
+  --ui-bg-titlebar: #ede6d3;
+  --ui-hero-dot: rgba(60, 50, 30, 0.08);
+  --ui-folder-back: #c9bd9f;
+  --ui-folder-front-top: #efe6cf;
+  --ui-folder-front-bottom: #d8cba9;
+  --ui-shadow-pop: 0 12px 32px -8px rgba(60, 50, 30, 0.18), 0 1px 2px rgba(60, 50, 30, 0.06);
   --ui-bg-surface: #fbf8ef;
   --ui-bg-elevated: #efe8d5;
   --ui-bg-muted: #ede5d0;
@@ -90,11 +108,11 @@
   --ui-text-primary: #1c1917;
   --ui-text-secondary: #57534e;
   --ui-text-muted: #8a8378;
-  --ui-accent: #6e56cf;
-  --ui-accent-hover: #5d46bd;
-  --ui-accent-soft: #ebe4f5;
+  --ui-accent: #c8124f;
+  --ui-accent-hover: #ad0f44;
+  --ui-accent-soft: #f6e0e4;
   --ui-accent-fg: #ffffff;
-  --ui-paw: #e0704f;
+  --ui-paw: #c8124f;
   --ui-send: #1c1917;
   --ui-send-fg: #fbf8ef;
   --ui-danger: #b91c1c;
@@ -203,5 +221,35 @@ select:focus {
   box-shadow: none;
 }
 .ui-composer .ui-composer-input::placeholder {
+  color: var(--ui-text-muted);
+}
+
+/* 自绘标签栏：整条可拖动窗口，交互控件需显式声明 no-drag 才能点击 */
+.ui-titlebar {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+.ui-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* 首页大卡点阵底：20px 圆点 + 顶部柔光 */
+.ui-hero-card {
+  background-color: var(--ui-bg-surface);
+  background-image:
+    radial-gradient(var(--ui-hero-dot) 1.2px, transparent 1.2px),
+    radial-gradient(ellipse at 50% 30%, var(--ui-bg-elevated), transparent 70%);
+  background-size: 20px 20px, 100% 100%;
+}
+
+/* 首页胶囊输入框：焦点环加在胶囊外层 */
+.ui-pill-input:focus-within {
+  box-shadow: 0 0 0 3px var(--ui-accent-soft);
+}
+.ui-pill-input input:focus {
+  box-shadow: none;
+  border-color: transparent !important;
+}
+.ui-pill-input input::placeholder {
   color: var(--ui-text-muted);
 }

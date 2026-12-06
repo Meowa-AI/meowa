@@ -6,6 +6,7 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  Menu,
   screen,
   session,
   shell,
@@ -17,6 +18,9 @@ import {
   APP_DISPLAY_NAME,
   DEFAULT_RENDERER_PORT,
   DESKTOP_IPC_CHANNELS,
+  DESKTOP_WINDOW_ACTIONS,
+  type DesktopWindowAction,
+  type DesktopWindowState,
 } from "../shared/brand.js";
 import type { GodotNativeWindowLayout } from "../shared/godot.js";
 import {
@@ -171,6 +175,23 @@ function registerIpcHandlers(): void {
     }
   });
 
+  // 自绘标签栏窗口控制：仅接受白名单动作，且只作用于发起请求的受信任窗口
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.windowControl, (event, action: unknown) => {
+    assertTrustedMainFrame(event);
+    if (!DESKTOP_WINDOW_ACTIONS.includes(action as DesktopWindowAction)) {
+      throw new Error("安全拒绝：未知的窗口控制动作");
+    }
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return;
+    applyWindowAction(win, action as DesktopWindowAction);
+  });
+
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.getWindowState, (event): DesktopWindowState => {
+    assertTrustedMainFrame(event);
+    const win = BrowserWindow.fromWebContents(event.sender);
+    return readWindowState(win);
+  });
+
   ipcMain.handle(DESKTOP_IPC_CHANNELS.saveSecret, async (event, key: string, secret: string) => {
     assertTrustedMainFrame(event);
     if (!vault) throw new Error("安全保险箱尚未初始化");
@@ -190,6 +211,87 @@ function registerIpcHandlers(): void {
   });
 }
 
+/** 读取窗口最大化 / 焦点状态（窗口不存在时返回默认值） */
+function readWindowState(win: BrowserWindow | null): DesktopWindowState {
+  if (!win || win.isDestroyed()) return { maximized: false, focused: false };
+  return { maximized: win.isMaximized(), focused: win.isFocused() };
+}
+
+/** 执行标签栏 / 应用菜单发起的窗口动作 */
+function applyWindowAction(win: BrowserWindow, action: DesktopWindowAction): void {
+  const contents = win.webContents;
+  switch (action) {
+    case "minimize":
+      win.minimize();
+      break;
+    case "toggleMaximize":
+      if (win.isMaximized()) win.unmaximize();
+      else win.maximize();
+      break;
+    case "close":
+      win.close();
+      break;
+    case "reload":
+      contents.reload();
+      break;
+    case "toggleDevTools":
+      contents.toggleDevTools();
+      break;
+    case "zoomIn":
+      contents.setZoomLevel(Math.min(contents.getZoomLevel() + 0.5, 3));
+      break;
+    case "zoomOut":
+      contents.setZoomLevel(Math.max(contents.getZoomLevel() - 0.5, -3));
+      break;
+    case "zoomReset":
+      contents.setZoomLevel(0);
+      break;
+    case "undo":
+      contents.undo();
+      break;
+    case "redo":
+      contents.redo();
+      break;
+  }
+}
+
+/**
+ * 隐藏的应用菜单：只保留编辑与视图快捷键（复制粘贴 / 重新加载 / 开发者工具 / 缩放），
+ * 不再提供默认菜单的 Ctrl+W 关闭窗口——Ctrl+W 由渲染层用于关闭项目标签页。
+ * 菜单栏本身不显示，入口统一收敛到自绘标签栏的 ⌄ 应用菜单。
+ */
+function installHiddenApplicationMenu(): void {
+  const menu = Menu.buildFromTemplate([
+    {
+      label: "Edit",
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+      ],
+    },
+    {
+      label: "View",
+      submenu: [
+        { role: "reload" },
+        { role: "forceReload" },
+        { role: "toggleDevTools" },
+        { type: "separator" },
+        { role: "resetZoom" },
+        { role: "zoomIn" },
+        { role: "zoomOut" },
+        { type: "separator" },
+        { role: "togglefullscreen" },
+      ],
+    },
+  ]);
+  Menu.setApplicationMenu(menu);
+}
+
 async function createStudioWindow(): Promise<BrowserWindow> {
   const primaryDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
   const workArea = primaryDisplay.workAreaSize;
@@ -202,7 +304,11 @@ async function createStudioWindow(): Promise<BrowserWindow> {
     height,
     minWidth: 960,
     minHeight: 640,
-    backgroundColor: "#0f172a",
+    backgroundColor: "#141414",
+    // 隐藏系统标题栏，由渲染层自绘多项目标签栏与窗口控制按钮（保留系统缩放边框与贴靠）
+    titleBarStyle: "hidden",
+    ...(process.platform === "darwin" ? { trafficLightPosition: { x: 14, y: 16 } } : {}),
+    autoHideMenuBar: false,
     webPreferences: {
       preload: path.join(desktopDir, "preload.cjs"),
       contextIsolation: true,
@@ -237,6 +343,22 @@ async function createStudioWindow(): Promise<BrowserWindow> {
       });
     }
   });
+
+  // 菜单栏不显示（快捷键仍生效），且不会因按 Alt 弹出
+  win.setMenuBarVisibility(false);
+
+  // 最大化 / 焦点变化推送给标签栏，用于切换窗口按钮图标
+  const pushWindowState = () => {
+    if (!win.isDestroyed()) {
+      win.webContents.send(DESKTOP_IPC_CHANNELS.windowStateChanged, readWindowState(win));
+    }
+  };
+  win.on("maximize", pushWindowState);
+  win.on("unmaximize", pushWindowState);
+  win.on("enter-full-screen", pushWindowState);
+  win.on("leave-full-screen", pushWindowState);
+  win.on("focus", pushWindowState);
+  win.on("blur", pushWindowState);
 
   const syncNativeWindow = () => {
     godotWindowHost?.synchronize();
@@ -373,6 +495,7 @@ void app.whenReady().then(async () => {
   });
 
   registerIpcHandlers();
+  installHiddenApplicationMenu();
   await supervisor.start();
   await createStudioWindow();
 });

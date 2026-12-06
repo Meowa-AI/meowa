@@ -1,10 +1,9 @@
-// Meowa Studio 主工作台界面（全局导航 + 项目内三栏分屏与 [⛶ 一键铺满 85%] + 流式对话与安全 Undo）
+// Meowa Studio 主工作台界面（自绘多项目标签栏 + 全局导航 + 项目内三栏分屏与 [⛶ 一键铺满 85%] + 流式对话与安全 Undo）
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronRight,
   FolderOpen,
-  FolderPlus,
   ShieldAlert,
   Square,
   UploadCloud,
@@ -22,7 +21,11 @@ import {
   type UiThemeMode,
   type UndoDirtyHazard,
 } from "../shared/contracts.js";
+import { MEOWA_HELP_LINKS } from "../shared/brand.js";
 import { studioApi } from "./api.js";
+import { AppTitleBar } from "./components/AppTitleBar.js";
+import { HelpButton, openExternalLink } from "./components/HelpButton.js";
+import { HomeView } from "./components/HomeView.js";
 import { CommunityShowcaseView } from "./components/CommunityShowcaseView.js";
 import { ExportPublishModal } from "./components/ExportPublishModal.js";
 import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
@@ -30,16 +33,21 @@ import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
 import { TrustGateModal } from "./components/TrustGateModal.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
 import { ChatTimeline } from "./components/ChatTimeline.js";
-import { StudioSidebar } from "./components/StudioSidebar.js";
+import { StudioSidebar, type StudioNavSection } from "./components/StudioSidebar.js";
 import { WorkbenchPanel, type WorkbenchTabId } from "./components/WorkbenchPanel.js";
 import { useStudioPreferences } from "./i18n.js";
 
-type GlobalNavSection = "projects" | "templates" | "community";
-
 export function StudioApp(): React.ReactElement {
-  const { dict, theme, setTheme, toggleLocale } = useStudioPreferences();
+  const { dict, theme, setTheme } = useStudioPreferences();
 
-  const [navSection, setNavSection] = useState<GlobalNavSection>("projects");
+  // 导航页（首页 / 全部项目 / 官方模板 / 游戏广场），仅在没有激活项目标签时展示
+  const [navSection, setNavSection] = useState<StudioNavSection>("home");
+  // 已打开的项目标签（按打开顺序，持久化）与当前激活标签；null 表示停留在导航页
+  const [openTabIds, setOpenTabIds] = useState<readonly string[]>(readInitialOpenTabs);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  // 首页新建项目进行中 / 失败提示
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [homeError, setHomeError] = useState<string | null>(null);
   const [providersOpen, setProvidersOpen] = useState(false);
   // Version B 侧栏折叠状态（240px ↔ 56px）
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -64,7 +72,6 @@ export function StudioApp(): React.ReactElement {
 
   const [projects, setProjects] = useState<readonly ProjectState[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectState | null>(null);
-  const [newProjectName, setNewProjectName] = useState("");
   const [importPanelOpen, setImportPanelOpen] = useState(false);
   const [importWorkspacePath, setImportWorkspacePath] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
@@ -139,9 +146,23 @@ export function StudioApp(): React.ReactElement {
     }
   }, []);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(openTabIds));
+    } catch {
+      // 忽略受限环境写入异常
+    }
+  }, [openTabIds]);
+
   const refreshProjects = useCallback(async () => {
     const res = await studioApi.listProjects();
     setProjects(res.projects);
+    // 剔除已不存在（被删除 / 移出列表）的项目标签
+    const existing = new Set(res.projects.map((p) => p.id));
+    setOpenTabIds((prev) => {
+      const next = prev.filter((id) => existing.has(id));
+      return next.length === prev.length ? prev : next;
+    });
     if (popoutParams.current.projectId) {
       const target = res.projects.find((p) => p.id === popoutParams.current.projectId);
       if (target) {
@@ -207,10 +228,21 @@ export function StudioApp(): React.ReactElement {
     });
   }, []);
 
+  // 打开（或切换到）项目标签：标签不存在则追加；切换到不同项目时重新加载其对话
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = activeProject?.id ?? null;
   const openProjectWorkspace = useCallback(async (project: ProjectState) => {
+    setOpenTabIds((prev) => (prev.includes(project.id) ? prev : [...prev, project.id]));
+    setActiveTabId(project.id);
+    if (activeProjectIdRef.current === project.id) return;
+    activeProjectIdRef.current = project.id;
     setActiveProject(project);
-    setNavSection("projects");
+    setActiveConversation(null);
+    setConversations([]);
+    setChatError(null);
     const listRes = await studioApi.listConversations(project.id);
+    // 加载期间用户已切到别的项目：丢弃过期结果
+    if (activeProjectIdRef.current !== project.id) return;
     setConversations(listRes.conversations);
     if (listRes.conversations[0]) {
       const detail = await studioApi.getConversation(project.id, listRes.conversations[0].id);
@@ -222,16 +254,66 @@ export function StudioApp(): React.ReactElement {
     }
   }, []);
 
-  const handleCreateBlankProject = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const res = await studioApi.createProject({
-      name: newProjectName.trim() || undefined,
-    });
-    setNewProjectName("");
-    await refreshProjects();
-    setActiveProject(res.project);
-    setConversations([res.initialConversation]);
-    setActiveConversation(res.initialConversation);
+  // 打开刚创建（新建 / 模板 / Remix）的项目：追加标签并直接使用其初始对话
+  const openCreatedProject = useCallback(
+    (project: ProjectState, initialConversation: ConversationDetail) => {
+      void refreshProjects();
+      setOpenTabIds((prev) => (prev.includes(project.id) ? prev : [...prev, project.id]));
+      setActiveTabId(project.id);
+      activeProjectIdRef.current = project.id;
+      setActiveProject(project);
+      setConversations([initialConversation]);
+      setActiveConversation(initialConversation);
+      setChatError(null);
+    },
+    [refreshProjects],
+  );
+
+  // 关闭项目标签：若关闭的是当前标签，则切到右侧（无则左侧）标签，全部关闭后回到导航页
+  const handleCloseTab = useCallback(
+    (projectId: string) => {
+      const index = openTabIds.indexOf(projectId);
+      if (index < 0) return;
+      const remaining = openTabIds.filter((id) => id !== projectId);
+      setOpenTabIds(remaining);
+      const unmountWorkbench = () => {
+        activeProjectIdRef.current = null;
+        setActiveProject(null);
+        setActiveConversation(null);
+        setConversations([]);
+      };
+      if (activeTabId !== projectId) {
+        // 关闭的是后台标签：若它正是导航页下隐藏挂载的工作台项目，一并卸载
+        if (activeTabId === null && activeProject?.id === projectId) unmountWorkbench();
+        return;
+      }
+      const nextId = remaining[index] ?? remaining[index - 1] ?? null;
+      const nextProject = nextId ? projects.find((p) => p.id === nextId) : undefined;
+      if (nextProject) {
+        void openProjectWorkspace(nextProject);
+        return;
+      }
+      setActiveTabId(null);
+      unmountWorkbench();
+    },
+    [openTabIds, activeTabId, activeProject, projects, openProjectWorkspace],
+  );
+
+  // 新建空白项目（标签栏 + / 首页大卡 / Ctrl+N）并在新标签打开
+  const handleCreateBlankProject = async () => {
+    if (creatingProject) return;
+    setCreatingProject(true);
+    setHomeError(null);
+    try {
+      const res = await studioApi.createProject({});
+      openCreatedProject(res.project, res.initialConversation);
+    } catch (err) {
+      setActiveTabId(null);
+      setNavSection("home");
+      setHomeError(err instanceof Error ? err.message : dict.homeView.createFailed);
+    } finally {
+      setCreatingProject(false);
+    }
   };
 
   // 按指定本地绝对路径导入已有工程目录（桌面端原生选目录与浏览器手动路径输入共用）
@@ -252,6 +334,9 @@ export function StudioApp(): React.ReactElement {
       await refreshProjects();
       await openProjectWorkspace(res.project);
     } catch (err) {
+      // 导入失败时回到首页展示错误（错误提示栏位于首页）
+      setActiveTabId(null);
+      setNavSection("home");
       setImportError(err instanceof Error ? err.message : dict.home.importFailedFallback);
     }
   };
@@ -271,6 +356,9 @@ export function StudioApp(): React.ReactElement {
       if (!pickedPath) return;
       await importExistingWorkspacePath(pickedPath);
     } catch {
+      // 手动路径导入栏位于首页：先切回首页再展开
+      setActiveTabId(null);
+      setNavSection("home");
       setImportPanelOpen((prev) => !prev);
     }
   };
@@ -292,6 +380,41 @@ export function StudioApp(): React.ReactElement {
     if (!selectedModelKey.includes("::")) return undefined;
     const [provider, id] = selectedModelKey.split("::");
     return provider && id ? { provider, id } : undefined;
+  };
+
+  // 首页创意输入：新建项目并把这句创意作为第一条消息发给 Agent（未配置模型时先打开模型设置）
+  const handleSubmitIdea = async (idea: string) => {
+    if (creatingProject) return;
+    const modelRef = parseSelectedModel();
+    if (!modelRef) {
+      setProvidersOpen(true);
+      return;
+    }
+    setCreatingProject(true);
+    setHomeError(null);
+    let createdProject = false;
+    try {
+      const res = await studioApi.createProject({});
+      createdProject = true;
+      openCreatedProject(res.project, res.initialConversation);
+      const turn = await studioApi.submitTurn(res.project.id, res.initialConversation.id, {
+        prompt: idea,
+        mode: promptMode,
+        model: modelRef,
+      });
+      setActiveConversation(turn.conversation);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : dict.homeView.createFailed;
+      if (createdProject) {
+        // 项目已建好但发送失败：把创意留在输入框并在对话栏展示原因，便于直接重试
+        setPromptInput(idea);
+        setChatError(message);
+      } else {
+        setHomeError(message);
+      }
+    } finally {
+      setCreatingProject(false);
+    }
   };
 
   const handleSendPrompt = async () => {
@@ -384,8 +507,59 @@ export function StudioApp(): React.ReactElement {
     setTheme(next);
   };
 
-  // 是否展示项目外导航页（首页 / 官方模板 / 游戏广场）；为 true 时项目工作台隐藏但保持挂载
-  const showNavPage = !activeProject || navSection !== "projects";
+  // 是否展示项目外导航页（首页 / 项目 / 官方模板 / 游戏广场）；为 true 时项目工作台隐藏但保持挂载
+  const showNavPage = activeTabId === null || !activeProject;
+
+  // 标签栏数据：名称取最新项目列表；当前项目有运行中回合时显示呼吸圆点
+  const titleBarTabs = openTabIds.map((id) => {
+    const proj =
+      projects.find((p) => p.id === id) ?? (activeProject?.id === id ? activeProject : null);
+    return {
+      id,
+      name: proj?.name ?? id,
+      running: activeProject?.id === id && activeConversation?.status === "running",
+    };
+  });
+
+  const selectTab = (id: string) => {
+    const proj = projects.find((p) => p.id === id);
+    if (proj) void openProjectWorkspace(proj);
+  };
+
+  // 切换到相邻标签（Ctrl+Tab / Ctrl+Shift+Tab）：导航页视为第 0 个标签
+  const cycleTab = (direction: 1 | -1) => {
+    const order: (string | null)[] = [null, ...openTabIds];
+    const current = Math.max(0, order.indexOf(activeTabId));
+    const next = order[(current + direction + order.length) % order.length] ?? null;
+    if (next === null) setActiveTabId(null);
+    else selectTab(next);
+  };
+
+  // 全局快捷键：通过 ref 始终调用最新闭包，避免监听器随每次渲染重绑
+  const shortcutHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  shortcutHandlerRef.current = (e: KeyboardEvent) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (key === "n" && !e.shiftKey) {
+      e.preventDefault();
+      void handleCreateBlankProject();
+    } else if (key === "o" && !e.shiftKey) {
+      e.preventDefault();
+      void handleOpenLocalFolder();
+    } else if (key === "w" && !e.shiftKey) {
+      e.preventDefault();
+      if (activeTabId) handleCloseTab(activeTabId);
+    } else if (key === "tab") {
+      e.preventDefault();
+      cycleTab(e.shiftKey ? -1 : 1);
+    }
+  };
+  useEffect(() => {
+    if (popoutParams.current.projectId) return undefined;
+    const onKeyDown = (e: KeyboardEvent) => shortcutHandlerRef.current(e);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   if (popoutParams.current.projectId && activeProject) {
     return (
@@ -405,40 +579,48 @@ export function StudioApp(): React.ReactElement {
 
   return (
     <div
-      className="flex h-screen w-screen overflow-hidden"
+      className="flex h-screen w-screen flex-col overflow-hidden"
       style={{ backgroundColor: "var(--ui-bg-app)" }}
     >
-      {/* 1. 全局侧栏：品牌 + 新对话 + 导航 + 项目/对话树（工作台最大化时自动折叠） */}
+      {/* 0. 自绘多项目标签栏（替代系统标题栏与菜单栏） */}
+      <AppTitleBar
+        tabs={titleBarTabs}
+        activeTabId={showNavPage ? null : activeTabId}
+        onSelectHome={() => {
+          setActiveTabId(null);
+          setNavSection("home");
+        }}
+        onSelectTab={selectTab}
+        onCloseTab={handleCloseTab}
+        onNewProject={() => void handleCreateBlankProject()}
+        onOpenProject={() => void handleOpenLocalFolder()}
+        onFeedback={() => openExternalLink(MEOWA_HELP_LINKS.feedback)}
+      />
+
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* 1. 全局侧栏：导航 + 当前项目对话列表（工作台最大化时自动折叠） */}
       <StudioSidebar
         collapsed={sidebarCollapsed || workbenchMaximized}
         onToggleCollapsed={() => {
           if (workbenchMaximized) setWorkbenchMaximized(false);
           setSidebarCollapsed((v) => !v);
         }}
-        navSection={navSection}
+        activeNav={showNavPage ? navSection : null}
         onNavigate={(section) => {
-          setActiveProject(null);
+          // 切到导航页时项目工作台仅隐藏不卸载，标签仍保留在标签栏
+          setActiveTabId(null);
           setNavSection(section);
         }}
-        projects={projects}
-        activeProjectId={navSection === "projects" ? (activeProject?.id ?? null) : null}
+        activeProject={showNavPage ? null : activeProject}
         conversations={conversations}
         activeConversationId={activeConversation?.id ?? null}
-        onOpenProject={(proj) => void openProjectWorkspace(proj)}
         onSelectConversation={(conv) => {
           if (!activeProject) return;
           void studioApi
             .getConversation(activeProject.id, conv.id)
             .then((res) => setActiveConversation(res.conversation));
         }}
-        onNewConversation={() => {
-          if (activeProject && navSection === "projects") {
-            void handleNewConversation();
-          } else {
-            setActiveProject(null);
-            setNavSection("projects");
-          }
-        }}
+        onNewConversation={() => void handleNewConversation()}
         settingsOpen={providersOpen}
         onOpenSettings={() => setProvidersOpen(true)}
         onCycleTheme={cycleTheme}
@@ -446,193 +628,68 @@ export function StudioApp(): React.ReactElement {
 
       {/* 2. 主内容视图：项目外导航页 vs 项目内三栏创作工作台 */}
       {showNavPage ? (
-        <main className="flex-1 overflow-y-auto p-8">
-          {navSection === "projects" ? (
-            <div className="mx-auto max-w-4xl space-y-8">
-              <div>
-                <h1 className="text-2xl font-bold">{dict.home.welcomeTitle}</h1>
-                <p className="mt-1.5 text-sm" style={{ color: "var(--ui-text-secondary)" }}>
-                  {dict.home.welcomeSubtitle}
-                </p>
-              </div>
-
-              <form onSubmit={handleCreateBlankProject} className="flex flex-wrap gap-2.5">
-                <input
-                  type="text"
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder={dict.home.projectNamePlaceholder}
-                  className="min-w-[260px] flex-1 rounded-md border px-3.5 py-2 text-sm outline-none"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-border-strong)",
-                    color: "var(--ui-text-primary)",
-                  }}
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 rounded-md px-4 py-2 text-sm font-medium"
-                  style={{
-                    backgroundColor: "var(--ui-accent)",
-                    color: "var(--ui-accent-fg)",
-                  }}
-                >
-                  <FolderPlus className="h-4 w-4" />
-                  <span>{dict.home.createButton}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleOpenLocalFolder()}
-                  className="inline-flex items-center gap-1.5 rounded-md border px-4 py-2 text-sm font-medium"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-border-strong)",
-                    color: "var(--ui-text-primary)",
-                  }}
-                >
-                  <FolderOpen className="h-4 w-4" />
-                  <span>{dict.nav.openFolder}</span>
-                </button>
-              </form>
-
-              {importPanelOpen ? (
-                <form
-                  onSubmit={(e) => void handleSubmitImportPath(e)}
-                  className="flex flex-wrap gap-2.5"
-                >
-                  <input
-                    type="text"
-                    value={importWorkspacePath}
-                    onChange={(e) => {
-                      setImportWorkspacePath(e.target.value);
-                      if (importError) setImportError(null);
-                    }}
-                    placeholder={dict.home.importPathPlaceholder}
-                    className="min-w-[260px] flex-1 rounded-md border px-3.5 py-2 font-mono text-sm outline-none"
-                    style={{
-                      backgroundColor: "var(--ui-bg-surface)",
-                      borderColor: "var(--ui-border-strong)",
-                      color: "var(--ui-text-primary)",
-                    }}
-                    autoFocus
-                  />
-                  <button
-                    type="submit"
-                    className="inline-flex items-center gap-1.5 rounded-md border px-4 py-2 text-sm font-medium"
-                    style={{
-                      backgroundColor: "var(--ui-bg-elevated)",
-                      borderColor: "var(--ui-border-strong)",
-                      color: "var(--ui-text-primary)",
-                    }}
-                  >
-                    <FolderOpen className="h-4 w-4" />
-                    <span>{dict.home.importButton}</span>
-                  </button>
-                </form>
-              ) : null}
-
-              {importError ? (
-                <div
-                  className="rounded-md border px-3.5 py-2 text-xs"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-danger)",
-                    color: "var(--ui-danger)",
-                  }}
-                >
-                  {importError}
-                </div>
-              ) : null}
-
-              <section className="space-y-3">
-                <h2 className="text-sm font-semibold" style={{ color: "var(--ui-text-secondary)" }}>
-                  {dict.home.recentProjects}
-                </h2>
-                {projects.length === 0 ? (
-                  <div
-                    className="rounded-lg border p-8 text-center text-xs"
-                    style={{
-                      backgroundColor: "var(--ui-bg-surface)",
-                      borderColor: "var(--ui-border)",
-                      color: "var(--ui-text-muted)",
-                    }}
-                  >
-                    {dict.home.emptyProjects}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    {projects.map((proj) => (
-                      <button
-                        key={proj.id}
-                        type="button"
-                        onClick={() => void openProjectWorkspace(proj)}
-                        className="flex flex-col items-start rounded-lg border p-4 text-left transition-colors"
+        <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {navSection === "home" || navSection === "projects" ? (
+              <HomeView
+                mode={navSection === "home" ? "home" : "all"}
+                projects={projects}
+                busy={creatingProject}
+                error={homeError ?? importError}
+                onNewProject={() => void handleCreateBlankProject()}
+                onImportProject={() => void handleOpenLocalFolder()}
+                onOpenProject={(proj) => void openProjectWorkspace(proj)}
+                onSubmitIdea={(idea) => void handleSubmitIdea(idea)}
+                onViewAllProjects={() => setNavSection("projects")}
+                importSlot={
+                  importPanelOpen ? (
+                    <form
+                      onSubmit={(e) => void handleSubmitImportPath(e)}
+                      className="mt-3 flex flex-wrap gap-2.5"
+                    >
+                      <input
+                        type="text"
+                        value={importWorkspacePath}
+                        onChange={(e) => {
+                          setImportWorkspacePath(e.target.value);
+                          if (importError) setImportError(null);
+                        }}
+                        placeholder={dict.home.importPathPlaceholder}
+                        className="min-w-[260px] flex-1 rounded-md border px-3.5 py-2 font-mono text-sm outline-none"
                         style={{
                           backgroundColor: "var(--ui-bg-surface)",
-                          borderColor: "var(--ui-border)",
+                          borderColor: "var(--ui-border-strong)",
+                          color: "var(--ui-text-primary)",
+                        }}
+                        autoFocus
+                      />
+                      <button
+                        type="submit"
+                        className="inline-flex items-center gap-1.5 rounded-md border px-4 py-2 text-sm font-medium"
+                        style={{
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          borderColor: "var(--ui-border-strong)",
+                          color: "var(--ui-text-primary)",
                         }}
                       >
-                        <div className="flex w-full items-center justify-between">
-                          <span className="text-sm font-semibold">{proj.name}</span>
-                          <span
-                            className="rounded px-2 py-0.5 text-[11px]"
-                            style={{
-                              backgroundColor: "var(--ui-bg-elevated)",
-                              color: "var(--ui-text-secondary)",
-                            }}
-                          >
-                            {proj.engineKind === "godot"
-                              ? dict.home.engineGodot
-                              : proj.engineKind === "web"
-                                ? dict.home.engineWeb
-                                : dict.home.engineHybrid}
-                          </span>
-                        </div>
-                        <span
-                          className="mt-1.5 w-full truncate font-mono text-[11px]"
-                          style={{ color: "var(--ui-text-muted)" }}
-                        >
-                          {proj.workspacePath}
-                        </span>
-                        <span
-                          className="mt-2 text-[11px]"
-                          style={{
-                            color: isProjectTrustedToRun(proj)
-                              ? "var(--ui-success)"
-                              : "var(--ui-warning)",
-                          }}
-                        >
-                          {isProjectTrustedToRun(proj)
-                            ? dict.home.trustedBadge
-                            : dict.home.untrustedBadge}
-                        </span>
+                        <FolderOpen className="h-4 w-4" />
+                        <span>{dict.home.importButton}</span>
                       </button>
-                    ))}
-                  </div>
-                )}
-              </section>
-            </div>
-          ) : navSection === "templates" ? (
-            <TemplateGalleryView
-              onCreatedProject={(proj, initialConv) => {
-                void refreshProjects();
-                setActiveProject(proj);
-                setConversations([initialConv]);
-                setActiveConversation(initialConv);
-                setNavSection("projects");
-              }}
-            />
-          ) : (
-            <CommunityShowcaseView
-              onRemixedProject={(proj, initialConv) => {
-                void refreshProjects();
-                setActiveProject(proj);
-                setConversations([initialConv]);
-                setActiveConversation(initialConv);
-                setNavSection("projects");
-              }}
-            />
-          )}
+                    </form>
+                  ) : null
+                }
+              />
+            ) : navSection === "templates" ? (
+              <div className="p-8">
+                <TemplateGalleryView onCreatedProject={openCreatedProject} />
+              </div>
+            ) : (
+              <div className="p-8">
+                <CommunityShowcaseView onRemixedProject={openCreatedProject} />
+              </div>
+            )}
+          </div>
+          {navSection === "home" ? <HelpButton /> : null}
         </main>
       ) : null}
       {activeProject ? (
@@ -948,6 +1005,8 @@ export function StudioApp(): React.ReactElement {
         </div>
       ) : null}
 
+      </div>
+
       {/* 模型服务商配置弹窗 */}
       <ProviderSettingsModal
         open={providersOpen}
@@ -1014,4 +1073,22 @@ function readInitialChatWidth(): number {
     // 忽略受限环境读取异常
   }
   return CHAT_DEFAULT_WIDTH;
+}
+
+
+/** 已打开项目标签持久化键 */
+const OPEN_TABS_STORAGE_KEY = "meowa.studio.openTabs";
+
+/** 读取上次打开的项目标签 ID 列表（非法数据回退为空） */
+function readInitialOpenTabs(): readonly string[] {
+  try {
+    const raw = window.localStorage.getItem(OPEN_TABS_STORAGE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === "string" && v.length > 0);
+    }
+  } catch {
+    // 忽略受限环境读取异常或损坏数据
+  }
+  return [];
 }

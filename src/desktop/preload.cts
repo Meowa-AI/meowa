@@ -1,6 +1,10 @@
 // Electron 预加载隔离桥：仅向主窗口顶层 frame 暴露受控桌面宿主接口与 Godot 原生子窗口挂载桥
 import { contextBridge, ipcRenderer } from "electron";
-import { DESKTOP_IPC_CHANNELS } from "../shared/brand.js";
+import {
+  DESKTOP_IPC_CHANNELS,
+  type DesktopWindowAction,
+  type DesktopWindowState,
+} from "../shared/brand.js";
 import type { DesktopGodotWindowBridge, GodotNativeWindowLayout } from "../shared/godot.js";
 import type { SupervisedDaemonState } from "./daemon-supervisor.js";
 
@@ -19,6 +23,12 @@ export interface MeowaDesktopBridge {
   openExternalPath(targetPath: string): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   setGameKeyboardLock(locked: boolean): Promise<void>;
+  /** 自绘标签栏窗口控制 */
+  readonly windowControls: {
+    perform(action: DesktopWindowAction): Promise<void>;
+    getState(): Promise<DesktopWindowState>;
+    onStateChanged(listener: (state: DesktopWindowState) => void): () => void;
+  };
   vault: {
     saveSecret(key: string, secret: string): Promise<void>;
     readSecret(key: string): Promise<string | null>;
@@ -96,6 +106,20 @@ if (process.isMainFrame) {
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalUrl, url) as Promise<void>,
     setGameKeyboardLock: (locked: boolean) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.setGameKeyboardLock, locked) as Promise<void>,
+    windowControls: Object.freeze({
+      perform: (action: DesktopWindowAction) =>
+        ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.windowControl, action) as Promise<void>,
+      getState: () =>
+        ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.getWindowState) as Promise<DesktopWindowState>,
+      onStateChanged: (listener: (state: DesktopWindowState) => void) => {
+        const handler = (_evt: Electron.IpcRendererEvent, state: DesktopWindowState) =>
+          listener(state);
+        ipcRenderer.on(DESKTOP_IPC_CHANNELS.windowStateChanged, handler);
+        return () => {
+          ipcRenderer.removeListener(DESKTOP_IPC_CHANNELS.windowStateChanged, handler);
+        };
+      },
+    }),
     vault: Object.freeze({
       saveSecret: (key: string, secret: string) =>
         ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.saveSecret, key, secret) as Promise<void>,
