@@ -1,0 +1,4 @@
+#!/bin/sh
+# 提交信息规范校验：不符合 Conventional Commits 定制规范的提交将被拒绝
+# 规则见 scripts/commit-msg-rules.mjs 与 CONTRIBUTING.md
+exec node "$(git rev-parse --show-toplevel)/scripts/check-commit-msg.mjs" "$1"

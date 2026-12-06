@@ -24,8 +24,10 @@
     "pack:dir": "bun run build && bun --bun node_modules/electron-builder/cli.js --dir",
     "typecheck": "bun --bun node_modules/typescript/bin/tsc --noEmit",
     "check:brand": "node scripts/check-brand-clean.mjs",
+    "check:commit": "node scripts/check-commit-msg.mjs --unpushed",
     "kill:dev": "node scripts/kill-dev.mjs",
-    "test": "bun --bun node_modules/vitest/vitest.mjs run"
+    "test": "bun --bun node_modules/vitest/vitest.mjs run",
+    "prepare": "node scripts/install-git-hooks.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.3.0",

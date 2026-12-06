@@ -39,3 +39,8 @@
   bun run test          # Vitest 单元与集成测试套件
   bun run build         # 宿主、子包与前端渲染层完整构建验证
   ```
+- **提交信息规范**：所有提交必须遵循 [CONTRIBUTING.md](./CONTRIBUTING.md) 中的 Conventional Commits 定制规范，由 `.githooks/commit-msg` 钩子强制校验：
+  - 格式 `<type>(<scope>): <subject>`，scope 必填且须在 `scripts/commit-msg-rules.mjs` 白名单内；标题英文、小写动词原形开头、无句号、不超过 72 字符；正文可写中文。
+  - 一次提交只做一件事，大改动按模块 / 步骤拆成多次提交，严禁 `complete Phase X ...` 式的巨型提交。
+  - 严禁使用 `--no-verify` 绕过钩子；若钩子未生效（`git config core.hooksPath` 不是 `.githooks`），先执行 `node scripts/install-git-hooks.mjs`。
+  - 推送前运行 `bun run check:commit` 复核未推送的提交。
