@@ -262,6 +262,11 @@ export const zhCN = {
     tuningSaveBtn: "固化落盘",
     tuningDiscardBtn: "还原默认",
     tuningEmptyHint: "工程内尚未声明调参表（Godot: data/tuning.json · Web: public/tuning.json）。",
+    floatBtn: "悬浮窗",
+    floatTooltip: "在置顶悬浮窗中显示预览（拖动标题栏移动，拖动边缘缩放）",
+    dockBtn: "收回面板",
+    floatingTitle: "悬浮预览",
+    floatingPlaceholder: "预览正在悬浮窗中显示。",
     tuningSavedNotice: "已原子保存手感参数并记入可撤回修订序列。",
   },
   providers: {

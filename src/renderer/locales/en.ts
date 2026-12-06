@@ -238,7 +238,7 @@ export const enUS: TranslationDictionary = {
     engineWeb: "Web / WebGL",
     modeStream: "Frame Stream",
     modeNativeHwnd: "Win32 Native",
-    modeDetached: "Floating Window",
+    modeDetached: "Standalone Window",
     runBtn: "Run Preview",
     stopBtn: "Stop",
     reloadBtn: "Reload",
@@ -268,6 +268,11 @@ export const enUS: TranslationDictionary = {
     tuningDiscardBtn: "Reset Draft",
     tuningEmptyHint:
       "No tuning file declared yet (Godot: data/tuning.json · Web: public/tuning.json).",
+    floatBtn: "Float",
+    floatTooltip: "Show the preview in a floating window on top (drag to move, drag edges to resize)",
+    dockBtn: "Dock Back",
+    floatingTitle: "Floating Preview",
+    floatingPlaceholder: "The preview is showing in the floating window.",
     tuningSavedNotice: "Tuning parameters saved atomically with Undo revision.",
   },
   providers: {

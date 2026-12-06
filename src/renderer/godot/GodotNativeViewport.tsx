@@ -44,6 +44,8 @@ export interface GodotNativeViewportProps {
   readonly windowHandle: number | null;
   readonly controlWsUrl: string | null;
   readonly visible: boolean;
+  /** 宿主容器位置标识（悬浮窗移动/拉伸时变化）；ResizeObserver 感知不到纯平移，需借此重新同步子窗口坐标 */
+  readonly layoutKey?: string;
   readonly onProcessExited?: () => void;
   /** 原生挂载超时失败时通知上层自动回退至 WebSocket 帧流模式 */
   readonly onFallbackToStream?: () => void;
@@ -56,6 +58,7 @@ export function GodotNativeViewport({
   windowHandle,
   controlWsUrl,
   visible,
+  layoutKey,
   onProcessExited,
   onFallbackToStream,
 }: GodotNativeViewportProps): React.ReactElement {
@@ -175,6 +178,12 @@ export function GodotNativeViewport({
       syncDesktopKeyboardLock(false);
     }
   }, [effectiveVisible, syncLayout]);
+
+  // 悬浮窗平移或形态切换后立即把原生子窗口对齐到新位置
+  useLayoutEffect(() => {
+    if (layoutKey === undefined) return;
+    syncLayout();
+  }, [layoutKey, syncLayout]);
 
   // 维护零视频流控制通道（active=false，零 GPU 读回开销），监听 Esc/Shift+Esc 焦点归还与 HWND 上报
   useEffect(() => {

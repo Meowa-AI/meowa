@@ -5,6 +5,8 @@ import {
   ExternalLink,
   Gamepad2,
   Globe,
+  PanelRight,
+  PictureInPicture2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -27,6 +29,7 @@ import { resolveGodotStreamWsUrl, studioApi } from "../api.js";
 import { GodotCanvasViewport } from "../godot/GodotCanvasViewport.js";
 import { GodotNativeViewport } from "../godot/GodotNativeViewport.js";
 import { useStudioPreferences } from "../i18n.js";
+import { FloatingPreviewShell } from "./FloatingPreviewShell.js";
 
 type ActiveEngineTab = "godot" | "web";
 
@@ -34,10 +37,12 @@ interface LivePreviewPanelProps {
   readonly project: ProjectState;
   readonly visible: boolean;
   readonly workspaceRevision: number;
+  /** 悬浮窗形态变化回调：工作台据此在切走预览页签时依然保持悬浮窗可见 */
+  readonly onFloatingChange?: (floating: boolean) => void;
 }
 
 export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactElement {
-  const { project, visible, workspaceRevision } = props;
+  const { project, visible, workspaceRevision, onFloatingChange } = props;
   const { dict, locale } = useStudioPreferences();
 
   const nativeBridge =
@@ -63,11 +68,24 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
   const [showConsole, setShowConsole] = useState(false);
   const [showTuning, setShowTuning] = useState(false);
   const [tuningState, setTuningState] = useState<GameTuningStateView | null>(null);
+  // 悬浮窗形态：预览画面脱离面板，置顶浮在整个界面之上，可拖动与八方向缩放
+  const [floating, setFloating] = useState(false);
+  // 悬浮窗外框标识，供原生 HWND 视口在平移后重新对齐子窗口
+  const [floatingLayoutKey, setFloatingLayoutKey] = useState("docked");
 
   useEffect(() => {
     setEngineTab(project.engineKind === "web" ? "web" : "godot");
     setBannerMsg(null);
+    setFloating(false);
   }, [project.id, project.engineKind]);
+
+  // 把悬浮状态同步给工作台；卸载时复位，避免残留隐藏策略
+  const onFloatingChangeRef = React.useRef(onFloatingChange);
+  onFloatingChangeRef.current = onFloatingChange;
+  useEffect(() => {
+    onFloatingChangeRef.current?.(floating);
+  }, [floating]);
+  useEffect(() => () => onFloatingChangeRef.current?.(false), []);
 
   const refreshStatuses = useCallback(async () => {
     try {
@@ -496,6 +514,22 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
 
         {/* 右侧实时调参与诊断抽屉开关 */}
         <div className="flex items-center gap-1.5">
+          {/* 悬浮窗开关：把当前引擎的预览画面弹到置顶悬浮窗，再次点击收回面板 */}
+          <button
+            type="button"
+            aria-pressed={floating}
+            onClick={() => setFloating((v) => !v)}
+            title={floating ? dict.preview.dockBtn : dict.preview.floatTooltip}
+            className="inline-flex items-center gap-1 rounded border px-2 py-1"
+            style={{
+              borderColor: floating ? "var(--ui-accent)" : "var(--ui-border-strong)",
+              color: floating ? "var(--ui-accent)" : "var(--ui-text-secondary)",
+            }}
+          >
+            <PictureInPicture2 className="h-3.5 w-3.5" />
+            <span>{floating ? dict.preview.dockBtn : dict.preview.floatBtn}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowTuning((v) => !v)}
@@ -564,6 +598,32 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
 
       {/* 主游戏画面承载区 */}
       <div className="relative flex-1 overflow-hidden">
+        {/* 悬浮期间原位显示占位提示，可一键收回 */}
+        {floating ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center text-xs">
+            <PictureInPicture2 className="h-8 w-8" style={{ color: "var(--ui-text-muted)" }} />
+            <p style={{ color: "var(--ui-text-secondary)" }}>{dict.preview.floatingPlaceholder}</p>
+            <button
+              type="button"
+              onClick={() => setFloating(false)}
+              className="inline-flex items-center gap-1 rounded border px-3 py-1.5 font-medium"
+              style={{
+                borderColor: "var(--ui-border-strong)",
+                color: "var(--ui-text-primary)",
+              }}
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+              <span>{dict.preview.dockBtn}</span>
+            </button>
+          </div>
+        ) : null}
+        <FloatingPreviewShell
+          floating={floating}
+          title={`${engineTab === "godot" ? dict.preview.engineGodot : dict.preview.engineWeb} · ${dict.preview.floatingTitle}`}
+          dockLabel={dict.preview.dockBtn}
+          onDock={() => setFloating(false)}
+          onLayoutChange={setFloatingLayoutKey}
+        >
         {engineTab === "godot" ? (
           godotStatus && !godotStatus.godotBinaryAvailable ? (
             <div className="flex h-full flex-col items-center justify-center p-8 text-center text-xs">
@@ -582,6 +642,7 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
               windowHandle={godotStatus.windowHandle}
               controlWsUrl={godotStreamUrl}
               visible={visible && engineTab === "godot"}
+              layoutKey={floatingLayoutKey}
               onProcessExited={() => void refreshStatuses()}
               onFallbackToStream={() => {
                 setGodotMode("stream");
@@ -636,6 +697,7 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
             </p>
           </div>
         )}
+        </FloatingPreviewShell>
       </div>
 
       {/* 底部可折叠实时手感调参面板（免重启、零 Token 热推 + 一键原子落盘） */}

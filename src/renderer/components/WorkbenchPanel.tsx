@@ -56,6 +56,8 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
   const { dict, locale } = useStudioPreferences();
 
   const [activeTab, setActiveTab] = useState<WorkbenchTabId>(initialTab);
+  // 预览是否处于悬浮窗形态：悬浮时切到其它页签也要保持预览挂载且可见
+  const [previewFloating, setPreviewFloating] = useState(false);
   const [codeSubTab, setCodeSubTab] = useState<"source" | "graph" | "revisions">("source");
   const [tree, setTree] = useState<readonly WorkspaceFileNode[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -273,11 +275,22 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
 
       {/* 工作台主体内容区（保持 LivePreviewPanel 常驻挂载，切换页签时不中断运行中的游戏预览进程） */}
       <div className="relative flex-1 overflow-hidden">
-        <div className={activeTab === "preview" ? "h-full w-full" : "hidden"}>
+        {/* 非预览页签时：未悬浮则 display:none 隐藏；悬浮中则折叠为 0 尺寸（不用 display:none），
+            让 position:fixed 的悬浮窗依旧可见 */}
+        <div
+          className={
+            activeTab === "preview"
+              ? "h-full w-full"
+              : previewFloating
+                ? "absolute h-0 w-0 overflow-hidden"
+                : "hidden"
+          }
+        >
           <LivePreviewPanel
             project={project}
-            visible={hostVisible && activeTab === "preview"}
+            visible={hostVisible && (activeTab === "preview" || previewFloating)}
             workspaceRevision={workspaceRevision}
+            onFloatingChange={setPreviewFloating}
           />
         </div>
 
