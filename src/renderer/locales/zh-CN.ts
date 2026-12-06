@@ -207,6 +207,7 @@ export const zhCN = {
     timeYesterday: "昨天 {time}",
   },
   workbench: {
+    closeTab: "关闭标签页",
     tabCanvas: "无限画布",
     tabPreview: "实时预览",
     tabHarness: "研发管线",

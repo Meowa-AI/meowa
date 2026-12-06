@@ -209,6 +209,7 @@ export const enUS: TranslationDictionary = {
     timeYesterday: "yesterday at {time}",
   },
   workbench: {
+    closeTab: "Close tab",
     tabCanvas: "Infinite Canvas",
     tabPreview: "Live Preview",
     tabHarness: "Harness Pipeline",

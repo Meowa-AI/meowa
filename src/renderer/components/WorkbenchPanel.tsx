@@ -15,6 +15,7 @@ import {
   RefreshCw,
   RotateCcw,
   Workflow,
+  X,
 } from "lucide-react";
 import { CanvasWorkbench, type CanvasRuntimeAdapter } from "@meowa/canvas-workbench";
 import type { ProjectState, WorkspaceFileNode } from "../../shared/contracts.js";
@@ -25,6 +26,20 @@ import { HarnessPipelineAndSkillsPanel } from "./HarnessPipelineAndSkillsPanel.j
 import { LivePreviewPanel } from "./LivePreviewPanel.js";
 
 export type WorkbenchTabId = "canvas" | "preview" | "harness" | "code";
+
+/** 由外部（项目内图标栏）按需打开的页面 Tab：模板库、游戏广场、资产库等，可关闭 */
+export interface WorkbenchPageTab {
+  readonly id: string;
+  readonly label: string;
+  readonly icon: React.ReactNode;
+  readonly content: React.ReactNode;
+}
+
+/** 外部请求切换到某个 Tab；nonce 递增保证重复点击同一项也能再次生效 */
+export interface WorkbenchFocusRequest {
+  readonly tab: WorkbenchTabId | `page:${string}`;
+  readonly nonce: number;
+}
 
 interface WorkbenchPanelProps {
   readonly project: ProjectState;
@@ -38,6 +53,12 @@ interface WorkbenchPanelProps {
   readonly onToggleMaximize: () => void;
   readonly onWorkspaceChanged?: () => void;
   readonly onInsertChatMention?: (mentionToken: string) => void;
+  /** 额外打开的页面 Tab（追加在内置 Tab 之后） */
+  readonly pageTabs?: readonly WorkbenchPageTab[];
+  /** 外部切换 Tab 请求（图标栏点击画布 / Skill / 页面 Tab 时下发） */
+  readonly focusRequest?: WorkbenchFocusRequest | null;
+  /** 关闭页面 Tab */
+  readonly onClosePageTab?: (id: string) => void;
 }
 
 export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
@@ -52,10 +73,24 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
     onToggleMaximize,
     onWorkspaceChanged,
     onInsertChatMention,
+    pageTabs = [],
+    focusRequest = null,
+    onClosePageTab,
   } = props;
   const { dict, locale } = useStudioPreferences();
 
-  const [activeTab, setActiveTab] = useState<WorkbenchTabId>(initialTab);
+  const [activeTab, setActiveTab] = useState<WorkbenchTabId | `page:${string}`>(initialTab);
+  // 响应外部切换请求（仅在 nonce 变化时生效，避免覆盖用户随后的手动切换）
+  useEffect(() => {
+    if (focusRequest) setActiveTab(focusRequest.tab);
+  }, [focusRequest]);
+  // 当前激活的页面 Tab 被关闭后回退到画布
+  const activePageTab = activeTab.startsWith("page:")
+    ? (pageTabs.find((t) => `page:${t.id}` === activeTab) ?? null)
+    : null;
+  useEffect(() => {
+    if (activeTab.startsWith("page:") && !activePageTab) setActiveTab("canvas");
+  }, [activeTab, activePageTab]);
   // 预览是否处于悬浮窗形态：悬浮时切到其它页签也要保持预览挂载且可见
   const [previewFloating, setPreviewFloating] = useState(false);
   const [codeSubTab, setCodeSubTab] = useState<"source" | "graph" | "revisions">("source");
@@ -192,7 +227,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
       >
         {/* Version B 分段控件：浅灰轨道 + 白色滑块 */}
         <div
-          className="flex items-center gap-0.5 rounded-[10px] p-[3px]"
+          className="flex min-w-0 items-center gap-0.5 overflow-x-auto rounded-[10px] p-[3px]"
           style={{ backgroundColor: "var(--ui-bg-hover)" }}
         >
           <TabButton
@@ -219,6 +254,17 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
             icon={<Code2 className="h-3.5 w-3.5" strokeWidth={1.5} />}
             label={dict.workbench.tabCode}
           />
+          {pageTabs.map((tab) => (
+            <TabButton
+              key={tab.id}
+              active={activeTab === `page:${tab.id}`}
+              onClick={() => setActiveTab(`page:${tab.id}`)}
+              icon={tab.icon}
+              label={tab.label}
+              onClose={onClosePageTab ? () => onClosePageTab(tab.id) : undefined}
+              closeLabel={dict.workbench.closeTab}
+            />
+          ))}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -242,7 +288,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
               <button
                 type="button"
                 onClick={() => {
-                  const popUrl = `${window.location.origin}${window.location.pathname}?popoutProject=${encodeURIComponent(project.id)}&tab=${encodeURIComponent(activeTab)}`;
+                  const popUrl = `${window.location.origin}${window.location.pathname}?popoutProject=${encodeURIComponent(project.id)}&tab=${encodeURIComponent(activeTab.startsWith("page:") ? "canvas" : activeTab)}`;
                   window.open(popUrl, "meowa-workbench-popout", "width=1200,height=800");
                 }}
                 className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-elevated)]"
@@ -581,6 +627,8 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
             locale={locale}
             workspaceRevision={workspaceRevision}
           />
+        ) : activePageTab ? (
+          <div className="h-full w-full overflow-y-auto">{activePageTab.content}</div>
         ) : null}
       </div>
     </section>
@@ -592,20 +640,47 @@ function TabButton(props: {
   readonly onClick: () => void;
   readonly icon: React.ReactNode;
   readonly label: string;
+  /** 提供时在标签右侧显示关闭按钮（仅页面 Tab 使用） */
+  readonly onClose?: () => void;
+  readonly closeLabel?: string;
 }): React.ReactElement {
   return (
     <button
       type="button"
       onClick={props.onClick}
-      className="inline-flex h-7 items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium"
+      className="group inline-flex h-7 items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium"
       style={{
         backgroundColor: props.active ? "var(--ui-bg-surface)" : "transparent",
         color: props.active ? "var(--ui-text-primary)" : "var(--ui-text-secondary)",
         boxShadow: props.active ? "var(--ui-shadow-sm)" : "none",
+        paddingRight: props.onClose ? 6 : undefined,
       }}
     >
       {props.icon}
-      <span>{props.label}</span>
+      <span className="whitespace-nowrap">{props.label}</span>
+      {props.onClose ? (
+        <span
+          role="button"
+          tabIndex={0}
+          aria-label={props.closeLabel}
+          title={props.closeLabel}
+          onClick={(e) => {
+            // 阻止冒泡，避免关闭的同时又激活该 Tab
+            e.stopPropagation();
+            props.onClose?.();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              props.onClose?.();
+            }
+          }}
+          className="inline-grid h-4 w-4 place-items-center rounded opacity-60 hover:bg-[var(--ui-bg-hover)] hover:opacity-100"
+        >
+          <X className="h-3 w-3" strokeWidth={1.8} />
+        </span>
+      ) : null}
     </button>
   );
 }
