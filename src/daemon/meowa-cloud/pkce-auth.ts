@@ -302,7 +302,12 @@ export class MeowaCloudAuthManager {
   }
 
   /** 手动绑定用户从网页端复制的受限 API Key（如 ma_live_...），并立即向 /api/v2/account/credits 发起连通核验 */
-  async connectManualApiKey(rawKey: string, cloudBaseUrl?: string): Promise<MeowaCloudAccountStatus> {
+  async connectManualApiKey(
+    rawKey: string,
+    cloudBaseUrl?: string,
+    /** 经网页账号登录签发时附带的账号邮箱（积分接口不返回邮箱，需由登录流程提供以便展示账号名） */
+    accountEmail?: string,
+  ): Promise<MeowaCloudAccountStatus> {
     const trimmed = rawKey.trim();
     if (!trimmed) {
       throw new Error("API Key 不能为空");
@@ -315,6 +320,9 @@ export class MeowaCloudAuthManager {
     this.#accessToken = trimmed;
     this.#authMode = "api-key";
     this.#keyPrefix = `${trimmed.slice(0, Math.min(12, trimmed.length))}...`;
+    // 切换账号时先清除旧账号的展示信息，避免沿用上一个账号的邮箱
+    this.#userId = undefined;
+    this.#email = accountEmail?.trim() || undefined;
     this.#lastError = undefined;
 
     await this.refreshCredits();

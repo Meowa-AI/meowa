@@ -29,6 +29,7 @@ import {
 } from "../shared/network-settings.js";
 import { DaemonSupervisor } from "./daemon-supervisor.js";
 import { GodotNativeWindowHost } from "./godot-window-host.js";
+import { runMeowaAccountSignIn, type MeowaAccountSignInResult } from "./meowa-account-sign-in.js";
 import { handleStudioWindowOpen } from "./meowa-game-sign-in.js";
 import { electronProxyConfig, prepareDesktopNetwork, proxyCredentials } from "./network.js";
 import { runElectronOffscreenWebPlaytest } from "./offscreen-web-runner.js";
@@ -45,6 +46,8 @@ let supervisor: DaemonSupervisor | null = null;
 let vault: DesktopSafeCredentialVault | null = null;
 let godotWindowHost: GodotNativeWindowHost | null = null;
 let gameKeyboardLocked = false;
+/** 进行中的网页账号登录（同一时间只允许一个登录窗口，重复点击复用同一流程） */
+let pendingAccountSignIn: Promise<MeowaAccountSignInResult | null> | null = null;
 
 /** 严格校验 IPC 消息发送方必须为主窗口或受信任弹出副屏窗口的顶层主 Frame，拒绝任何内嵌子 Frame 调用特权接口 */
 function assertTrustedMainFrame(event: IpcMainEvent | IpcMainInvokeEvent): void {
@@ -190,6 +193,24 @@ function registerIpcHandlers(): void {
     assertTrustedMainFrame(event);
     const win = BrowserWindow.fromWebContents(event.sender);
     return readWindowState(win);
+  });
+
+  // Meowa 网页账号登录：弹出网页登录窗口，登录成功后返回为本机签发的 API Key
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.meowaAccountSignIn, async (event, options: unknown) => {
+    assertTrustedMainFrame(event);
+    const raw = (options ?? {}) as { cloudBaseUrl?: unknown; locale?: unknown };
+    if (typeof raw.cloudBaseUrl !== "string" || !/^https?:\/\//iu.test(raw.cloudBaseUrl.trim())) {
+      throw new Error("安全拒绝：云服务地址必须为 http(s)");
+    }
+    if (!pendingAccountSignIn) {
+      pendingAccountSignIn = runMeowaAccountSignIn(BrowserWindow.fromWebContents(event.sender), {
+        cloudBaseUrl: raw.cloudBaseUrl.trim(),
+        ...(typeof raw.locale === "string" ? { locale: raw.locale } : {}),
+      }).finally(() => {
+        pendingAccountSignIn = null;
+      });
+    }
+    return pendingAccountSignIn;
   });
 
   ipcMain.handle(DESKTOP_IPC_CHANNELS.saveSecret, async (event, key: string, secret: string) => {

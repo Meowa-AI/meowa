@@ -23,6 +23,11 @@ export interface MeowaDesktopBridge {
   openExternalPath(targetPath: string): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   setGameKeyboardLock(locked: boolean): Promise<void>;
+  /** 弹出 Meowa 网页账号登录窗口；登录成功返回本机专属 API Key，用户关闭窗口返回 null */
+  signInMeowaAccount(options: {
+    readonly cloudBaseUrl: string;
+    readonly locale?: string;
+  }): Promise<{ readonly apiKey: string; readonly email?: string } | null>;
   /** 自绘标签栏窗口控制 */
   readonly windowControls: {
     perform(action: DesktopWindowAction): Promise<void>;
@@ -106,6 +111,11 @@ if (process.isMainFrame) {
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalUrl, url) as Promise<void>,
     setGameKeyboardLock: (locked: boolean) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.setGameKeyboardLock, locked) as Promise<void>,
+    signInMeowaAccount: (options: { readonly cloudBaseUrl: string; readonly locale?: string }) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.meowaAccountSignIn, options) as Promise<{
+        readonly apiKey: string;
+        readonly email?: string;
+      } | null>,
     windowControls: Object.freeze({
       perform: (action: DesktopWindowAction) =>
         ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.windowControl, action) as Promise<void>,

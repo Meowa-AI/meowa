@@ -167,10 +167,15 @@ export const studioApi = {
       },
     ),
 
-  connectCloudApiKey: (apiKey: string, cloudBaseUrl?: string) =>
+  connectCloudApiKey: (apiKey: string, cloudBaseUrl?: string, accountEmail?: string) =>
     daemonFetch<MeowaCloudAccountStatus>("/cloud/auth/api-key", {
       method: "POST",
-      body: JSON.stringify({ apiKey, ...(cloudBaseUrl ? { cloudBaseUrl } : {}) }),
+      body: JSON.stringify({
+        apiKey,
+        ...(cloudBaseUrl ? { cloudBaseUrl } : {}),
+        // 网页账号登录时附带账号邮箱，用于展示账号名
+        ...(accountEmail ? { accountEmail } : {}),
+      }),
     }),
 
   logoutCloudAccount: () =>

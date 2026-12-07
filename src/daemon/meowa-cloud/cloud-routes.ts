@@ -52,13 +52,17 @@ export function registerMeowaCloudRoutes(
     }
   });
 
-  app.post<{ Body?: { apiKey?: string; cloudBaseUrl?: string } }>(
+  app.post<{ Body?: { apiKey?: string; cloudBaseUrl?: string; accountEmail?: string } }>(
     "/cloud/auth/api-key",
     async (request, reply) => {
       try {
+        // accountEmail 仅用于展示账号名，类型不符时忽略
+        const accountEmail =
+          typeof request.body?.accountEmail === "string" ? request.body.accountEmail : undefined;
         const status = await cloudAuth.connectManualApiKey(
           request.body?.apiKey ?? "",
           request.body?.cloudBaseUrl,
+          accountEmail,
         );
         materializer.recoverPendingJobsInBackground();
         return status;

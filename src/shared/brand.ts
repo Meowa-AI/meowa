@@ -59,6 +59,8 @@ export const DESKTOP_IPC_CHANNELS = {
   getWindowState: "meowa:get-window-state",
   /** 主窗口最大化状态变化推送（用于切换「最大化 / 还原」图标） */
   windowStateChanged: "meowa:window-state-changed",
+  /** 弹出 Meowa 网页账号登录窗口，登录成功后返回为本机签发的 API Key */
+  meowaAccountSignIn: "meowa:meowa-account-sign-in",
 } as const;
 
 /** 自绘标签栏可请求主进程执行的窗口动作白名单 */
