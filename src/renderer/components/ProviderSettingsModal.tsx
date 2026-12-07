@@ -19,6 +19,7 @@ import type {
 } from "../../shared/network-settings.js";
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
+import { canSignInWithMeowaAccount, signInWithMeowaAccount } from "../meowa-account.js";
 
 type SettingsTab = "cloud" | "agents" | "providers" | "mcp" | "engines" | "network";
 
@@ -33,7 +34,7 @@ export function ProviderSettingsModal(
   props: ProviderSettingsModalProps,
 ): React.ReactElement | null {
   const { open, providers, onClose, onUpdated } = props;
-  const { dict, theme } = useStudioPreferences();
+  const { dict, theme, locale } = useStudioPreferences();
 
   const [tab, setTab] = useState<SettingsTab>("agents");
   const [runtimes, setRuntimes] = useState<readonly AgentRuntimeStatus[]>([]);
@@ -45,6 +46,8 @@ export function ProviderSettingsModal(
   const [oauthPromptInput, setOauthPromptInput] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Meowa 网页账号登录窗口是否进行中
+  const [cloudSigningIn, setCloudSigningIn] = useState(false);
 
   // 自定义网关表单状态
   const [customName, setCustomName] = useState("");
@@ -525,30 +528,29 @@ export function ProviderSettingsModal(
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {/* 使用 Meowa 网页账号登录：弹出网页登录窗口，登录后自动为本机签发 API Key */}
                   <button
                     type="button"
+                    disabled={cloudSigningIn || !canSignInWithMeowaAccount()}
                     onClick={() => {
                       setErrorMsg(null);
-                      void studioApi
-                        .startCloudPkceSignIn()
-                        .then(({ authorizeUrl }) => {
-                          if (window.meowaDesktop?.openExternalUrl) {
-                            void window.meowaDesktop.openExternalUrl(authorizeUrl);
-                          } else {
-                            window.open(authorizeUrl, "_blank", "noopener,noreferrer");
-                          }
+                      setCloudSigningIn(true);
+                      void signInWithMeowaAccount(locale)
+                        .then((next) => {
+                          if (next) setCloudStatus(next);
                         })
                         .catch((err) =>
                           setErrorMsg(err instanceof Error ? err.message : String(err)),
-                        );
+                        )
+                        .finally(() => setCloudSigningIn(false));
                     }}
-                    className="rounded px-3 py-1.5 font-medium"
+                    className="rounded px-3 py-1.5 font-medium disabled:opacity-60"
                     style={{
                       backgroundColor: "var(--ui-accent)",
                       color: "var(--ui-accent-fg)",
                     }}
                   >
-                    {dict.providers.cloudPkceBtn}
+                    {cloudSigningIn ? dict.providers.cloudSigningIn : dict.providers.cloudSignInBtn}
                   </button>
 
                   <input

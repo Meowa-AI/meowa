@@ -33,6 +33,7 @@ import { AppTitleBar } from "./components/AppTitleBar.js";
 import { HelpButton, openExternalLink } from "./components/HelpButton.js";
 import { HomeView } from "./components/HomeView.js";
 import { NewProjectDialog } from "./components/NewProjectDialog.js";
+import { canSignInWithMeowaAccount, signInWithMeowaAccount } from "./meowa-account.js";
 import { GameDesignerView } from "./components/GameDesignerView.js";
 import { CommunityShowcaseView } from "./components/CommunityShowcaseView.js";
 import { ExportPublishModal } from "./components/ExportPublishModal.js";
@@ -41,7 +42,6 @@ import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
 import { TrustGateModal } from "./components/TrustGateModal.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
 import { ChatTimeline } from "./components/ChatTimeline.js";
-import { StudioSidebar, type StudioNavSection } from "./components/StudioSidebar.js";
 import {
   WorkbenchPanel,
   type WorkbenchFocusRequest,
@@ -54,9 +54,9 @@ import { ComingSoonPage } from "./components/ComingSoonPage.js";
 import { useStudioPreferences } from "./i18n.js";
 
 export function StudioApp(): React.ReactElement {
-  const { dict, theme, setTheme } = useStudioPreferences();
+  const { dict, theme, setTheme, locale } = useStudioPreferences();
 
-  // 导航页（首页 / 全部项目 / 官方模板 / 游戏广场），仅在没有激活项目标签时展示
+  // 导航页（首页 / 全部项目 / 模板 / 游戏广场 / 资产库等），仅在没有激活项目标签时展示
   const [navSection, setNavSection] = useState<StudioNavSection>("home");
   // 已打开的项目标签（按打开顺序，持久化）与当前激活标签；null 表示停留在导航页
   const [openTabIds, setOpenTabIds] = useState<readonly string[]>(readInitialOpenTabs);
@@ -79,7 +79,6 @@ export function StudioApp(): React.ReactElement {
   }, []);
   const [providersOpen, setProvidersOpen] = useState(false);
   // Version B 侧栏折叠状态（240px ↔ 56px）
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   // 项目内左侧图标栏：默认收起为 60px 纯图标，展开状态持久化
   const [railExpanded, setRailExpanded] = useState<boolean>(readInitialRailExpanded);
   // 由图标栏在右侧工作台打开的页面 Tab（按打开顺序）与外部切换请求
@@ -87,6 +86,8 @@ export function StudioApp(): React.ReactElement {
   const [workbenchFocus, setWorkbenchFocus] = useState<WorkbenchFocusRequest | null>(null);
   // 云端账号展示名（取邮箱前缀；未登录为 null），用于图标栏底部账号入口
   const [accountName, setAccountName] = useState<string | null>(null);
+  // 图标栏账号按钮发起的 Meowa 账号登录是否进行中
+  const [accountSigningIn, setAccountSigningIn] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   const [trustModalOpen, setTrustModalOpen] = useState(false);
 
@@ -540,6 +541,11 @@ export function StudioApp(): React.ReactElement {
     setWorkspaceRevision((r) => r + 1);
   };
 
+  // 是否展示项目外导航页（首页 / 项目 / 模板 / 游戏广场 / 资产库等）；为 true 时项目工作台隐藏但保持挂载
+  const showNavPage = activeTabId === null || !activeProject;
+  // 当前项目是否处于立项视图（此时对话栏与工作台隐藏但保持挂载）
+  const showPlanner = !showNavPage && activeProject !== null && plannerOpenIds.has(activeProject.id);
+
   // 持久化图标栏展开状态
   useEffect(() => {
     try {
@@ -557,7 +563,8 @@ export function StudioApp(): React.ReactElement {
       .getCloudAccount(false)
       .then((status) => {
         if (cancelled) return;
-        setAccountName(status.connected ? (status.email?.split("@")[0] ?? null) : null);
+        // 已连接但无邮箱（手动绑定 API Key）时以品牌名占位，仍视为已登录
+        setAccountName(status.connected ? (status.email?.split("@")[0] || "Meowa") : null);
       })
       .catch(() => {
         if (!cancelled) setAccountName(null);
@@ -566,6 +573,25 @@ export function StudioApp(): React.ReactElement {
       cancelled = true;
     };
   }, [providersOpen]);
+
+  // 账号按钮：未登录时弹出 Meowa 网页账号登录窗口；已登录（或非桌面宿主）时打开设置
+  const handleAccountClick = () => {
+    if (accountName || !canSignInWithMeowaAccount()) {
+      setProvidersOpen(true);
+      return;
+    }
+    if (accountSigningIn) return;
+    setAccountSigningIn(true);
+    void signInWithMeowaAccount(locale)
+      .then((status) => {
+        if (status?.connected) setAccountName(status.email?.split("@")[0] || "Meowa");
+      })
+      .catch(() => {
+        // 登录失败时打开设置弹窗，便于查看错误或改用 API Key 绑定
+        setProvidersOpen(true);
+      })
+      .finally(() => setAccountSigningIn(false));
+  };
 
   // 在右侧工作台打开（或聚焦）页面 Tab
   const openPageTab = (id: ProjectPageTabId) => {
@@ -576,9 +602,61 @@ export function StudioApp(): React.ReactElement {
     setWorkbenchFocus((prev) => ({ tab, nonce: (prev?.nonce ?? 0) + 1 }));
   };
 
-  // 图标栏点击分发：切换中栏 / 右侧开 Tab / 系统浏览器打开
+  // 图标栏点击分发：导航页内切换导航页面；项目内切换中栏 / 右侧开 Tab；外链经系统浏览器打开
   const handleRailSelect = (item: ProjectRailItemId) => {
-    if (!activeProject) return;
+    // 外链类条目在任意页面行为一致
+    switch (item) {
+      case "workflows":
+      case "tutorials":
+      case "inviteRewards":
+      case "latestEvents":
+        openExternalLink(MEOWA_WEB_PAGES[item]);
+        return;
+      case "discord":
+      case "qqGroup":
+        openExternalLink(MEOWA_COMMUNITY_CHANNELS[item]);
+        return;
+      default:
+        break;
+    }
+
+    if (showNavPage || !activeProject) {
+      // 导航页：无项目可承载工作台 Tab
+      switch (item) {
+        case "project":
+          setNavSection("projects");
+          return;
+        case "templates":
+          setNavSection("templates");
+          return;
+        case "gamePlaza":
+          setNavSection("community");
+          return;
+        case "assetLibrary":
+        case "materialMarket":
+        case "featureGuide":
+          setNavSection(item);
+          return;
+        case "canvas":
+        case "skills":
+        case "designer": {
+          // 需要项目的入口：回到最近打开的项目标签；没有已打开项目时弹出新建项目向导
+          const recent = activeProject ?? projects.find((p) => openTabIds.includes(p.id)) ?? null;
+          if (!recent) {
+            setNewProjectDialogOpen(true);
+            return;
+          }
+          void openProjectWorkspace(recent);
+          setPlannerOpen(recent.id, item === "designer");
+          if (item === "canvas") focusWorkbenchTab("canvas");
+          if (item === "skills") focusWorkbenchTab("harness");
+          return;
+        }
+        default:
+          return;
+      }
+    }
+
     switch (item) {
       case "project":
         setPlannerOpen(activeProject.id, false);
@@ -603,17 +681,20 @@ export function StudioApp(): React.ReactElement {
         setPlannerOpen(activeProject.id, false);
         openPageTab(item);
         return;
-      case "workflows":
-      case "tutorials":
-      case "inviteRewards":
-      case "latestEvents":
-        openExternalLink(MEOWA_WEB_PAGES[item]);
-        return;
-      case "discord":
-      case "qqGroup":
-        openExternalLink(MEOWA_COMMUNITY_CHANNELS[item]);
+      default:
         return;
     }
+  };
+
+  // 导航页对应的图标栏高亮项（首页无高亮，由顶部标签栏的首页按钮体现）
+  const navRailActive: Record<StudioNavSection, ProjectRailItemId | null> = {
+    home: null,
+    projects: "project",
+    templates: "templates",
+    community: "gamePlaza",
+    assetLibrary: "assetLibrary",
+    materialMarket: "materialMarket",
+    featureGuide: "featureGuide",
   };
 
   // 页面 Tab 的标题、图标与内容
@@ -692,10 +773,6 @@ export function StudioApp(): React.ReactElement {
     setTheme(next);
   };
 
-  // 是否展示项目外导航页（首页 / 项目 / 官方模板 / 游戏广场）；为 true 时项目工作台隐藏但保持挂载
-  const showNavPage = activeTabId === null || !activeProject;
-  // 当前项目是否处于立项视图（此时对话栏与工作台隐藏但保持挂载）
-  const showPlanner = !showNavPage && activeProject !== null && plannerOpenIds.has(activeProject.id);
 
   // 标签栏数据：名称取最新项目列表；当前项目有运行中回合时显示呼吸圆点
   const titleBarTabs = openTabIds.map((id) => {
@@ -785,63 +862,35 @@ export function StudioApp(): React.ReactElement {
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* 1. 左侧栏：导航页使用全局侧栏；项目内为图标栏 + 对话列表（工作台最大化时收起图标栏并隐藏对话列表） */}
-      {showNavPage ? (
-        <StudioSidebar
-          collapsed={sidebarCollapsed || workbenchMaximized}
-          onToggleCollapsed={() => {
-            if (workbenchMaximized) setWorkbenchMaximized(false);
-            setSidebarCollapsed((v) => !v);
-          }}
-          activeNav={showNavPage ? navSection : null}
-          onNavigate={(section) => {
-            // 切到导航页时项目工作台仅隐藏不卸载，标签仍保留在标签栏
-            setActiveTabId(null);
-            setNavSection(section);
-          }}
-          activeProject={showNavPage ? null : activeProject}
+      {/* 1. 左侧栏：导航页与项目内共用图标栏；项目内额外显示对话列表（工作台最大化时收起图标栏并隐藏对话列表） */}
+      <ProjectRail
+        expanded={railExpanded && !workbenchMaximized}
+        onToggleExpanded={() => {
+          if (workbenchMaximized) setWorkbenchMaximized(false);
+          setRailExpanded((v) => !v);
+        }}
+        activeItem={showNavPage ? navRailActive[navSection] : showPlanner ? "designer" : "project"}
+        projectRunning={!showNavPage && conversations.some((c) => c.status === "running")}
+        onSelect={handleRailSelect}
+        settingsOpen={providersOpen}
+        onOpenSettings={() => setProvidersOpen(true)}
+        onCycleTheme={cycleTheme}
+        accountName={accountName}
+        signingIn={accountSigningIn}
+        onAccountClick={handleAccountClick}
+      />
+      {/* 中栏对话列表：仅项目内显示，立项视图或工作台最大化时隐藏 */}
+      {!showNavPage && activeProject && !showPlanner && !workbenchMaximized ? (
+        <ProjectConversationList
           conversations={conversations}
           activeConversationId={activeConversation?.id ?? null}
           onSelectConversation={(conv) => {
-            if (!activeProject) return;
             void studioApi
               .getConversation(activeProject.id, conv.id)
               .then((res) => setActiveConversation(res.conversation));
           }}
           onNewConversation={() => void handleNewConversation()}
-          settingsOpen={providersOpen}
-          onOpenSettings={() => setProvidersOpen(true)}
-          onCycleTheme={cycleTheme}
         />
-      ) : activeProject ? (
-        <>
-          <ProjectRail
-            expanded={railExpanded && !workbenchMaximized}
-            onToggleExpanded={() => {
-              if (workbenchMaximized) setWorkbenchMaximized(false);
-              setRailExpanded((v) => !v);
-            }}
-            activeItem={showPlanner ? "designer" : "project"}
-            projectRunning={conversations.some((c) => c.status === "running")}
-            onSelect={handleRailSelect}
-            settingsOpen={providersOpen}
-            onOpenSettings={() => setProvidersOpen(true)}
-            accountName={accountName}
-          />
-          {/* 中栏对话列表：立项视图或工作台最大化时隐藏 */}
-          {!showPlanner && !workbenchMaximized ? (
-            <ProjectConversationList
-              conversations={conversations}
-              activeConversationId={activeConversation?.id ?? null}
-              onSelectConversation={(conv) => {
-                void studioApi
-                  .getConversation(activeProject.id, conv.id)
-                  .then((res) => setActiveConversation(res.conversation));
-              }}
-              onNewConversation={() => void handleNewConversation()}
-            />
-          ) : null}
-        </>
       ) : null}
 
       {/* 2. 主内容视图：项目外导航页 vs 项目内三栏创作工作台 */}
@@ -901,6 +950,24 @@ export function StudioApp(): React.ReactElement {
               <div className="p-8">
                 <TemplateGalleryView onCreatedProject={openCreatedProject} />
               </div>
+            ) : navSection === "assetLibrary" ? (
+              <ComingSoonPage
+                icon={<Images className="h-6 w-6" strokeWidth={1.5} />}
+                title={dict.projectRail.assetLibrary}
+                description={dict.projectRail.assetLibraryDesc}
+              />
+            ) : navSection === "materialMarket" ? (
+              <ComingSoonPage
+                icon={<Store className="h-6 w-6" strokeWidth={1.5} />}
+                title={dict.projectRail.materialMarket}
+                description={dict.projectRail.materialMarketDesc}
+              />
+            ) : navSection === "featureGuide" ? (
+              <ComingSoonPage
+                icon={<Compass className="h-6 w-6" strokeWidth={1.5} />}
+                title={dict.projectRail.featureGuide}
+                description={dict.projectRail.featureGuideDesc}
+              />
             ) : (
               <div className="p-8">
                 <CommunityShowcaseView onRemixedProject={openCreatedProject} />
@@ -1331,6 +1398,16 @@ function readInitialChatWidth(): number {
   return CHAT_DEFAULT_WIDTH;
 }
 
+
+/** 项目外导航页分区 */
+type StudioNavSection =
+  | "home"
+  | "projects"
+  | "templates"
+  | "community"
+  | "assetLibrary"
+  | "materialMarket"
+  | "featureGuide";
 
 /** 图标栏可在右侧工作台打开的页面 Tab */
 type ProjectPageTabId = "assetLibrary" | "materialMarket" | "featureGuide" | "gamePlaza" | "templates";

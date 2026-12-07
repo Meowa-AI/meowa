@@ -1,26 +1,32 @@
-// 项目内左侧图标栏：默认 60px 纯图标收起态，可展开为 200px 带文字；
-// 分组与图标对齐网页版侧栏（项目 / 创作 / 社区），底部仅保留设置与账号
+// 全局左侧图标栏（首页等导航页与项目内共用）：默认 60px 纯图标收起态，可展开为 200px 带文字；
+// 分组与图标对齐网页版侧栏（项目 / 创作 / 社区），底部仅保留设置（含主题 / 语言菜单）与账号
 import React, { useRef, useState } from "react";
 import {
   BookOpen,
   Compass,
+  Languages,
   Folder,
   Gamepad2,
   Gift,
   Image,
   Images,
   LayoutDashboard,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   PanelsTopLeft,
   Send,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Store,
+  Sun,
+  SunDim,
   Workflow,
 } from "lucide-react";
+import type { UiThemeMode } from "../../shared/contracts.js";
 import { useStudioPreferences } from "../i18n.js";
-import { PopoverMenu, PopoverMenuItem } from "./PopoverMenu.js";
+import { PopoverMenu, PopoverMenuItem, PopoverMenuSeparator } from "./PopoverMenu.js";
 
 /** 图标栏条目标识（由宿主 app.tsx 决定具体行为：切换中栏 / 右侧开 Tab / 系统浏览器打开） */
 export type ProjectRailItemId =
@@ -40,20 +46,24 @@ export type ProjectRailItemId =
   | "discord"
   | "qqGroup";
 
-/** 高亮态只作用于「切换中栏内容」类条目：项目（对话列表）与策划agent */
-export type ProjectRailActiveItem = "project" | "designer";
 
 export interface ProjectRailProps {
   readonly expanded: boolean;
   readonly onToggleExpanded: () => void;
-  readonly activeItem: ProjectRailActiveItem;
+  /** 当前高亮的条目（由宿主按所在页面决定；null 表示无高亮，如停留在首页） */
+  readonly activeItem: ProjectRailItemId | null;
   /** 当前项目是否有运行中的对话回合（在「项目」图标上显示呼吸圆点） */
   readonly projectRunning: boolean;
   readonly onSelect: (item: ProjectRailItemId) => void;
   readonly settingsOpen: boolean;
   readonly onOpenSettings: () => void;
+  readonly onCycleTheme: () => void;
   /** 已登录账号的展示名（未登录为 null） */
   readonly accountName: string | null;
+  /** 是否正在进行 Meowa 账号登录 */
+  readonly signingIn: boolean;
+  /** 点击账号按钮：未登录时发起登录，已登录时打开账号设置（由宿主决定） */
+  readonly onAccountClick: () => void;
 }
 
 type RailIcon = React.ComponentType<{ className?: string; strokeWidth?: number }>;
@@ -161,8 +171,7 @@ export function ProjectRail(props: ProjectRailProps): React.ReactElement {
             {group.items.map((entry) => {
               const label = text[entry.id];
               const Icon = entry.icon;
-              const active =
-                (entry.id === "project" || entry.id === "designer") && props.activeItem === entry.id;
+              const active = props.activeItem === entry.id;
               return (
                 <RailButton
                   key={entry.id}
@@ -185,19 +194,17 @@ export function ProjectRail(props: ProjectRailProps): React.ReactElement {
 
       {/* 底部：设置 + 账号 */}
       <div className="flex shrink-0 flex-col gap-0.5 border-t px-3 pb-3 pt-2" style={{ borderColor: "var(--ui-border)" }}>
-        <RailButton
+        <SettingsMenuButton
           expanded={expanded}
-          active={props.settingsOpen}
-          label={text.settings}
-          title={text.settings}
-          icon={<Settings className="h-[18px] w-[18px]" strokeWidth={1.6} />}
-          onClick={props.onOpenSettings}
+          settingsOpen={props.settingsOpen}
+          onOpenSettings={props.onOpenSettings}
+          onCycleTheme={props.onCycleTheme}
         />
         <RailButton
           expanded={expanded}
           active={false}
-          label={props.accountName ?? text.signedOut}
-          title={props.accountName ?? text.signedOut}
+          label={props.accountName ?? (props.signingIn ? text.signingIn : text.signIn)}
+          title={props.accountName ?? text.signInTitle}
           icon={
             <span
               className="inline-grid h-6 w-6 place-items-center rounded-md text-[11px] font-semibold"
@@ -206,7 +213,7 @@ export function ProjectRail(props: ProjectRailProps): React.ReactElement {
               {(props.accountName ?? "?").charAt(0).toUpperCase()}
             </span>
           }
-          onClick={props.onOpenSettings}
+          onClick={props.onAccountClick}
         />
       </div>
     </aside>
@@ -254,6 +261,72 @@ function RailButton(props: {
       </span>
       {props.expanded ? <span className="min-w-0 truncate">{props.label}</span> : null}
     </button>
+  );
+}
+
+/** 底部「设置」：弹出 模型与设置 / 主题切换 / 语言切换 菜单 */
+function SettingsMenuButton(props: {
+  readonly expanded: boolean;
+  readonly settingsOpen: boolean;
+  readonly onOpenSettings: () => void;
+  readonly onCycleTheme: () => void;
+}): React.ReactElement {
+  const { dict, theme, toggleLocale } = useStudioPreferences();
+  const text = dict.projectRail;
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  // 菜单向上弹出并 fixed 定位到按钮右侧，避免被图标栏裁剪
+  const [menuPos, setMenuPos] = useState<{ left: number; bottom: number } | null>(null);
+  const themeIcon: Record<UiThemeMode, React.ReactNode> = {
+    light: <Sun className="h-4 w-4" strokeWidth={1.7} />,
+    dark: <Moon className="h-4 w-4" strokeWidth={1.7} />,
+    eyecare: <SunDim className="h-4 w-4" strokeWidth={1.7} />,
+  };
+
+  return (
+    <div ref={anchorRef}>
+      <RailButton
+        expanded={props.expanded}
+        active={props.settingsOpen || menuPos !== null}
+        label={text.settings}
+        title={text.settings}
+        icon={<Settings className="h-[18px] w-[18px]" strokeWidth={1.6} />}
+        onClick={() => {
+          if (menuPos) {
+            setMenuPos(null);
+            return;
+          }
+          const rect = anchorRef.current?.getBoundingClientRect();
+          if (rect) setMenuPos({ left: rect.right + 8, bottom: window.innerHeight - rect.bottom });
+        }}
+      />
+      {menuPos ? (
+        <div className="fixed z-50" style={{ left: menuPos.left, bottom: menuPos.bottom }}>
+          <PopoverMenu anchorRef={anchorRef} onClose={() => setMenuPos(null)} className="bottom-0 left-0 w-[200px]">
+            <PopoverMenuItem
+              icon={<SlidersHorizontal className="h-4 w-4" strokeWidth={1.7} />}
+              label={dict.nav.settings}
+              onClick={() => {
+                setMenuPos(null);
+                props.onOpenSettings();
+              }}
+            />
+            <PopoverMenuSeparator />
+            {/* 主题与语言切换后保持菜单打开，便于连续切换 */}
+            <PopoverMenuItem
+              icon={themeIcon[theme]}
+              label={`${text.theme} · ${dict.theme[theme]}`}
+              onClick={props.onCycleTheme}
+            />
+            <PopoverMenuItem
+              icon={<Languages className="h-4 w-4" strokeWidth={1.7} />}
+              label={text.language}
+              shortcut={dict.locale.switchLabel}
+              onClick={toggleLocale}
+            />
+          </PopoverMenu>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
