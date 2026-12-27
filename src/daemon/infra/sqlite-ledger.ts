@@ -20,10 +20,12 @@ function resolveSqliteWorkerScript(): {
 } {
   const selfPath = fileURLToPath(import.meta.url);
   const isTsSource = selfPath.endsWith(".ts");
-  const scriptPath = path.join(
+  const rawScriptPath = path.join(
     path.dirname(selfPath),
     isTsSource ? "sqlite-ledger-worker.ts" : "sqlite-ledger-worker.js",
   );
+  // 若运行在 Electron app.asar 归档内，自动映射至 asarUnpack 解出的真实物理路径供 node:worker_threads 加载
+  const scriptPath = rawScriptPath.replace(/([\\/])app\.asar([\\/])/u, "$1app.asar.unpacked$2");
   // 在纯 Node 开发模式（--import tsx）且非 Bun 运行时下，为 Worker 注入 tsx 加载器
   const isBunRuntime = Boolean((process.versions as Record<string, string | undefined>).bun);
   if (isTsSource && !isBunRuntime) {
@@ -329,7 +331,7 @@ export class SqliteHarnessLedger {
 
   async updateCloudOutbox(params: {
     readonly intentId: string;
-    readonly state: "job_bound" | "completed" | "outcome_unknown";
+    readonly state: "job_bound" | "completed" | "failed" | "outcome_unknown";
     readonly jobId?: string;
   }): Promise<void> {
     await this.#call("update_cloud_outbox", params);

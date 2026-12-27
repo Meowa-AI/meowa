@@ -72,10 +72,14 @@ export function registerPublishRoutes(
     const project = projects.get(request.params.projectId);
     if (!project) return reply.code(404).send({ error: "Project not found" });
     try {
+      // 生产态彻底忽略 _testOverrideSandboxUrl，仅在自动化单测环境放行隔离断言测试
+      const allowTestOverride =
+        process.env.VITEST === "true" || process.env.NODE_ENV === "test";
+      const overrideUrl = allowTestOverride ? request.body?._testOverrideSandboxUrl : undefined;
       return await gameData.publishProjectToShowcase(
         project,
         request.body ?? {},
-        request.body?._testOverrideSandboxUrl,
+        overrideUrl,
       );
     } catch (err) {
       return reply

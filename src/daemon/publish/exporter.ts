@@ -1,7 +1,7 @@
 // M6 游戏本地打包导出器与发布清单安全白名单审计（严禁 Service Worker 劫持，放行 .wasm/.pck，拦截 .NET WebGL 误配）
-import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, existsSync } from "node:fs";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { ProjectState } from "../../shared/contracts.js";
 import { SNAPSHOT_EXCLUDED_ANYWHERE, SNAPSHOT_EXCLUDED_ROOT_PREFIXES } from "../../shared/project-layout.js";
@@ -11,7 +11,9 @@ import type {
   ExportTargetKind,
 } from "../../shared/publish-contract.js";
 import type { GodotPreviewManager } from "../godot/godot-service.js";
-import { buildZipArchiveBytes, type ZipInputEntry } from "./zip-writer.js";
+import { replaceFileAsync } from "../infra/stored.js";
+import { writeZipFile } from "../infra/stream-zip.js";
+import type { ZipInputEntry } from "./zip-writer.js";
 
 /** 发布静态构建允许携带的文件后缀白名单（显式放行 Godot WebGL .wasm 与 .pck） */
 const ALLOWED_PUBLISH_EXTENSIONS = new Set([
@@ -181,10 +183,6 @@ export class GameExportPackager {
       });
     }
 
-    const zipBytes = buildZipArchiveBytes(entries);
-    const fullSha = createHash("sha256").update(zipBytes).digest("hex");
-    const buildHash32 = fullSha.slice(0, 32);
-
     const releaseDir = path.join(project.workspacePath, "release");
     await mkdir(releaseDir, { recursive: true });
     const safeSlug =
@@ -192,11 +190,34 @@ export class GameExportPackager {
         .toLowerCase()
         .replace(/[^a-z0-9]+/gu, "-")
         .replace(/^-+|-+$/gu, "") || "game";
+
+    // 流式直接打包至临时文件并流式计算 SHA-256，彻底告别全包双倍内存缓冲
+    const stagingZipPath = path.join(releaseDir, `.export-${randomUUID()}.zip.tmp`);
+    let archiveSize = 0;
+    let fullSha = "";
+    try {
+      const packed = await writeZipFile(stagingZipPath, entries);
+      archiveSize = packed.archiveSize;
+      fullSha = await new Promise<string>((resolve, reject) => {
+        const hash = createHash("sha256");
+        const rs = createReadStream(stagingZipPath);
+        rs.on("data", (chunk: Buffer | string) => {
+          hash.update(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+        });
+        rs.once("error", reject);
+        rs.once("end", () => resolve(hash.digest("hex")));
+      });
+    } catch (err) {
+      await rm(stagingZipPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
+
+    const buildHash32 = fullSha.slice(0, 32);
     const archivePath = path.join(
       releaseDir,
       `${safeSlug}-${target}-${buildHash32.slice(0, 8)}.zip`,
     );
-    await writeFile(archivePath, zipBytes);
+    await replaceFileAsync(stagingZipPath, archivePath);
 
     // 判定当前打包产物是否具备真实可运行构建产物（而非把原始 .tscn/.gd 源码包谎报为正式发布包）
     const hasCompiledGodotArtifact = entries.some(
@@ -215,7 +236,7 @@ export class GameExportPackager {
       target,
       exportMode,
       archivePath,
-      archiveSizeBytes: zipBytes.byteLength,
+      archiveSizeBytes: archiveSize,
       buildHash32,
       fileCount: entries.length,
       warnings,

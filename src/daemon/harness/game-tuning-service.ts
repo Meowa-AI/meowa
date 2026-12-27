@@ -272,6 +272,8 @@ export class GameTuningService {
     const prev = this.#saveQueues.get(params.project.id) ?? Promise.resolve();
     const next = prev.then(async () => {
       const draft = this.#ensureDraft(params.project.id);
+      // 必须在首次异步磁盘 I/O（readFile）让出事件循环前原子冻结待落盘草稿快照，防止读盘期间的新滑块拖动覆写本次落盘基线
+      const snapshotDraft = new Map(draft.draftValues);
       draft.movedDuringSave = new Map();
 
       try {
@@ -287,7 +289,6 @@ export class GameTuningService {
           throw new Error(`No tuning configuration file exists at ${relPath} to save drafts into.`);
         }
 
-        const snapshotDraft = new Map(draft.draftValues);
         const nextParams = baseDoc.parameters.map((p) => {
           const v = snapshotDraft.get(p.id);
           if (v === undefined) return p;

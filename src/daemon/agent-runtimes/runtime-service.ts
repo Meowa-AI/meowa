@@ -1,6 +1,4 @@
 // 本地 BYOS 编程 Agent 状态持久化、自动探测缓存、开箱自动关联与动态模型目录桥接服务（M1b）
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   BUILTIN_AGENT_RUNTIME_IDS,
@@ -9,6 +7,12 @@ import {
   type UpdateAgentRuntimeRequest,
 } from "../../shared/agent-runtimes.js";
 import type { AgentModelSummary } from "../../shared/contracts.js";
+import {
+  readStoredAsync,
+  refuseUnreadable,
+  writeStoredAsync,
+  type Stored,
+} from "../infra/stored.js";
 import {
   discoverRuntimeExecutable,
   probeRuntimeAuthAndModels,
@@ -33,6 +37,7 @@ interface StoredRuntimePreferences {
 export class AgentRuntimeManager {
   readonly #settingsPath: string;
   #prefs: StoredRuntimePreferences = { version: 1, settings: {} };
+  #storedPrefs: Stored<StoredRuntimePreferences> = { value: { version: 1, settings: {} } };
   #beforeNetworkProbe: (() => Promise<unknown>) | null = null;
   readonly #probeCache = new Map<
     AgentRuntimeId,
@@ -54,17 +59,20 @@ export class AgentRuntimeManager {
   }
 
   async load(): Promise<void> {
-    try {
-      const raw = await readFile(this.#settingsPath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<StoredRuntimePreferences>;
-      if (parsed.version === 1 && parsed.settings && typeof parsed.settings === "object") {
-        this.#prefs = { version: 1, settings: { ...parsed.settings } };
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
-      }
-    }
+    // 通过统一 stored.ts 读取：兼容 BOM，遇损坏或更高版本 schema 时标记 unreadable 且拒绝回写覆盖
+    const stored = await readStoredAsync<StoredRuntimePreferences>(
+      this.#settingsPath,
+      { version: 1, settings: {} },
+      (value) =>
+        value.version === 1 &&
+        value.settings &&
+        typeof value.settings === "object" &&
+        !Array.isArray(value.settings)
+          ? { version: 1, settings: { ...(value.settings as StoredRuntimePreferences["settings"]) } }
+          : undefined,
+    );
+    this.#storedPrefs = stored;
+    this.#prefs = stored.value;
   }
 
   /** 获取全部四大本地 CLI Agent 的探测状态（支持 forceRescan 强制清除缓存重扫） */
@@ -209,9 +217,7 @@ export class AgentRuntimeManager {
   }
 
   async #persist(): Promise<void> {
-    await mkdir(path.dirname(this.#settingsPath), { recursive: true });
-    const temp = `${this.#settingsPath}.${randomUUID()}.tmp`;
-    await writeFile(temp, JSON.stringify(this.#prefs, null, 2), "utf8");
-    await rename(temp, this.#settingsPath);
+    refuseUnreadable(this.#storedPrefs, "agent-runtimes.json");
+    await writeStoredAsync(this.#settingsPath, this.#prefs);
   }
 }

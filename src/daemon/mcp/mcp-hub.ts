@@ -37,6 +37,8 @@ export interface ProjectToolContribution {
   readonly definition: ToolDefinition;
   /** 是否允许在只读规划模式（Plan Mode）下被模型调用 */
   readonly readOnlySafe: boolean;
+  /** 是否向 Agent MCP 工具集暴露（设为 false 可将人类专用/密钥配置工具硬过滤以节省上下文 Token） */
+  readonly agentVisible?: boolean;
 }
 
 export type RegisteredMeowaTool = ProjectToolContribution;
@@ -373,6 +375,9 @@ export class MeowaMcpHub {
     for (const provider of this.#providers) {
       const items = await provider(params.project);
       for (const item of items) {
+        if (item.agentVisible === false) {
+          continue;
+        }
         if (!params.trusted && !item.readOnlySafe) {
           continue;
         }
@@ -547,6 +552,9 @@ export class MeowaMcpHub {
     for (const provider of this.#providers) {
       const items = await provider(project);
       for (const item of items) {
+        if (item.agentVisible === false) {
+          continue;
+        }
         if (item.readOnlySafe) {
           readOnlyNames.add(item.definition.name);
         }

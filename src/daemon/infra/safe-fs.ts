@@ -31,10 +31,21 @@ export class ImmutableCasStore {
   readonly #stagingDir: string;
   #reflinkSupported: boolean | null = null;
 
-  constructor(dataDirectory: string) {
-    this.#blobsDir = path.join(dataDirectory, "harness-cas", "blobs");
-    this.#oobDir = path.join(dataDirectory, "harness-cas", "out_of_band_capture");
-    this.#stagingDir = path.join(dataDirectory, "harness-cas", "_staging");
+  constructor(
+    dataDirectory: string,
+    options?: {
+      /** 可选直接指定独立 CAS 根目录（例如用户自定义迁移后的个人素材库目录） */
+      readonly rootDir?: string;
+      /** 可选相对于 dataDirectory 的子目录名（默认 "harness-cas"） */
+      readonly subDirName?: string;
+    },
+  ) {
+    const baseRoot = options?.rootDir
+      ? path.resolve(options.rootDir)
+      : path.join(dataDirectory, options?.subDirName ?? "harness-cas");
+    this.#blobsDir = path.join(baseRoot, "blobs");
+    this.#oobDir = path.join(baseRoot, "out_of_band_capture");
+    this.#stagingDir = path.join(baseRoot, "_staging");
   }
 
   async initialize(): Promise<void> {
@@ -231,6 +242,37 @@ export class ImmutableCasStore {
       throw new Error(`Materialized file violated nlink == 1 invariant: ${destFilePath}`);
     }
     return { usedReflink: cloned };
+  }
+
+  /** 列举当前 CAS blobs 根目录下的全部常规对象及其字节大小（供独立库容量统计与引用计数 GC 使用） */
+  async listAllBlobs(): Promise<
+    ReadonlyArray<{ readonly sha256: string; readonly sizeBytes: number }>
+  > {
+    if (!existsSync(this.#blobsDir)) return [];
+    const results: Array<{ readonly sha256: string; readonly sizeBytes: number }> = [];
+    const buckets = await readdir(this.#blobsDir, { withFileTypes: true }).catch(() => []);
+    for (const bucket of buckets) {
+      if (!bucket.isDirectory() || !/^[a-f0-9]{2}$/u.test(bucket.name)) continue;
+      const bucketPath = path.join(this.#blobsDir, bucket.name);
+      const entries = await readdir(bucketPath, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        if (!entry.isFile() || !/^[a-f0-9]{64}$/u.test(entry.name)) continue;
+        const st = await stat(path.join(bucketPath, entry.name)).catch(() => null);
+        if (st && st.isFile()) {
+          results.push({ sha256: entry.name, sizeBytes: st.size });
+        }
+      }
+    }
+    return results;
+  }
+
+  /** 从当前 CAS 中移除未被任何活跃或回收站条目引用的孤儿对象 */
+  async deleteBlob(sha256: string): Promise<boolean> {
+    if (!/^[a-f0-9]{64}$/u.test(sha256)) return false;
+    const blobPath = this.resolveBlobPath(sha256, false);
+    if (!existsSync(blobPath)) return false;
+    await rm(blobPath, { force: true });
+    return true;
   }
 }
 

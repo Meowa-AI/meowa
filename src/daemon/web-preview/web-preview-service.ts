@@ -495,6 +495,10 @@ export class WebPreviewManager {
 
     let reply: BridgePlaytestReply;
     if (this.#headlessRunner) {
+      // 未信任外部工程严禁拉起桌面离屏 Chromium 执行未知脚本
+      if (!isProjectTrustedToRun(project)) {
+        throw new Error("未信任外部工程禁止启动离屏浏览器自动试玩，请先在信任审查弹窗中授权。");
+      }
       reply = await this.#headlessRunner({ proxyUrl, steps });
     } else if (session.proxy?.hasConnectedPage()) {
       reply = await session.proxy.dispatchBridgePlaytest(steps);

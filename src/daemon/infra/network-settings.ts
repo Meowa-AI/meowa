@@ -322,8 +322,9 @@ export class NetworkSettingsService {
       const response = await (
         this.options.request ??
         (async (url, connection) => {
+          // 线上 FastAPI /health 仅注册 GET，改用 GET 避免 405 Method Not Allowed 噪声
           const res = await networkFetch(url, {
-            method: "HEAD",
+            method: "GET",
             dispatcher: connection,
             signal: AbortSignal.timeout(10_000),
             redirect: "manual",

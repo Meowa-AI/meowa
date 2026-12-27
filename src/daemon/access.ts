@@ -156,9 +156,6 @@ export function isAllowedOriginHeader(
   // 非浏览器客户端（如桌面主进程内部健康探测或受控本地 MCP 桥）不带 Origin 头
   if (!originHeader) return true;
   const normalized = originHeader.trim();
-  if (normalized === "file://") {
-    return true;
-  }
   return policy.allowedOrigins.has(normalized);
 }
 

@@ -1,5 +1,6 @@
 // 注册项目级 Web / HTML5 / Godot WebGL 实时预览与自动化试玩 REST 路由
 import type { FastifyInstance } from "fastify";
+import { isProjectTrustedToRun } from "../../shared/contracts.js";
 import type { StartWebPreviewRequest, WebPlaytestStep } from "../../shared/web-preview.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
 import type { WebPreviewManager } from "./web-preview-service.js";
@@ -78,6 +79,12 @@ export function registerWebPreviewRoutes(
   }>("/projects/:projectId/web-preview/playtest", async (request, reply) => {
     const project = projects.get(request.params.projectId);
     if (!project) return reply.code(404).send({ error: "Project not found" });
+    // 来自外部导入或社区 Remix 且尚未确认信任的工程禁止自动执行试玩
+    if (project.origin === "imported" && !isProjectTrustedToRun(project)) {
+      return reply
+        .code(403)
+        .send({ error: "外部导入工程尚未确认信任，已阻止自动试玩执行。" });
+    }
     try {
       return await webPreviews.runPlaytest(project, request.body?.steps ?? []);
     } catch (err) {

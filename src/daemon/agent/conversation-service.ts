@@ -30,7 +30,8 @@ import {
   type TurnCacheTelemetry,
 } from "../../shared/contracts.js";
 import type { RuntimeEventBus } from "../../shared/events.js";
-import { runNativeCliTurn } from "../agent-runtimes/drivers.js";
+import { formatToolPreviewWithMedia, runNativeCliTurn } from "../agent-runtimes/drivers.js";
+import { writeStoredAsync } from "../infra/stored.js";
 import type { AgentRuntimeManager } from "../agent-runtimes/runtime-service.js";
 import type {
   ActiveCandidateTurnHandle,
@@ -580,11 +581,26 @@ export class ConversationService {
         abortController.abort();
       };
 
+      // 若用户在输入框中通过跨项目「资产库」插入了 @cloud-asset:<cloudProjectId>/<elementId> 引用，
+      // 在发给模型的本轮用户提示词后附加精确检索/物化坐标（不改动静态系统提示词，100% 保持 KV Cache 恒定）
+      const cloudAssetMentions = [
+        ...trimmedPrompt.matchAll(/@cloud-asset:([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)/gu),
+      ];
+      const promptWithCloudAssetHints =
+        cloudAssetMentions.length > 0
+          ? `${trimmedPrompt}\n\n<referenced-cloud-assets>\n${cloudAssetMentions
+              .map(
+                (m) =>
+                  `- cloudProjectId="${m[1]}", elementId="${m[2]}" (call meowa_import_cloud_assets_to_game to materialize directly into workspace assets/)`,
+              )
+              .join("\n")}\n</referenced-cloud-assets>`
+          : trimmedPrompt;
+
       void this.#executeUnifiedTurn({
         project,
         rec,
         assistantItemId,
-        rawPrompt: trimmedPrompt,
+        rawPrompt: promptWithCloudAssetHints,
         priorItemsSnapshot,
         previousProvider,
         previousMode,
@@ -695,12 +711,12 @@ export class ConversationService {
     rec.cliResumeIds = {};
     rec.branchEpoch = (rec.branchEpoch ?? 1) + 1;
     rec.pendingRestoreNoticeCommitSeq = params.targetCommitSeq;
-    // 同步将所有高于回退目标修订号（targetCommitSeq - 1）的助手回合快照标记为已撤回
+    // 同步将所有严格高于回退目标父修订号（targetCommitSeq）的助手回合快照标记为已撤回，保留目标父版本本身
     rec.items = rec.items.map((item) => {
       if (
         item.type === "assistantMessage" &&
         item.checkpoint?.projectCommitSeq !== undefined &&
-        item.checkpoint.projectCommitSeq >= params.targetCommitSeq
+        item.checkpoint.projectCommitSeq > params.targetCommitSeq
       ) {
         return {
           ...item,
@@ -1414,7 +1430,8 @@ export class ConversationService {
     }
 
     if (event.type === "tool_execution_end") {
-      const preview = extractToolOutputPreview(event.result);
+      const proj = this.projects.get(rec.projectId);
+      const preview = extractToolOutputPreview(event.result, proj?.workspacePath);
       rec.items = rec.items.map((item) => {
         if (item.type === "toolCall" && item.toolCallId === event.toolCallId) {
           return {
@@ -1509,11 +1526,8 @@ export class ConversationService {
   async #persistRecord(projectId: string, rec: StoredConversationRecord): Promise<void> {
     const project = this.projects.require(projectId);
     const convDir = path.join(project.storagePath, "conversations");
-    await mkdir(convDir, { recursive: true });
     const filePath = path.join(convDir, `${rec.id}.json`);
-    const tempPath = `${filePath}.${randomUUID()}.tmp`;
-    await writeFile(tempPath, JSON.stringify(rec, null, 2), "utf8");
-    await rename(tempPath, filePath);
+    await writeStoredAsync(filePath, rec);
   }
 
   /**
@@ -1583,7 +1597,7 @@ function summarizeToolArgs(args: unknown): string {
   return JSON.stringify(obj).slice(0, 80);
 }
 
-function extractToolOutputPreview(result: unknown): string | undefined {
+function extractToolOutputPreview(result: unknown, workspacePath?: string): string | undefined {
   if (!result || typeof result !== "object") return undefined;
   const content = (result as { content?: unknown }).content;
   if (!Array.isArray(content)) return undefined;
@@ -1591,5 +1605,9 @@ function extractToolOutputPreview(result: unknown): string | undefined {
     (part): part is { type: "text"; text: string } =>
       Boolean(part && typeof part === "object" && (part as { type?: unknown }).type === "text"),
   );
-  return firstText?.text?.slice(0, 300);
+  if (!firstText?.text) return undefined;
+  if (workspacePath) {
+    return formatToolPreviewWithMedia(workspacePath, firstText.text, 300);
+  }
+  return firstText.text.slice(0, 300);
 }

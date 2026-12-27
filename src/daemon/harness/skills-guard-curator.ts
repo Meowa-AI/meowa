@@ -11,6 +11,13 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isProjectTrustedToRun, type ProjectState } from "../../shared/contracts.js";
+import { lineDiff, type DiffHunk } from "../infra/line-diff.js";
+import {
+  readStoredAsync,
+  refuseUnreadable,
+  writeStoredAsync,
+  type Stored,
+} from "../infra/stored.js";
 
 export const SKILL_SCANNER_VERSION = "meowa-skills-guard-v1";
 export const MAX_LEARNED_SKILL_BYTES = 64 * 1024;
@@ -218,27 +225,53 @@ export class ProjectSkillCurator {
     return path.join(this.#skillsRoot(project), "registry.json");
   }
 
+  async #readStoredRegistry(project: ProjectState): Promise<Stored<StoredSkillRegistry>> {
+    return readStoredAsync<StoredSkillRegistry>(
+      this.#registryPath(project),
+      { schemaVersion: 1, skills: [] },
+      (value) =>
+        value.schemaVersion === 1 && Array.isArray(value.skills)
+          ? { schemaVersion: 1, skills: [...(value.skills as LearnedSkillRecord[])] }
+          : undefined,
+    );
+  }
+
   async #readRegistry(project: ProjectState): Promise<LearnedSkillRecord[]> {
-    const regFile = this.#registryPath(project);
-    if (!existsSync(regFile)) return [];
-    try {
-      const parsed = JSON.parse(await readFile(regFile, "utf8")) as Partial<StoredSkillRegistry>;
-      return Array.isArray(parsed.skills) ? [...parsed.skills] : [];
-    } catch {
-      return [];
-    }
+    const stored = await this.#readStoredRegistry(project);
+    return [...stored.value.skills];
+  }
+
+  /** 在执行任何变更（写入、归档、恢复、改状态）前先复核注册表可读性，防止不可读时移动目录或报错失真 */
+  async #readRegistryForMutation(project: ProjectState): Promise<LearnedSkillRecord[]> {
+    const stored = await this.#readStoredRegistry(project);
+    refuseUnreadable(stored, "learned-skills/registry.json");
+    return [...stored.value.skills];
   }
 
   async #writeRegistry(project: ProjectState, skills: readonly LearnedSkillRecord[]): Promise<void> {
+    const current = await this.#readStoredRegistry(project);
+    refuseUnreadable(current, "learned-skills/registry.json");
     const root = this.#skillsRoot(project);
     await mkdir(root, { recursive: true });
-    const tmp = `${this.#registryPath(project)}.tmp`;
-    await writeFile(
-      tmp,
-      `${JSON.stringify({ schemaVersion: 1, skills } satisfies StoredSkillRegistry, null, 2)}\n`,
-      "utf8",
-    );
-    await rename(tmp, this.#registryPath(project));
+    await writeStoredAsync(this.#registryPath(project), {
+      schemaVersion: 1,
+      skills,
+    } satisfies StoredSkillRegistry);
+  }
+
+  /** 生成候选技能内容相对当前已固化版本的逐行 Diff（复用带预算上限的 Myers lineDiff，供用户审批展示） */
+  async previewSkillDiff(
+    project: ProjectState,
+    slug: string,
+    nextContent: string,
+  ): Promise<{ readonly previousExists: boolean; readonly hunks: readonly DiffHunk[] }> {
+    const cleanSlug = slug.trim().toLowerCase();
+    const skillPath = path.join(this.#skillsRoot(project), cleanSlug, "SKILL.md");
+    const previous = existsSync(skillPath) ? await readFile(skillPath, "utf8").catch(() => "") : "";
+    return {
+      previousExists: existsSync(skillPath),
+      hunks: lineDiff(previous, nextContent),
+    };
   }
 
   /** 预扫描候选技能 Markdown 并生成供用户 Diff 审批使用的哈希报告（零磁盘写入） */
@@ -259,14 +292,13 @@ export class ProjectSkillCurator {
     }
   }
 
-  /** 列出项目当前可用（或含已归档）的自进化技能元数据目录（不注入系统提示词，保持 KV Cache 恒定） */
+  /** 列出项目当前可用（或含已归档）的自进化技能元数据目录（不注入静态系统提示词，100% 保持 KV Cache 恒定） */
   async listLearnedSkills(
     project: ProjectState,
     options?: { readonly includeArchived?: boolean },
   ): Promise<readonly LearnedSkillRecord[]> {
     const all = await this.#readRegistry(project);
-    if (options?.includeArchived) return all;
-    return all.filter((s) => s.archivedAt === null);
+    return options?.includeArchived ? all : all.filter((s) => s.archivedAt === null);
   }
 
   /** 按需读取单个项目自进化技能全文并累加命中计数（通过工具返回注入消息流） */
@@ -344,7 +376,7 @@ export class ProjectSkillCurator {
       );
     }
 
-    const skills = await this.#readRegistry(params.project);
+    const skills = await this.#readRegistryForMutation(params.project);
     const existingIdx = skills.findIndex((s) => s.slug === cleanSlug);
     const existing = existingIdx >= 0 ? skills[existingIdx]! : null;
     const nowIso = new Date().toISOString();
@@ -396,7 +428,7 @@ export class ProjectSkillCurator {
     const nowMs = params.nowEpochMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
-    const skills = await this.#readRegistry(params.project);
+    const skills = await this.#readRegistryForMutation(params.project);
     const archivedSlugs: string[] = [];
 
     for (let i = 0; i < skills.length; i += 1) {
@@ -433,7 +465,7 @@ export class ProjectSkillCurator {
       throw new Error("UNTRUSTED_PROJECT_SKILL_CURATION_DISABLED");
     }
     const cleanSlug = slug.trim().toLowerCase();
-    const skills = await this.#readRegistry(project);
+    const skills = await this.#readRegistryForMutation(project);
     const idx = skills.findIndex((s) => s.slug === cleanSlug && s.archivedAt !== null);
     if (idx < 0) {
       throw new Error(`Archived learned skill "${cleanSlug}" not found.`);
@@ -464,7 +496,7 @@ export class ProjectSkillCurator {
       throw new Error("UNTRUSTED_PROJECT_SKILL_CURATION_DISABLED");
     }
     const cleanSlug = slug.trim().toLowerCase();
-    const skills = await this.#readRegistry(project);
+    const skills = await this.#readRegistryForMutation(project);
     const idx = skills.findIndex((s) => s.slug === cleanSlug);
     if (idx < 0) {
       throw new Error(`Learned skill "${cleanSlug}" not found.`);

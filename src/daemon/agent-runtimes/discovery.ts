@@ -17,6 +17,7 @@ import type {
   BinaryDiscoverySource,
 } from "../../shared/agent-runtimes.js";
 import { APP_DISPLAY_NAME, APP_SLUG, ENV_KEYS } from "../../shared/brand.js";
+import { resolveAdaptiveWaitSeconds } from "../mcp/output-media-extractor.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -77,6 +78,119 @@ const WINDOWS_APPMODEL_PACKAGES_REG_KEY =
   "HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
 
 const storePackageCache = new Map<string, Promise<readonly string[]>>();
+/** Windows 注册表 PATH 异步刷新缓存（15s TTL，避免频繁拉起 reg.exe） */
+const WINDOWS_PATH_TTL_MS = 15_000;
+let cachedWindowsRegistryPath: string[] = [];
+let windowsRegistryPathReadAt = -Infinity;
+let windowsRegistryPathInFlight: Promise<readonly string[]> | null = null;
+
+/** 嵌套终端启动时的宿主 Agent 会话标记：子进程继承后会导致 Claude Code / Codex 拒绝运行（保留 extra 显式设置的 CLAUDE_CODE_ENTRYPOINT） */
+const NESTED_SESSION_MARKERS = [
+  "CLAUDECODE",
+  "CODEX_WINDOWS_REGISTERED_CORE",
+] as const;
+
+const NESTED_SESSION_MARKER_UPPER_SET = new Set<string>(
+  NESTED_SESSION_MARKERS.map((m) => m.toUpperCase()),
+);
+
+/** 大小写无关展开 Windows `REG_EXPAND_SZ` 中的 `%VAR%` 环境变量占位符 */
+export function expandWindowsEnvPlaceholders(
+  rawPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (!rawPath.includes("%")) return rawPath;
+  const envByUpper = new Map<string, string>();
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === "string") {
+      envByUpper.set(k.toUpperCase(), v);
+    }
+  }
+  return rawPath.replace(/%([^%]+)%/gu, (full, varName: string) => {
+    const resolved = envByUpper.get(varName.toUpperCase());
+    return resolved !== undefined ? resolved : full;
+  });
+}
+
+/** 解析 `reg query ... /v Path` 输出中的目录列表，自动展开 `%VAR%` 并去重（大小写无关） */
+export function parseWindowsRegistryPathOutput(
+  output: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const line of output.split(/\r?\n/u)) {
+    const match = /^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.+)$/iu.exec(line);
+    const raw = match?.[1]?.trim();
+    if (!raw) continue;
+    for (const part of raw.split(";")) {
+      const unquoted = part.trim().replace(/^"(.*)"$/u, "$1");
+      const expanded = expandWindowsEnvPlaceholders(unquoted, env).trim();
+      // 若展开后仍残留未解析的 %VAR%，跳过该无效项以免污染 PATH
+      if (!expanded || /%[^%]+%/u.test(expanded)) continue;
+      const key = expanded.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(expanded);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 异步刷新 Windows 用户/系统注册表 PATH（带 15s TTL 与并发合并，失败时保留上次成功快照）：
+ * 让用户新装 `claude` / `codex` / `agy` 后无需重启 Meowa 即可被探测到。
+ */
+export async function refreshWindowsRegistryPath(
+  force = false,
+): Promise<readonly string[]> {
+  if (process.platform !== "win32") return [];
+  if (!force && Date.now() - windowsRegistryPathReadAt < WINDOWS_PATH_TTL_MS) {
+    return cachedWindowsRegistryPath;
+  }
+  if (windowsRegistryPathInFlight) {
+    return windowsRegistryPathInFlight;
+  }
+  windowsRegistryPathInFlight = (async () => {
+    try {
+      const [userRes, machineRes] = await Promise.allSettled([
+        execFileAsync("reg", ["query", "HKCU\\Environment", "/v", "Path"], {
+          timeout: 3000,
+          windowsHide: true,
+          encoding: "utf8",
+        }),
+        execFileAsync(
+          "reg",
+          ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", "/v", "Path"],
+          { timeout: 3000, windowsHide: true, encoding: "utf8" },
+        ),
+      ]);
+      const collected: string[] = [];
+      for (const res of [userRes, machineRes]) {
+        if (res.status === "fulfilled") {
+          collected.push(...parseWindowsRegistryPathOutput(res.value.stdout));
+        }
+      }
+      if (collected.length > 0) {
+        const seen = new Set<string>();
+        cachedWindowsRegistryPath = collected.filter((dir) => {
+          const key = dir.toLowerCase();
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        });
+      }
+      windowsRegistryPathReadAt = Date.now();
+    } catch {
+      // 保留上一次成功快照
+    } finally {
+      windowsRegistryPathInFlight = null;
+    }
+    return cachedWindowsRegistryPath;
+  })();
+  return windowsRegistryPathInFlight;
+}
 
 export interface RuntimeCatalogMetadata {
   readonly id: AgentRuntimeId;
@@ -185,16 +299,22 @@ export function buildAgentProcessEnv(
     }
   }
 
-  // 将二进制所在目录与常见安装目录补入 PATH 头部，确保 npm 垫片旁边的 node 可被找到
+  // 将二进制所在目录、常见安装目录及已缓存的 Windows 注册表 PATH 补入 PATH 头部（零阻塞）
   const pathKey = Object.keys(result).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
   const pathParts = [
     path.dirname(binaryDisplayPath),
     result[pathKey] ?? "",
+    ...cachedWindowsRegistryPath,
     ...commonUserBinaryDirs(),
   ]
     .flatMap((chunk) => chunk.split(path.delimiter))
     .filter(Boolean);
   result[pathKey] = [...new Set(pathParts)].join(path.delimiter);
+
+  // 注入与宿主 Agent 工具超时上限匹配的自适应等待时长（避免生图/导出异步返回后再多烧一轮轮询 Token）
+  if (result.MEOWA_TOOL_WAIT_SECONDS === undefined) {
+    result.MEOWA_TOOL_WAIT_SECONDS = String(resolveAdaptiveWaitSeconds(runtimeId));
+  }
 
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
@@ -204,6 +324,12 @@ export function buildAgentProcessEnv(
     }
   }
 
+  // 大小写无关彻底剥离宿主终端可能残留的嵌套 Agent 会话标记
+  for (const key of Object.keys(result)) {
+    if (NESTED_SESSION_MARKER_UPPER_SET.has(key.toUpperCase())) {
+      delete result[key];
+    }
+  }
   delete result[ENV_KEYS.daemonToken];
   delete result[ENV_KEYS.daemonTokenStdin];
   if (extra?.ELECTRON_RUN_AS_NODE === undefined && process.versions.electron) {
@@ -227,6 +353,9 @@ export async function discoverRuntimeExecutable(
   readonly diagnosticMessage?: string;
 }> {
   const meta = RUNTIME_METADATA[id];
+  if (process.platform === "win32") {
+    await refreshWindowsRegistryPath(forceRescan);
+  }
 
   if (manualPathOverride?.trim()) {
     const manual = path.resolve(manualPathOverride.trim());
@@ -705,8 +834,15 @@ async function collectCandidates(
   const isWin = process.platform === "win32";
   const suffixes = isWin ? [".exe", ".cmd"] : [""];
 
-  // 1. 扫描系统 PATH
-  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  // 1. 扫描系统 PATH 与异步刷新的 Windows 注册表最新 PATH
+  const envPathValue =
+    process.env.PATH ??
+    Object.entries(process.env).find(([k]) => k.toUpperCase() === "PATH")?.[1] ??
+    "";
+  const pathDirs = [
+    ...envPathValue.split(path.delimiter),
+    ...(isWin ? cachedWindowsRegistryPath : []),
+  ].filter(Boolean);
   for (const dir of pathDirs) {
     for (const bin of binaryNames) {
       for (const ext of suffixes) {

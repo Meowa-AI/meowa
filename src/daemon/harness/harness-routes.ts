@@ -274,6 +274,19 @@ export function registerHarnessRoutes(
     }
   });
 
+  // 预览候选技能相对当前已固化版本的逐行 Diff（复用带预算上限的 lineDiff）
+  fastify.post<{
+    Params: { projectId: string; slug: string };
+    Body: { content: string };
+  }>("/projects/:projectId/harness/skills/:slug/diff", async (request) => {
+    const project = deps.projects.require(request.params.projectId);
+    return deps.skillCurator.previewSkillDiff(
+      project,
+      request.params.slug,
+      request.body?.content ?? "",
+    );
+  });
+
   // Phase 3：列出当前项目下的全部五工种流水线运行记录
   fastify.get<{ Params: { projectId: string } }>(
     "/projects/:projectId/harness/pipelines",

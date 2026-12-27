@@ -19,8 +19,26 @@ import {
 } from "../../shared/brand.js";
 import type { AgentReasoningLevel, ProjectState, PromptMode } from "../../shared/contracts.js";
 import { PROJECT_PATHS } from "../../shared/project-layout.js";
+import { redactSecrets } from "../infra/redact.js";
+import { extractMediaAndTruncateOutput } from "../mcp/output-media-extractor.js";
 import { registerProjectProcess, terminateProjectProcess } from "../process-lifecycle.js";
 import { buildAgentProcessEnv, type DiscoveredExecutable } from "./discovery.js";
+
+/** 先扫描完整输出提取工程内真实生成的媒体相对路径，再做脱敏与预览截断，避免长输出截掉尾部产物 */
+export function formatToolPreviewWithMedia(
+  workspacePath: string,
+  rawText: string | undefined,
+  maxChars = 240,
+): string | undefined {
+  if (!rawText) return undefined;
+  const { mediaPaths, truncatedOutput } = extractMediaAndTruncateOutput(
+    workspacePath,
+    rawText,
+    maxChars,
+  );
+  const redacted = redactSecrets(truncatedOutput);
+  return mediaPaths.length > 0 ? `${redacted}\n[media: ${mediaPaths.join(", ")}]` : redacted;
+}
 
 export type CliBridgedToolPart =
   | { readonly type: "text"; readonly text: string }
@@ -78,11 +96,13 @@ export interface CliTurnExecutionResult {
 function resolveRelayScriptPath(): { readonly runtimeArgs: readonly string[] } {
   const currentFile = fileURLToPath(import.meta.url);
   const isTsSource = currentFile.endsWith(".ts");
-  const relayFile = path.resolve(
+  const rawRelayFile = path.resolve(
     path.dirname(currentFile),
     "../mcp",
     isTsSource ? "stdio-http-relay.ts" : "stdio-http-relay.js",
   );
+  // 外部 CLI（如 Claude Code / Codex 自带的 node）无法读取 app.asar 内部，自动导向 app.asar.unpacked 真实磁盘文件
+  const relayFile = rawRelayFile.replace(/([\\/])app\.asar([\\/])/u, "$1app.asar.unpacked$2");
   return {
     runtimeArgs: isTsSource ? ["--import", "tsx", relayFile] : [relayFile],
   };
@@ -365,7 +385,11 @@ async function runCodexAppServerTurn(
         const firstText = out.content.find(
           (part): part is { type: "text"; text: string } => part.type === "text",
         )?.text;
-        input.onToolEnd(callId, out.isError, firstText?.slice(0, 240));
+        input.onToolEnd(
+          callId,
+          out.isError,
+          formatToolPreviewWithMedia(input.project.workspacePath, firstText, 240),
+        );
         return {
           contentItems: out.content.map((part) =>
             part.type === "text"
@@ -379,7 +403,7 @@ async function runCodexAppServerTurn(
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        input.onToolEnd(callId, true, msg.slice(0, 240));
+        input.onToolEnd(callId, true, redactSecrets(msg).slice(0, 240));
         return {
           contentItems: [{ type: "inputText", text: msg }],
           success: false,
@@ -509,7 +533,11 @@ async function runCodexAppServerTurn(
             (typeof item.exitCode === "number" && item.exitCode !== 0);
           const outPreview =
             typeof item.aggregatedOutput === "string"
-              ? item.aggregatedOutput.slice(0, 240)
+              ? formatToolPreviewWithMedia(
+                  input.project.workspacePath,
+                  item.aggregatedOutput,
+                  240,
+                )
               : undefined;
           input.onToolEnd(itemId, isErr, outPreview);
         } else if (item.type === "fileChange") {

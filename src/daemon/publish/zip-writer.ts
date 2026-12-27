@@ -1,29 +1,10 @@
-// 纯 Node 标准库 PKZIP 2.0 归档写入器（零第三方 C++/npm zip 依赖，使用 zlib.deflateRawSync + CRC32）
+// 纯 Node 标准库 PKZIP 2.0 归档写入器（复用 stream-zip.ts 的统一 CRC32 实现，零第三方 C++/npm zip 依赖）
 import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { crc32Bytes } from "../infra/stream-zip.js";
 
 export interface ZipInputEntry {
   readonly relativePath: string;
   readonly content: Uint8Array;
-}
-
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i += 1) {
-    let c = i;
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32Bytes(data: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < data.length; i += 1) {
-    crc = CRC32_TABLE[(crc ^ data[i]!) & 0xff]! ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
 }
 
 /** 将内存文件表打包为标准 ZIP 字节流 */

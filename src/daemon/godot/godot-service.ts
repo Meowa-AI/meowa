@@ -46,6 +46,12 @@ import type {
 import { registerProjectProcess, terminateProjectProcess } from "../process-lifecycle.js";
 import type { WorkspaceWriteCoordinator } from "../workspace/write-coordinator.js";
 import { findGodotBinary } from "./find-godot-binary.js";
+import {
+  readStoredAsync,
+  refuseUnreadable,
+  writeStoredAsync,
+  type Stored,
+} from "../infra/stored.js";
 import { discoverGodotProjects, hasGodotProjectFile } from "./godot-project-discovery.js";
 import { PlaytestController } from "./playtest-controller.js";
 import { resolveSceneMutationRoute } from "./scene-conflict-router.js";
@@ -251,6 +257,10 @@ export interface GodotPreviewManagerOptions {
   readonly dataDirectory: string;
   readonly coordinator: WorkspaceWriteCoordinator;
   readonly getDaemonPort?: () => number;
+  /** 按需下载的托管 Godot 模块目录查询钩子 */
+  readonly getManagedGodotDirs?: () => readonly string[];
+  /** 若托管 Godot 模块正在后台下载中，无感等待其完成（避免下载末尾触发预览/工具直接报错） */
+  readonly waitForInstallingGodot?: () => Promise<void>;
 }
 
 class GodotProjectSession {
@@ -391,6 +401,9 @@ export class GodotPreviewManager {
   #fallbackWsServer: HttpServer | null = null;
   #fallbackWsPort = 0;
   #configuredGodotPath: string | null = null;
+  #storedSettings: Stored<{ readonly configuredPath: string | null }> = {
+    value: { configuredPath: null },
+  };
 
   constructor(options: GodotPreviewManagerOptions) {
     this.#options = options;
@@ -398,19 +411,28 @@ export class GodotPreviewManager {
     this.#settingsPath = path.join(options.dataDirectory, "godot-settings.json");
   }
 
-  /** 加载用户持久化的自定义 Godot 可执行文件路径（如 .NET Mono 版或特定版本覆盖） */
+  /** 加载用户持久化的自定义 Godot 可执行文件路径（通过 stored.ts 兼容 BOM 并防损坏覆盖） */
   async load(): Promise<void> {
-    try {
-      const raw = await readFile(this.#settingsPath, "utf8");
-      const parsed = JSON.parse(raw) as { configuredPath?: unknown };
-      if (typeof parsed.configuredPath === "string" && parsed.configuredPath.trim()) {
-        this.#configuredGodotPath = parsed.configuredPath.trim();
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
-      }
-    }
+    const stored = await readStoredAsync<{ readonly configuredPath: string | null }>(
+      this.#settingsPath,
+      { configuredPath: null },
+      (value) => {
+        if (value.configuredPath === null || value.configuredPath === undefined) {
+          return { configuredPath: null };
+        }
+        if (typeof value.configuredPath === "string") {
+          return { configuredPath: value.configuredPath.trim() || null };
+        }
+        return undefined;
+      },
+    );
+    this.#storedSettings = stored;
+    this.#configuredGodotPath = stored.value.configuredPath;
+  }
+
+  /** 返回用户在设置中显式配置的自定义 Godot 路径（未配置时返回 null） */
+  getConfiguredGodotPath(): string | null {
+    return this.#configuredGodotPath;
   }
 
   async getEngineSettings(): Promise<GodotEngineSettingsStatus> {
@@ -423,21 +445,21 @@ export class GodotPreviewManager {
   }
 
   async updateEngineSettings(configuredPath: string | null | undefined): Promise<GodotEngineSettingsStatus> {
+    refuseUnreadable(this.#storedSettings, "godot-settings.json");
     const normalized = configuredPath?.trim() || null;
     if (normalized) {
       await access(normalized);
     }
     this.#configuredGodotPath = normalized;
-    await mkdir(path.dirname(this.#settingsPath), { recursive: true });
-    const temp = `${this.#settingsPath}.tmp`;
-    await writeFile(temp, JSON.stringify({ configuredPath: normalized }, null, 2), "utf8");
-    await rename(temp, this.#settingsPath);
+    await writeStoredAsync(this.#settingsPath, { configuredPath: normalized });
     return this.getEngineSettings();
   }
 
   async resolveGodotBinaryPath(): Promise<string | undefined> {
+    await this.#options.waitForInstallingGodot?.();
     return findGodotBinary(this.#configuredGodotPath ?? undefined, {
       bundledDirs: this.#resources.bundledGodotDirs,
+      managedDirs: this.#options.getManagedGodotDirs?.() ?? [],
     });
   }
 

@@ -304,20 +304,6 @@ export class StarterTemplateService {
             targetPath: template.engineKind === "web" ? "/" : "res://main.tscn",
           },
         },
-        {
-          id: "node_hud_layout",
-          type: "ui",
-          title: "Starter HUD Layout",
-          x: 440,
-          y: 350,
-          width: 260,
-          height: 140,
-          payload: { widgetCount: 3 },
-          workspaceBinding: {
-            schemaVersion: 1,
-            relativePath: "meowa/ui/node_hud_layout/node_hud_layout.tscn",
-          },
-        },
       ],
     };
 

@@ -19,6 +19,8 @@ export interface FindGodotBinaryOptions {
   readonly home?: string;
   readonly steamRoot?: string;
   readonly bundledDirs?: readonly string[];
+  /** 用户按需下载的托管模块目录（优先级低于系统已有安装，确保优先复用本机已有 Godot） */
+  readonly managedDirs?: readonly string[];
 }
 
 /** 大小写无关读取环境变量（适配 Windows Path/PATH 差异） */
@@ -149,6 +151,7 @@ export async function findGodotBinary(
   const env = options.env ?? process.env;
   const home = options.home ?? os.homedir();
   const bundledDirs = options.bundledDirs ?? [];
+  const managedDirs = options.managedDirs ?? [];
   const mode = platform === "win32" ? constants.F_OK : constants.X_OK;
   const seen = new Set<string>();
 
@@ -188,6 +191,7 @@ export async function findGodotBinary(
   }
 
   // 阶段 4：包管理器、Steam 库与系统常见安装路径
+  let systemHit: string | undefined;
   if (platform === "win32") {
     const extraFolders = [
       ...windowsPackageManagerFolders(env, home),
@@ -196,23 +200,33 @@ export async function findGodotBinary(
     const extraMatches = (
       await Promise.all([...new Set(extraFolders)].map((folder) => binariesInFolder(folder, platform)))
     ).flat();
-    return firstAccessible(extraMatches, mode, seen);
+    systemHit = await firstAccessible(extraMatches, mode, seen);
+  } else {
+    const knownPosix =
+      platform === "darwin"
+        ? [
+            "/Applications/Godot.app/Contents/MacOS/Godot",
+            path.join(home, "Applications", "Godot.app", "Contents", "MacOS", "Godot"),
+          ]
+        : [
+            "/usr/bin/godot4",
+            "/usr/bin/godot",
+            "/usr/local/bin/godot4",
+            "/usr/local/bin/godot",
+            "/snap/bin/godot4",
+            "/snap/bin/godot",
+            "/var/lib/flatpak/exports/bin/org.godotengine.Godot",
+          ];
+    systemHit = await firstAccessible(knownPosix, mode, seen);
   }
+  if (systemHit) return systemHit;
 
-  const knownPosix =
-    platform === "darwin"
-      ? [
-          "/Applications/Godot.app/Contents/MacOS/Godot",
-          path.join(home, "Applications", "Godot.app", "Contents", "MacOS", "Godot"),
-        ]
-      : [
-          "/usr/bin/godot4",
-          "/usr/bin/godot",
-          "/usr/local/bin/godot4",
-          "/usr/local/bin/godot",
-          "/snap/bin/godot4",
-          "/snap/bin/godot",
-          "/var/lib/flatpak/exports/bin/org.godotengine.Godot",
-        ];
-  return firstAccessible(knownPosix, mode, seen);
+  // 阶段 5：Meowa 按需下载的托管模块目录（<dataDir>/modules/godot-engine/<ver>/）
+  if (managedDirs.length > 0) {
+    const managedMatches = (
+      await Promise.all(managedDirs.map((dir) => binariesInFolder(dir, platform)))
+    ).flat();
+    return firstAccessible(managedMatches, mode, seen);
+  }
+  return undefined;
 }
