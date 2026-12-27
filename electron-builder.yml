@@ -1,4 +1,4 @@
-# Meowa Desktop Studio 跨平台安装包构建配置（零原生 C++ sharp 依赖，附带预编译 Win32 宿主、Godot 插件与许可证声明）
+# Meowa Desktop Studio 跨平台精简安装包配置（零内置 Godot、仅保留中英双语 Chromium 语言包、启用 asar + 最小 asarUnpack）
 appId: ai.meowa.studio
 productName: Meowa Studio
 copyright: Copyright © 2026 Meowa AI
@@ -7,46 +7,86 @@ directories:
   output: release-installer
   buildResources: resources
 
+# 仅保留中英双语 Chromium .pak 语言资源，立省约 30MB 冗余多国语言包
+electronLanguages:
+  - zh-CN
+  - en-US
+
 files:
   - dist/**/*
-  - packages/godot-exporters/dist/**/*
+  - "!**/*.map"
+  - "!**/*.d.ts"
+  - "!**/*.d.mts"
+  - "!**/*.d.cts"
+  # 剔除仅终端 TUI 使用的跨平台未签名原生 .node 二进制，保持纯 JS 边界并消除签名/公证阻碍
+  - "!node_modules/@earendil-works/pi-tui/native/**/*"
+  - packages/godot-exporters/dist/**/*.js
   - packages/godot-exporters/package.json
-  - packages/game-sdk/dist/**/*
+  - packages/game-sdk/dist/**/*.js
   - packages/game-sdk/package.json
   - package.json
   - LICENSE
   - NOTICE
 
 extraResources:
-  - from: resources/win32-host
-    to: win32-host
-    filter:
-      - "*.exe"
   - from: resources/godot-addon
     to: godot-addon
   - from: resources/harness
     to: harness
-  - from: resources/godot
-    to: godot
   - from: resources/skills
     to: skills
   - from: resources/templates
     to: templates
+  - from: resources/icon.ico
+    to: icon.ico
+  - from: resources/icon.png
+    to: icon.png
   - from: LICENSE
     to: LICENSE
   - from: NOTICE
     to: NOTICE
 
-# 关闭 asar 虚拟归档以保证 ELECTRON_RUN_AS_NODE=1 子进程、ESM 动态解析、SQLite Worker 线程与 stdio-http-relay 100% 原生磁盘路径可达
-asar: false
+# 启用 asar 合并上万个 node_modules 小文件以加速安装与冷启动；
+# 仅解开需由 node:worker_threads 或外部编程 CLI 独立加载的纯标准库脚本与根 package.json ("type": "module")
+asar: true
+asarUnpack:
+  - package.json
+  - dist/daemon/infra/sqlite-ledger-worker.js
+  - dist/daemon/mcp/stdio-http-relay.js
+
+# 静态自动更新发布清单配置（自动生成 latest.yml 与 .blockmap，供桌面更新检查器与后续热更复用）
+publish:
+  - provider: generic
+    url: https://downloads.meowa.ai/desktop/win/
 
 win:
+  icon: resources/icon.ico
+  artifactName: Meowa-Studio-Setup-${version}-${arch}.${ext}
+  # 预留代码签名配置：在发版环境注入 CSC_LINK + CSC_KEY_PASSWORD（或 WIN_CSC_LINK）即可自动完成 Authenticode 签名
+  extraResources:
+    - from: resources/win32-host
+      to: win32-host
+      filter:
+        - "*.exe"
   target:
     - target: nsis
       arch:
         - x64
 
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Meowa Studio
+  installerIcon: resources/icon.ico
+  uninstallerIcon: resources/icon.ico
+  installerHeaderIcon: resources/icon.ico
+  deleteAppDataOnUninstall: false
+
 mac:
+  icon: resources/icon.png
   category: public.app-category.developer-tools
   target:
     - target: dmg
@@ -55,6 +95,7 @@ mac:
         - x64
 
 linux:
+  icon: resources/icon.png
   category: Development
   target:
     - AppImage

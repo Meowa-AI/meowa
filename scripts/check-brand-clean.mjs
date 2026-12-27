@@ -4,8 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SCAN_DIRS = ["src", "packages", "test"];
-const EXTENSIONS = new Set([".ts", ".tsx", ".cts", ".mts", ".js", ".mjs", ".css", ".html"]);
+const SCAN_DIRS = ["src", "packages", "test", "patches"];
+const EXTENSIONS = new Set([".ts", ".tsx", ".cts", ".mts", ".js", ".mjs", ".css", ".html", ".patch"]);
 
 // 禁止在业务源码中出现的旧品牌标识正则（NOTICE 与架构文档除外）
 const FORBIDDEN_PATTERN = /ohmygame|whitetower/iu;

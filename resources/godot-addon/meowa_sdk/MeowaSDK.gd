@@ -2,7 +2,7 @@ extends Node
 class_name MeowaSDK
 # Godot 4.6 客户端云存档与排行榜 SDK（对接短期玩家票据、ifVersion 乐观锁存档与街机排行榜）
 
-var api_base_url: String = "http://127.0.0.1:43210"
+var api_base_url: String = ""
 var game_id: String = "local_game"
 var player_ticket: String = ""
 
@@ -13,6 +13,8 @@ func configure(p_game_id: String, p_api_base_url: String, p_ticket: String = "")
 
 # 申请单游戏短期游客票据
 func acquire_guest_ticket() -> Dictionary:
+	if api_base_url.is_empty():
+		return {"error": "meowa_sdk_unconfigured", "message": "Call MeowaSDK.configure(game_id, api_base_url) first."}
 	var res := await _request_json(
 		HTTPClient.METHOD_POST,
 		"%s/api/v2/game-auth/guest-ticket" % api_base_url,
@@ -53,6 +55,29 @@ func submit_score(board: String, score: int, player_name: String = "Player") -> 
 		HTTPClient.METHOD_POST,
 		"%s/v1/games/%s/leaderboards/%s/scores" % [api_base_url, game_id.uri_encode(), board.uri_encode()],
 		{"score": score, "playerName": player_name}
+	)
+
+# 拉取指定排行榜前 N 名榜单
+func list_top_scores(board: String, limit: int = 20) -> Dictionary:
+	if api_base_url.is_empty():
+		return {"error": "meowa_sdk_unconfigured"}
+	return await _request_json(
+		HTTPClient.METHOD_GET,
+		"%s/v1/games/%s/leaderboards/%s/scores?limit=%d" % [api_base_url, game_id.uri_encode(), board.uri_encode(), clampi(limit, 1, 100)],
+		null
+	)
+
+# 将游客存档无损合并至已登录玩家账号
+func merge_guest_saves(guest_player_id: String, guest_ticket: String = "") -> Dictionary:
+	if player_ticket.is_empty():
+		return {"error": "missing_player_ticket"}
+	var body := {"guestPlayerId": guest_player_id}
+	if not guest_ticket.is_empty():
+		body["guestTicket"] = guest_ticket
+	return await _request_json(
+		HTTPClient.METHOD_POST,
+		"%s/v1/games/%s/saves/merge-guest" % [api_base_url, game_id.uri_encode()],
+		body
 	)
 
 func _request_json(method: HTTPClient.Method, url: String, payload: Variant) -> Dictionary:

@@ -239,7 +239,7 @@ index 0000000..53fb4cb
 --- /dev/null
 +++ b/dist/utils/provider-failure.js
 @@ -0,0 +1,77 @@
-+// OhMyGame compatibility patch: preserve provider failure diagnostics without
++// Meowa compatibility patch: preserve provider failure diagnostics without
 +// changing errorMessage, which Pi uses for retry and recovery decisions.
 +export function sanitizeDiagnosticUrl(value) {
 +    if (typeof value !== "string") return undefined;
@@ -286,7 +286,7 @@ index 0000000..53fb4cb
 +    const requestId = sanitizeDiagnosticText(field(error, "request_id") ?? field(field(error, "$metadata"), "requestId") ?? headerRequestId, 200);
 +    if (requestId) details.requestId = requestId;
 +    let transport;
-+    try { transport = field(error, "transport") ?? headers?.get?.("x-ohmygame-response-transport"); } catch { /* Optional transport metadata. */ }
++    try { transport = field(error, "transport") ?? headers?.get?.("x-meowa-response-transport"); } catch { /* Optional transport metadata. */ }
 +    if (transport === "websocket" || transport === "sse") details.transport = transport;
 +    // A WebSocket's SSE adapter creates Response(200); this is not an upstream HTTP status.
 +    if (transport === "websocket" && details.status >= 200 && details.status < 300) delete details.status;
@@ -324,7 +324,7 @@ index d1da13a..88781c1 100644
  export function isRetryableAssistantError(message) {
      if (message.stopReason !== "error" || !message.errorMessage)
          return false;
-+    // OhMyGame's WebSocket adapter preserves provider rejections as diagnostics.
++    // Meowa's WebSocket adapter preserves provider rejections as diagnostics.
 +    // Parameter names such as "timeout" must not turn a rejected request into a retry.
 +    if (message.diagnostics?.some((diagnostic) => diagnostic.type === "provider_failure"
 +        && diagnostic.details?.transport === "websocket"

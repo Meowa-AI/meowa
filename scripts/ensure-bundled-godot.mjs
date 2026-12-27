@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// 官方标准版 Godot 4.6 运行时预检与下载校验脚本（零 cargo 编译依赖、强制 SHA-512 哈希校验、完整保留 macOS .app 结构）
+// 官方标准版 Godot 4.6 发行包本地调试/镜像校验工具
+// 注意：Meowa 发行安装包保持精简，绝不内置 Godot；运行时由 ModuleManager 按需下载至 <dataDir>/modules/。
+// 仅在开发者显式执行时用于本地预拉取或核验 SHA-512 摘要。
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -79,7 +81,7 @@ async function main() {
   }
 
   if (checkOnly) {
-    console.log(`[ensure-godot] 当前未内置打包二进制 (${targetBinaryPath})，运行时将按优先级自动探测系统 Godot 4.6。`);
+    console.log(`[ensure-godot] Meowa 默认不内置 Godot (${targetBinaryPath})，运行时将优先复用系统安装，或通过模块管理器按需下载。`);
     return;
   }
 

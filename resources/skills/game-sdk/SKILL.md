@@ -14,7 +14,7 @@ Use this skill when integrating player guest/authenticated session tickets, opti
 
 ## How to Run
 - Run `game_sdk_setup` to install `sdk/meowa-game-sdk.js` (Web) or `addons/meowa_sdk/MeowaSDK.gd` (Godot 4.6).
-- Package verified artifacts with `game_export_package` (`web-zip`, `godot-web`, or `godot-desktop-archive`).
+- Package verified artifacts with `game_export_package` (`web-zip`, `godot-web`, or `godot-desktop`).
 
 ## Quick Reference
 - SDK scaffolding: `game_sdk_setup`
