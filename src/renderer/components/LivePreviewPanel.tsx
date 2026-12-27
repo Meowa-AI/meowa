@@ -2,6 +2,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
+  Download,
   ExternalLink,
   Gamepad2,
   Globe,
@@ -24,6 +25,7 @@ import type {
   GodotPreviewMode,
   GodotPreviewStatus,
 } from "../../shared/godot.js";
+import type { OptionalModuleStatus } from "../../shared/modules-contract.js";
 import type { WebPreviewStatus } from "../../shared/web-preview.js";
 import { resolveGodotStreamWsUrl, studioApi } from "../api.js";
 import { GodotCanvasViewport } from "../godot/GodotCanvasViewport.js";
@@ -57,6 +59,7 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
   );
   const [godotStatus, setGodotStatus] = useState<GodotPreviewStatus | null>(null);
   const [godotDiagnostics, setGodotDiagnostics] = useState<readonly GodotDiagnosticEntry[]>([]);
+  const [godotModule, setGodotModule] = useState<OptionalModuleStatus | null>(null);
   const [webStatus, setWebStatus] = useState<WebPreviewStatus | null>(null);
   const [coopCoep, setCoopCoep] = useState(false);
 
@@ -89,15 +92,19 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
 
   const refreshStatuses = useCallback(async () => {
     try {
-      const [gStatus, gDiag, wStatus, tState] = await Promise.all([
+      const [gStatus, gDiag, wStatus, tState, gMod] = await Promise.all([
         studioApi.getGodotStatus(project.id),
         studioApi.getGodotDiagnostics(project.id, 80),
         studioApi.getWebPreviewStatus(project.id),
         studioApi.getGameTuning(project.id).catch(() => null),
+        studioApi.getOptionalModule("godot-engine").catch(() => null),
       ]);
       setGodotStatus(gStatus);
       setGodotDiagnostics(gDiag.entries);
       setWebStatus(wStatus);
+      if (gMod) {
+        setGodotModule(gMod.module);
+      }
       if (tState) {
         setTuningState(tState);
       }
@@ -105,6 +112,21 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
       // 忽略瞬时轮询波动
     }
   }, [project.id]);
+
+  // 监听 Godot 引擎模块按需下载进度；安装完成时自动刷新预览可用态，无需切去设置页
+  useEffect(() => {
+    return studioApi.subscribeEvents((evt) => {
+      if (evt.type !== "module.updated" || evt.moduleId !== "godot-engine") return;
+      void studioApi
+        .getOptionalModule("godot-engine")
+        .then((res) => setGodotModule(res.module))
+        .catch(() => undefined);
+      if (evt.state === "installed") {
+        setBannerMsg({ kind: "success", text: dict.optionalModules.inlineGodotReadyNotice });
+        void refreshStatuses();
+      }
+    });
+  }, [dict.optionalModules.inlineGodotReadyNotice, refreshStatuses]);
 
   useEffect(() => {
     void refreshStatuses();
@@ -626,11 +648,73 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
         >
         {engineTab === "godot" ? (
           godotStatus && !godotStatus.godotBinaryAvailable ? (
-            <div className="flex h-full flex-col items-center justify-center p-8 text-center text-xs">
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center text-xs">
               <Gamepad2 className="h-8 w-8" style={{ color: "var(--ui-warning)" }} />
-              <p className="mt-3 max-w-md leading-relaxed" style={{ color: "var(--ui-text-secondary)" }}>
+              <p className="max-w-md leading-relaxed" style={{ color: "var(--ui-text-secondary)" }}>
                 {dict.preview.godotMissingBinary}
               </p>
+
+              {godotModule?.state === "installing" ? (
+                <div className="w-full max-w-xs space-y-2">
+                  <div
+                    className="h-1.5 w-full overflow-hidden rounded-full"
+                    style={{ backgroundColor: "var(--ui-bg-elevated)" }}
+                  >
+                    <div
+                      className="h-full transition-all"
+                      style={{
+                        width: `${String(Math.max(4, godotModule.progress))}%`,
+                        backgroundColor: "var(--ui-accent)",
+                      }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span style={{ color: "var(--ui-text-muted)" }}>
+                      {`${dict.optionalModules.stateInstalling} ${String(godotModule.progress)}%`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void studioApi.cancelOptionalModule("godot-engine")}
+                      className="underline"
+                      style={{ color: "var(--ui-text-secondary)" }}
+                    >
+                      {dict.optionalModules.cancelBtn}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBannerMsg(null);
+                    void studioApi
+                      .installOptionalModule("godot-engine")
+                      .then((res) => setGodotModule(res.status))
+                      .catch((err) =>
+                        setBannerMsg({
+                          kind: "error",
+                          text: err instanceof Error ? err.message : String(err),
+                        }),
+                      );
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded px-3.5 py-1.5 font-medium"
+                  style={{
+                    backgroundColor: "var(--ui-accent)",
+                    color: "var(--ui-accent-fg)",
+                  }}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>
+                    {`${dict.optionalModules.installBtn} Godot 4.6 (~${Math.round((godotModule?.approxSizeBytes ?? 75 * 1024 * 1024) / (1024 * 1024))} MB)`}
+                  </span>
+                </button>
+              )}
+
+              {godotModule?.error ? (
+                <p className="max-w-md text-[11px]" style={{ color: "var(--ui-danger)" }}>
+                  {godotModule.error}
+                </p>
+              ) : null}
             </div>
           ) : godotStatus?.lifecycleState === "embedded-hwnd" &&
             nativeBridge &&

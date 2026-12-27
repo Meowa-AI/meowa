@@ -1,6 +1,6 @@
 // 统一设置中心弹窗：涵盖四大本地 BYOS 编程 Agent、BYOK 模型网关以及外部标准 MCP 连接配置
 import React, { useEffect, useState } from "react";
-import { Cloud, Cpu, Gamepad2, Globe, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { Cloud, Cpu, Download, Gamepad2, Globe, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import type {
   AgentRuntimeStatus,
   ExternalMcpServerStatus,
@@ -12,6 +12,7 @@ import type {
   SaveCustomProviderRequest,
 } from "../../shared/contracts.js";
 import type { GodotEngineSettingsStatus } from "../../shared/godot.js";
+import type { OptionalModuleStatus } from "../../shared/modules-contract.js";
 import type {
   NetworkConnectionTest,
   NetworkProxyMode,
@@ -63,9 +64,10 @@ export function ProviderSettingsModal(
   const [mcpCmdOrUrl, setMcpCmdOrUrl] = useState("");
   const [mcpArgs, setMcpArgs] = useState("");
 
-  // Godot 引擎路径状态
+  // Godot 引擎路径与按需模块状态
   const [godotSettings, setGodotSettings] = useState<GodotEngineSettingsStatus | null>(null);
   const [godotPathInput, setGodotPathInput] = useState("");
+  const [optionalModules, setOptionalModules] = useState<readonly OptionalModuleStatus[]>([]);
 
   // 全局网络与系统代理状态
   const [networkState, setNetworkState] = useState<NetworkSettingsState | null>(null);
@@ -93,8 +95,9 @@ export function ProviderSettingsModal(
       studioApi.getGodotEngineSettings(),
       studioApi.getCloudAccount(false),
       studioApi.getNetworkSettings(),
+      studioApi.listOptionalModules(),
     ])
-      .then(([rtRes, mcpRes, gRes, cRes, netRes]) => {
+      .then(([rtRes, mcpRes, gRes, cRes, netRes, modRes]) => {
         setRuntimes(rtRes.runtimes);
         const drafts: Record<string, string> = {};
         for (const r of rtRes.runtimes) {
@@ -104,6 +107,7 @@ export function ProviderSettingsModal(
         setMcpServers(mcpRes.servers);
         setGodotSettings(gRes);
         setGodotPathInput(gRes.configuredPath ?? "");
+        setOptionalModules(modRes.modules);
         setCloudStatus(cRes);
         setCloudBaseUrlInput(cRes.cloudBaseUrl);
         setNetworkState(netRes);
@@ -114,6 +118,24 @@ export function ProviderSettingsModal(
         setNetNotice(null);
       })
       .catch(() => undefined);
+  }, [open]);
+
+  // 订阅模块按需下载进度 SSE 事件，下载完成时自动同步刷新 Godot 探测路径
+  useEffect(() => {
+    if (!open) return undefined;
+    return studioApi.subscribeEvents((evt) => {
+      if (evt.type !== "module.updated") return;
+      void studioApi
+        .listOptionalModules()
+        .then((res) => setOptionalModules(res.modules))
+        .catch(() => undefined);
+      if (evt.state === "installed" || evt.state === "not-installed" || evt.state === "external") {
+        void studioApi
+          .getGodotEngineSettings()
+          .then((gRes) => setGodotSettings(gRes))
+          .catch(() => undefined);
+      }
+    });
   }, [open]);
 
   // 轮询正在进行的内置模型服务商 OAuth 授权状态（如 Sign in with ChatGPT / Codex / Copilot）
@@ -1301,6 +1323,212 @@ export function ProviderSettingsModal(
                       {dict.providers.godotClearOverrideBtn}
                     </button>
                   ) : null}
+                </div>
+              </div>
+
+              {/* 按需可选引擎与导出模板模块管理卡片 */}
+              <div
+                className="space-y-3 rounded-md border p-4 text-xs"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-border)",
+                }}
+              >
+                <div>
+                  <div className="font-semibold">{dict.optionalModules.sectionTitle}</div>
+                  <p className="mt-1 leading-relaxed" style={{ color: "var(--ui-text-muted)" }}>
+                    {dict.optionalModules.sectionSubtitle}
+                  </p>
+                </div>
+
+                <div className="space-y-2.5">
+                  {optionalModules.map((mod) => {
+                    const titleText = locale === "zh-CN" ? mod.title["zh-CN"] : mod.title.en;
+                    const descText =
+                      locale === "zh-CN" ? mod.description["zh-CN"] : mod.description.en;
+                    const formatMb = (bytes: number) =>
+                      `${(bytes / (1024 * 1024)).toFixed(bytes >= 100 * 1024 * 1024 ? 0 : 1)} MB`;
+                    const badgeLabel =
+                      mod.state === "installed"
+                        ? dict.optionalModules.stateInstalled
+                        : mod.state === "external"
+                          ? dict.optionalModules.stateExternal
+                          : mod.state === "installing"
+                            ? `${dict.optionalModules.stateInstalling} ${String(mod.progress)}%`
+                            : mod.state === "error"
+                              ? dict.optionalModules.stateError
+                              : dict.optionalModules.stateNotInstalled;
+                    const phaseLabel =
+                      mod.phase === "fetching-meta"
+                        ? dict.optionalModules.phaseFetchingMeta
+                        : mod.phase === "verifying"
+                          ? dict.optionalModules.phaseVerifying
+                          : mod.phase === "extracting"
+                            ? dict.optionalModules.phaseExtracting
+                            : dict.optionalModules.phaseDownloading;
+
+                    return (
+                      <div
+                        key={mod.id}
+                        className="space-y-2 rounded border p-3"
+                        style={{
+                          backgroundColor: "var(--ui-bg-surface)",
+                          borderColor: "var(--ui-border)",
+                        }}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold">{titleText}</span>
+                              <span
+                                className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+                                style={{
+                                  backgroundColor: "var(--ui-bg-elevated)",
+                                  color: "var(--ui-text-muted)",
+                                }}
+                              >
+                                {mod.version}
+                              </span>
+                              <span
+                                className="rounded px-1.5 py-0.5 text-[11px]"
+                                style={{
+                                  backgroundColor: "var(--ui-bg-elevated)",
+                                  color:
+                                    mod.state === "installed" || mod.state === "external"
+                                      ? "var(--ui-success)"
+                                      : mod.state === "error"
+                                        ? "var(--ui-danger)"
+                                        : "var(--ui-text-secondary)",
+                                }}
+                              >
+                                {badgeLabel}
+                              </span>
+                            </div>
+                            <p style={{ color: "var(--ui-text-secondary)" }}>{descText}</p>
+                            <div
+                              className="text-[11px]"
+                              style={{ color: "var(--ui-text-muted)" }}
+                            >
+                              {mod.installedBytes !== null
+                                ? `${dict.optionalModules.installedSizePrefix}${formatMb(mod.installedBytes)}`
+                                : `${dict.optionalModules.approxSizePrefix}${formatMb(mod.approxSizeBytes)}`}
+                              {mod.entryPath ? ` · ${mod.entryPath}` : ""}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {mod.state === "installing" ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void studioApi.cancelOptionalModule(mod.id);
+                                }}
+                                className="rounded border px-2.5 py-1 text-xs"
+                                style={{
+                                  borderColor: "var(--ui-border-strong)",
+                                  color: "var(--ui-text-primary)",
+                                }}
+                              >
+                                {dict.optionalModules.cancelBtn}
+                              </button>
+                            ) : mod.state === "installed" ? (
+                              <button
+                                type="button"
+                                disabled={busyId === mod.id}
+                                onClick={() => {
+                                  setBusyId(mod.id);
+                                  setErrorMsg(null);
+                                  void studioApi
+                                    .uninstallOptionalModule(mod.id)
+                                    .then(async () => {
+                                      const [mods, gRes] = await Promise.all([
+                                        studioApi.listOptionalModules(),
+                                        studioApi.getGodotEngineSettings(),
+                                      ]);
+                                      setOptionalModules(mods.modules);
+                                      setGodotSettings(gRes);
+                                    })
+                                    .catch((err) =>
+                                      setErrorMsg(err instanceof Error ? err.message : String(err)),
+                                    )
+                                    .finally(() => setBusyId(null));
+                                }}
+                                className="inline-flex items-center gap-1 rounded border px-2.5 py-1 text-xs"
+                                style={{
+                                  borderColor: "var(--ui-border-strong)",
+                                  color: "var(--ui-danger)",
+                                }}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>{dict.optionalModules.uninstallBtn}</span>
+                              </button>
+                            ) : mod.state !== "external" ? (
+                              <button
+                                type="button"
+                                disabled={busyId === mod.id}
+                                onClick={() => {
+                                  setBusyId(mod.id);
+                                  setErrorMsg(null);
+                                  void studioApi
+                                    .installOptionalModule(mod.id)
+                                    .then((res) => {
+                                      setOptionalModules((prev) =>
+                                        prev.map((m) => (m.id === mod.id ? res.status : m)),
+                                      );
+                                    })
+                                    .catch((err) =>
+                                      setErrorMsg(err instanceof Error ? err.message : String(err)),
+                                    )
+                                    .finally(() => setBusyId(null));
+                                }}
+                                className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium"
+                                style={{
+                                  backgroundColor: "var(--ui-accent)",
+                                  color: "var(--ui-accent-fg)",
+                                }}
+                              >
+                                <Download className="h-3 w-3" />
+                                <span>
+                                  {mod.state === "error"
+                                    ? dict.optionalModules.retryBtn
+                                    : dict.optionalModules.installBtn}
+                                </span>
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {mod.state === "installing" ? (
+                          <div className="space-y-1">
+                            <div
+                              className="h-1.5 w-full overflow-hidden rounded-full"
+                              style={{ backgroundColor: "var(--ui-bg-elevated)" }}
+                            >
+                              <div
+                                className="h-full transition-all"
+                                style={{
+                                  width: `${String(Math.max(4, mod.progress))}%`,
+                                  backgroundColor: "var(--ui-accent)",
+                                }}
+                              />
+                            </div>
+                            <div
+                              className="text-[11px]"
+                              style={{ color: "var(--ui-text-muted)" }}
+                            >
+                              {phaseLabel}
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {mod.error ? (
+                          <div className="text-[11px]" style={{ color: "var(--ui-danger)" }}>
+                            {mod.error}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>

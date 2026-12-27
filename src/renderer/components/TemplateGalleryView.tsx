@@ -19,9 +19,18 @@ export function TemplateGalleryView(props: TemplateGalleryViewProps): React.Reac
   const [engineFilter, setEngineFilter] = useState<"all" | "godot" | "web">("all");
   const [customName, setCustomName] = useState("");
   const [creatingId, setCreatingId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    void studioApi.listTemplates().then((res) => setTemplates(res.templates));
+    void studioApi
+      .listTemplates()
+      .then((res) => {
+        setTemplates(res.templates);
+        setErrorMsg(null);
+      })
+      .catch((err) => {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      });
   }, []);
 
   const filtered = templates.filter((t) =>
@@ -30,11 +39,14 @@ export function TemplateGalleryView(props: TemplateGalleryViewProps): React.Reac
 
   const handleInstantiate = async (tpl: StarterTemplateDescriptor) => {
     setCreatingId(tpl.id);
+    setErrorMsg(null);
     try {
       const res = await studioApi.createProjectFromTemplate(tpl.id, {
         projectName: customName.trim() || tpl.title[locale],
       });
       props.onCreatedProject(res.project, res.initialConversation);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setCreatingId(null);
     }
@@ -90,6 +102,15 @@ export function TemplateGalleryView(props: TemplateGalleryViewProps): React.Reac
           }}
         />
       </div>
+
+      {errorMsg ? (
+        <div
+          className="rounded-lg border px-3.5 py-2.5 text-xs"
+          style={{ borderColor: "var(--ui-danger)", color: "var(--ui-danger)" }}
+        >
+          {errorMsg}
+        </div>
+      ) : null}
 
       {/* 模板卡片网格 */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">

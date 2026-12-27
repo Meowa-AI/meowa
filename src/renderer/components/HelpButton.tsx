@@ -1,7 +1,11 @@
 // 首页右下角「？」帮助浮动按钮：问题反馈 / 使用教程 / 快捷键 / 更新日志 / 社群 / 关于 + 版本号
 import React, { useRef, useState } from "react";
-import { BookOpen, FileClock, Info, Keyboard, MessageSquare, Users, X } from "lucide-react";
-import { MEOWA_HELP_LINKS, MEOWA_WEBSITE_URL } from "../../shared/brand.js";
+import { BookOpen, FileText, Info, Keyboard, MessageSquare, ShieldCheck, Users, X } from "lucide-react";
+import {
+  MEOWA_HELP_LINKS,
+  MEOWA_WEBSITE_URL,
+  resolveCommunitySupportUrl,
+} from "../../shared/brand.js";
 import { useStudioPreferences } from "../i18n.js";
 import { PopoverMenu, PopoverMenuItem, PopoverMenuSeparator } from "./PopoverMenu.js";
 
@@ -15,11 +19,12 @@ export function openExternalLink(url: string): void {
 }
 
 export function HelpButton(): React.ReactElement {
-  const { dict } = useStudioPreferences();
+  const { dict, locale } = useStudioPreferences();
   const [open, setOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const iconCls = "h-[15px] w-[15px]";
+  const supportUrl = resolveCommunitySupportUrl(locale);
 
   const go = (fn: () => void) => () => {
     setOpen(false);
@@ -52,7 +57,7 @@ export function HelpButton(): React.ReactElement {
             <PopoverMenuItem
               icon={<MessageSquare className={iconCls} strokeWidth={1.7} />}
               label={dict.help.feedback}
-              onClick={go(() => openExternalLink(MEOWA_HELP_LINKS.feedback))}
+              onClick={go(() => openExternalLink(supportUrl))}
             />
             <PopoverMenuItem
               icon={<BookOpen className={iconCls} strokeWidth={1.7} />}
@@ -64,16 +69,21 @@ export function HelpButton(): React.ReactElement {
               label={dict.help.shortcuts}
               onClick={go(() => setShortcutsOpen(true))}
             />
-            <PopoverMenuItem
-              icon={<FileClock className={iconCls} strokeWidth={1.7} />}
-              label={dict.help.changelog}
-              onClick={go(() => openExternalLink(MEOWA_HELP_LINKS.changelog))}
-            />
             <PopoverMenuSeparator />
             <PopoverMenuItem
               icon={<Users className={iconCls} strokeWidth={1.7} />}
               label={dict.help.community}
-              onClick={go(() => openExternalLink(MEOWA_HELP_LINKS.community))}
+              onClick={go(() => openExternalLink(supportUrl))}
+            />
+            <PopoverMenuItem
+              icon={<ShieldCheck className={iconCls} strokeWidth={1.7} />}
+              label={dict.help.privacy}
+              onClick={go(() => openExternalLink(MEOWA_HELP_LINKS.privacy))}
+            />
+            <PopoverMenuItem
+              icon={<FileText className={iconCls} strokeWidth={1.7} />}
+              label={dict.help.terms}
+              onClick={go(() => openExternalLink(MEOWA_HELP_LINKS.terms))}
             />
             <PopoverMenuItem
               icon={<Info className={iconCls} strokeWidth={1.7} />}

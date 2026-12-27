@@ -1,21 +1,19 @@
 // Meowa Studio 主工作台界面（自绘多项目标签栏 + 全局导航 + 项目内三栏分屏与 [⛶ 一键铺满 85%] + 流式对话与安全 Undo）
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   ChevronRight,
   ClipboardList,
-  Compass,
   FolderOpen,
-  Gamepad2,
   Images,
   LayoutDashboard,
-  Store,
+  Package,
   ShieldAlert,
   Square,
-  UploadCloud,
 } from "lucide-react";
 import {
   isProjectTrustedToRun,
+  resolveProjectCloudId,
   type AgentModelRef,
   type AgentModelSummary,
   type ConversationDetail,
@@ -27,30 +25,52 @@ import {
   type UiThemeMode,
   type UndoDirtyHazard,
 } from "../shared/contracts.js";
-import { MEOWA_COMMUNITY_CHANNELS, MEOWA_HELP_LINKS, MEOWA_WEB_PAGES } from "../shared/brand.js";
+import type { CloudCanvasProjectSummary } from "../shared/cloud-v2-contract.js";
+import {
+  MEOWA_COMMUNITY_CHANNELS,
+  MEOWA_WEB_PAGES,
+  resolveCommunitySupportUrl,
+} from "../shared/brand.js";
 import { studioApi } from "./api.js";
 import { AppTitleBar } from "./components/AppTitleBar.js";
+import { AssetLibraryView } from "./components/AssetLibraryView.js";
 import { HelpButton, openExternalLink } from "./components/HelpButton.js";
 import { HomeView } from "./components/HomeView.js";
 import { NewProjectDialog } from "./components/NewProjectDialog.js";
+import {
+  ProjectDeleteModal,
+  type ProjectDeleteTarget,
+} from "./components/ProjectDeleteModal.js";
 import { canSignInWithMeowaAccount, signInWithMeowaAccount } from "./meowa-account.js";
-import { GameDesignerView } from "./components/GameDesignerView.js";
-import { CommunityShowcaseView } from "./components/CommunityShowcaseView.js";
-import { ExportPublishModal } from "./components/ExportPublishModal.js";
-import { ProviderSettingsModal } from "./components/ProviderSettingsModal.js";
-import { TemplateGalleryView } from "./components/TemplateGalleryView.js";
+import type {
+  WorkbenchFocusRequest,
+  WorkbenchPageTab,
+  WorkbenchTabId,
+} from "./components/WorkbenchPanel.js";
+import { ChatTimeline } from "./components/ChatTimeline.js";
 import { TrustGateModal } from "./components/TrustGateModal.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
-import { ChatTimeline } from "./components/ChatTimeline.js";
-import {
-  WorkbenchPanel,
-  type WorkbenchFocusRequest,
-  type WorkbenchPageTab,
-  type WorkbenchTabId,
-} from "./components/WorkbenchPanel.js";
+
+// 非首屏重型工作台与设置面板按需懒加载，显著减小首屏 JS 体积并加快冷启动首帧渲染
+const GameDesignerView = lazy(() =>
+  import("./components/GameDesignerView.js").then((m) => ({ default: m.GameDesignerView })),
+);
+const ExportPublishModal = lazy(() =>
+  import("./components/ExportPublishModal.js").then((m) => ({ default: m.ExportPublishModal })),
+);
+const ProviderSettingsModal = lazy(() =>
+  import("./components/ProviderSettingsModal.js").then((m) => ({
+    default: m.ProviderSettingsModal,
+  })),
+);
+const TemplateGalleryView = lazy(() =>
+  import("./components/TemplateGalleryView.js").then((m) => ({ default: m.TemplateGalleryView })),
+);
+const WorkbenchPanel = lazy(() =>
+  import("./components/WorkbenchPanel.js").then((m) => ({ default: m.WorkbenchPanel })),
+);
 import { ProjectRail, type ProjectRailItemId } from "./components/ProjectRail.js";
 import { ProjectConversationList } from "./components/ProjectConversationList.js";
-import { ComingSoonPage } from "./components/ComingSoonPage.js";
 import { useStudioPreferences } from "./i18n.js";
 
 export function StudioApp(): React.ReactElement {
@@ -90,6 +110,16 @@ export function StudioApp(): React.ReactElement {
   const [accountSigningIn, setAccountSigningIn] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   const [trustModalOpen, setTrustModalOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ProjectDeleteTarget | null>(null);
+  // 本地守护进程运行健康状态（崩溃或断开时显示一键重启恢复横幅，并在重启就绪后重建 SSE 连接）
+  const [daemonDownError, setDaemonDownError] = useState<string | null>(null);
+  const [restartingDaemon, setRestartingDaemon] = useState(false);
+  const [runtimeGeneration, setRuntimeGeneration] = useState(0);
+  // 主进程推送的新版本更新提示
+  const [updateNotice, setUpdateNotice] = useState<{
+    readonly latestVersion: string;
+    readonly downloadUrl: string;
+  } | null>(null);
 
   // 解析是否处于独立副屏弹出窗口模式 (?popoutProject=<id>&tab=<tab>)
   const popoutParams = useRef<{ projectId: string | null; tab: WorkbenchTabId }>({
@@ -108,6 +138,8 @@ export function StudioApp(): React.ReactElement {
   const [selectedModelKey, setSelectedModelKey] = useState<string>("");
 
   const [projects, setProjects] = useState<readonly ProjectState[]>([]);
+  const [cloudProjects, setCloudProjects] = useState<readonly CloudCanvasProjectSummary[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
   const [activeProject, setActiveProject] = useState<ProjectState | null>(null);
   const [importPanelOpen, setImportPanelOpen] = useState(false);
   const [importWorkspacePath, setImportWorkspacePath] = useState("");
@@ -208,15 +240,105 @@ export function StudioApp(): React.ReactElement {
     }
   }, []);
 
-  useEffect(() => {
-    void refreshCatalog();
-    void refreshProjects();
-  }, [refreshCatalog, refreshProjects]);
+  const refreshCloudProjects = useCallback(async (force = false) => {
+    setCloudLoading(true);
+    try {
+      const res = await studioApi.listCloudProjects(force);
+      setCloudProjects(res.projects);
+    } catch {
+      setCloudProjects([]);
+    } finally {
+      setCloudLoading(false);
+    }
+  }, []);
 
-  // 订阅守护进程实时 SSE 事件流（流式文本增量、回合终态与工作区文件变更）
+  useEffect(() => {
+    void refreshCatalog().catch(() => undefined);
+    void refreshProjects().catch(() => undefined);
+  }, [refreshCatalog, refreshProjects, runtimeGeneration]);
+
+  // 监听 Electron 主进程推送的本地守护进程健康状态变化，发生意外退出时提示一键重启恢复
+  useEffect(() => {
+    const desktop = typeof window !== "undefined" ? window.meowaDesktop : undefined;
+    if (!desktop?.onRuntimeStateChanged) return undefined;
+    return desktop.onRuntimeStateChanged((state) => {
+      if (state.status === "crashed" || state.status === "stopped") {
+        setDaemonDownError(state.error ?? dict.help.daemonDisconnected);
+        setRestartingDaemon(false);
+      } else if (state.status === "starting") {
+        setRestartingDaemon(true);
+      } else if (state.status === "ready") {
+        setDaemonDownError(null);
+        setRestartingDaemon(false);
+        setRuntimeGeneration((g) => g + 1);
+      }
+    });
+  }, [dict.help.daemonDisconnected]);
+
+  // 监听主进程推送的新版本更新提示（来自 latest.yml）
+  useEffect(() => {
+    const desktop = typeof window !== "undefined" ? window.meowaDesktop : undefined;
+    if (!desktop?.onUpdateAvailable) return undefined;
+    return desktop.onUpdateAvailable((notice) => {
+      setUpdateNotice({
+        latestVersion: notice.latestVersion,
+        downloadUrl: notice.downloadUrl,
+      });
+    });
+  }, []);
+
+  const handleRestartDaemon = async () => {
+    const desktop = typeof window !== "undefined" ? window.meowaDesktop : undefined;
+    if (!desktop?.restartRuntime || restartingDaemon) return;
+    setRestartingDaemon(true);
+    try {
+      const next = await desktop.restartRuntime();
+      if (next.status === "ready") {
+        setDaemonDownError(null);
+        setRuntimeGeneration((g) => g + 1);
+      }
+    } catch (err) {
+      setDaemonDownError(err instanceof Error ? err.message : dict.help.daemonDisconnected);
+    } finally {
+      setRestartingDaemon(false);
+    }
+  };
+
+  useEffect(() => {
+    if (accountName) {
+      void refreshCloudProjects(false);
+    } else {
+      setCloudProjects([]);
+    }
+  }, [accountName, refreshCloudProjects]);
+
+  // 订阅守护进程实时 SSE 事件流（流式文本增量、回合终态、工作区文件变更、云账号登录态与后台云同步进度）
   useEffect(() => {
     return studioApi.subscribeEvents((evt) => {
       const current = activeConvRef.current;
+      if (evt.type === "cloud.account.updated") {
+        setAccountName(evt.connected ? (evt.email?.split("@")[0] || "Meowa") : null);
+        return;
+      }
+      if (evt.type === "cloud.sync.updated") {
+        if (current && evt.localProjectId === current.projectId && evt.state === "synced") {
+          setWorkspaceRevision((r) => r + 1);
+        }
+        if (
+          evt.state === "unavailable" ||
+          evt.state === "paused" ||
+          evt.state === "read-only"
+        ) {
+          void refreshProjects().then(() => {
+            void studioApi.listProjects().then((res) => {
+              setActiveProject((cur) =>
+                cur ? (res.projects.find((p) => p.id === cur.id) ?? cur) : null,
+              );
+            });
+          });
+        }
+        return;
+      }
       if (evt.type === "workspace.changed") {
         if (current && evt.projectId === current.projectId) {
           setWorkspaceRevision((r) => r + 1);
@@ -263,7 +385,7 @@ export function StudioApp(): React.ReactElement {
         }
       }
     });
-  }, []);
+  }, [runtimeGeneration]);
 
   // 打开（或切换到）项目标签：标签不存在则追加；切换到不同项目时重新加载其对话
   const activeProjectIdRef = useRef<string | null>(null);
@@ -277,9 +399,21 @@ export function StudioApp(): React.ReactElement {
     setActiveConversation(null);
     setConversations([]);
     setChatError(null);
-    const listRes = await studioApi.listConversations(project.id);
+    const [listRes, routeHint] = await Promise.all([
+      studioApi.listConversations(project.id),
+      studioApi.getProjectOpenRouteHint(project.id).catch(() => null),
+    ]);
     // 加载期间用户已切到别的项目：丢弃过期结果
     if (activeProjectIdRef.current !== project.id) return;
+    if (routeHint) {
+      if (routeHint.recommendedView === "planner") {
+        setPlannerOpen(project.id, true);
+      } else if (routeHint.recommendedView === "canvas" && !routeHint.hasEngineFiles) {
+        setPlannerOpen(project.id, false);
+        setWorkbenchMaximized(true);
+        setWorkbenchFocus((prev) => ({ tab: "canvas", nonce: (prev?.nonce ?? 0) + 1 }));
+      }
+    }
     setConversations(listRes.conversations);
     if (listRes.conversations[0]) {
       const detail = await studioApi.getConversation(project.id, listRes.conversations[0].id);
@@ -335,6 +469,25 @@ export function StudioApp(): React.ReactElement {
     },
     [openTabIds, activeTabId, activeProject, projects, openProjectWorkspace],
   );
+
+  // 新建项目向导 →「空白 Godot / Web 工程」：直接创建对应引擎的本地空白工程并打开工作台
+  const handleCreateBlankProject = async (engineKind: "godot" | "web") => {
+    if (creatingProject) return;
+    setCreatingProject(true);
+    setHomeError(null);
+    try {
+      const res = await studioApi.createProject({ engineKind });
+      openCreatedProject(res.project, res.initialConversation);
+      setNewProjectDialogOpen(false);
+    } catch (err) {
+      setNewProjectDialogOpen(false);
+      setActiveTabId(null);
+      setNavSection("home");
+      setHomeError(err instanceof Error ? err.message : dict.homeView.createFailed);
+    } finally {
+      setCreatingProject(false);
+    }
+  };
 
   // 新建项目向导 →「立项」：新建空白项目并直接进入策划 Agent 立项视图
   const handleStartPlanning = async () => {
@@ -555,12 +708,15 @@ export function StudioApp(): React.ReactElement {
     }
   }, [railExpanded]);
 
-  // 读取云端账号展示名（设置弹窗关闭后刷新一次，以便登录 / 退出后同步）
+  // 读取云端账号展示名与积分余额（首次冷启动主动刷新一次远端余额与有效性，避免余额长期显示 --）
+  const didInitialCloudRefreshRef = useRef(false);
   useEffect(() => {
     if (providersOpen) return;
     let cancelled = false;
+    const shouldRefreshRemote = !didInitialCloudRefreshRef.current;
+    didInitialCloudRefreshRef.current = true;
     studioApi
-      .getCloudAccount(false)
+      .getCloudAccount(shouldRefreshRemote)
       .then((status) => {
         if (cancelled) return;
         // 已连接但无邮箱（手动绑定 API Key）时以品牌名占位，仍视为已登录
@@ -572,9 +728,90 @@ export function StudioApp(): React.ReactElement {
     return () => {
       cancelled = true;
     };
-  }, [providersOpen]);
+  }, [providersOpen, runtimeGeneration]);
 
-  // 账号按钮：未登录时弹出 Meowa 网页账号登录窗口；已登录（或非桌面宿主）时打开设置
+  // 直接在客户端以三优先级智能打开路由打开某个网页版云项目（纯策划项目直达策划立项零云画布写入副作用；画布项目直达无限画布；或以此画布立项建 Godot 游戏）
+  const handleOpenCloudCanvasProject = async (
+    cloudProjectId: string,
+    mode: "canvas-direct" | "godot-game" = "canvas-direct",
+  ) => {
+    if (creatingProject) return;
+    setCreatingProject(true);
+    setHomeError(null);
+    try {
+      if (mode === "godot-game") {
+        const created = await studioApi.createProject({
+          engineKind: "godot",
+        });
+        await studioApi.importCloudCanvasProject(created.project.id, cloudProjectId);
+        openCreatedProject(created.project, created.initialConversation);
+        setPlannerOpen(created.project.id, false);
+        setWorkbenchMaximized(false);
+        focusWorkbenchTab("canvas");
+        setWorkspaceRevision((r) => r + 1);
+      } else {
+        const opened = await studioApi.openCloudProjectWorkspace(cloudProjectId, {
+          engineKind: "hybrid",
+        });
+        const routeHint = await studioApi
+          .getProjectOpenRouteHint(opened.project.id)
+          .catch(() => null);
+        openCreatedProject(opened.project, opened.initialConversation);
+        if (routeHint?.recommendedView === "planner") {
+          setPlannerOpen(opened.project.id, true);
+        } else {
+          setPlannerOpen(opened.project.id, false);
+          setWorkbenchMaximized(routeHint ? !routeHint.hasEngineFiles : true);
+          focusWorkbenchTab("canvas");
+        }
+      }
+    } catch (err) {
+      setHomeError(err instanceof Error ? err.message : dict.homeView.createFailed);
+    } finally {
+      setCreatingProject(false);
+    }
+  };
+
+  // 项目卡片置顶、重命名与删除治理回调
+  const handleTogglePinProject = async (proj: ProjectState) => {
+    const res = await studioApi.updateProjectMeta(proj.id, {
+      pinnedAt: proj.pinnedAt ? null : Date.now(),
+    });
+    if (activeProject?.id === proj.id) setActiveProject(res.project);
+    await refreshProjects();
+    if (accountName) void refreshCloudProjects(false);
+  };
+
+  const handleTogglePinCloudProject = async (cp: CloudCanvasProjectSummary) => {
+    await studioApi.updateUnopenedCloudProject(cp.id, {
+      pinnedAt: cp.pinnedAt ? null : Date.now(),
+    });
+    await refreshCloudProjects(true);
+  };
+
+  const handleRenameProject = async (
+    proj: ProjectState,
+    nextName: string,
+    forceTitleOverwrite?: boolean,
+  ) => {
+    const res = await studioApi.updateProjectMeta(proj.id, {
+      name: nextName,
+      ...(forceTitleOverwrite ? { forceTitleOverwrite: true } : {}),
+    });
+    if (activeProject?.id === proj.id) setActiveProject(res.project);
+    await refreshProjects();
+    if (accountName) void refreshCloudProjects(false);
+  };
+
+  const handleRenameCloudProject = async (
+    cp: CloudCanvasProjectSummary,
+    nextTitle: string,
+  ) => {
+    await studioApi.updateUnopenedCloudProject(cp.id, { title: nextTitle });
+    await refreshCloudProjects(true);
+  };
+
+  // 账号按钮：未登录时发起 Meowa 账号登录（优先系统浏览器 PKCE S256）；已登录时打开设置
   const handleAccountClick = () => {
     if (accountName || !canSignInWithMeowaAccount()) {
       setProvidersOpen(true);
@@ -629,13 +866,8 @@ export function StudioApp(): React.ReactElement {
         case "templates":
           setNavSection("templates");
           return;
-        case "gamePlaza":
-          setNavSection("community");
-          return;
         case "assetLibrary":
-        case "materialMarket":
-        case "featureGuide":
-          setNavSection(item);
+          setNavSection("assetLibrary");
           return;
         case "canvas":
         case "skills":
@@ -660,13 +892,22 @@ export function StudioApp(): React.ReactElement {
     switch (item) {
       case "project":
         setPlannerOpen(activeProject.id, false);
+        void studioApi
+          .updateProjectMeta(activeProject.id, { preferredView: "workbench" })
+          .catch(() => undefined);
         return;
       case "designer":
         setPlannerOpen(activeProject.id, true);
+        void studioApi
+          .updateProjectMeta(activeProject.id, { preferredView: "planner" })
+          .catch(() => undefined);
         return;
       case "canvas":
         setPlannerOpen(activeProject.id, false);
         focusWorkbenchTab("canvas");
+        void studioApi
+          .updateProjectMeta(activeProject.id, { preferredView: "canvas" })
+          .catch(() => undefined);
         return;
       case "skills":
         // Skill 管理位于工作台「研发管线」页签
@@ -674,9 +915,6 @@ export function StudioApp(): React.ReactElement {
         focusWorkbenchTab("harness");
         return;
       case "assetLibrary":
-      case "materialMarket":
-      case "featureGuide":
-      case "gamePlaza":
       case "templates":
         setPlannerOpen(activeProject.id, false);
         openPageTab(item);
@@ -691,15 +929,11 @@ export function StudioApp(): React.ReactElement {
     home: null,
     projects: "project",
     templates: "templates",
-    community: "gamePlaza",
     assetLibrary: "assetLibrary",
-    materialMarket: "materialMarket",
-    featureGuide: "featureGuide",
   };
 
-  // 页面 Tab 的标题、图标与内容
+  // 页面 Tab 的标题、图标与内容（Beta 版仅保留真实可用的模板库与资产库）
   const pageTabIconCls = "h-3.5 w-3.5";
-  const comingSoonIconCls = "h-6 w-6";
   const workbenchPageTabs: WorkbenchPageTab[] = openPageTabs.map((id) => {
     const label = dict.projectRail[id];
     switch (id) {
@@ -714,53 +948,23 @@ export function StudioApp(): React.ReactElement {
             </div>
           ),
         };
-      case "gamePlaza":
-        return {
-          id,
-          label,
-          icon: <Gamepad2 className={pageTabIconCls} strokeWidth={1.5} />,
-          content: (
-            <div className="p-6">
-              <CommunityShowcaseView onRemixedProject={openCreatedProject} />
-            </div>
-          ),
-        };
       case "assetLibrary":
         return {
           id,
           label,
           icon: <Images className={pageTabIconCls} strokeWidth={1.5} />,
           content: (
-            <ComingSoonPage
-              icon={<Images className={comingSoonIconCls} strokeWidth={1.5} />}
-              title={label}
-              description={dict.projectRail.assetLibraryDesc}
-            />
-          ),
-        };
-      case "materialMarket":
-        return {
-          id,
-          label,
-          icon: <Store className={pageTabIconCls} strokeWidth={1.5} />,
-          content: (
-            <ComingSoonPage
-              icon={<Store className={comingSoonIconCls} strokeWidth={1.5} />}
-              title={label}
-              description={dict.projectRail.materialMarketDesc}
-            />
-          ),
-        };
-      case "featureGuide":
-        return {
-          id,
-          label,
-          icon: <Compass className={pageTabIconCls} strokeWidth={1.5} />,
-          content: (
-            <ComingSoonPage
-              icon={<Compass className={comingSoonIconCls} strokeWidth={1.5} />}
-              title={label}
-              description={dict.projectRail.featureGuideDesc}
+            <AssetLibraryView
+              connected={Boolean(accountName)}
+              signingIn={accountSigningIn}
+              onRequestSignIn={handleAccountClick}
+              activeProject={activeProject}
+              workspaceRevision={workspaceRevision}
+              onProjectWorkspaceMutated={() => setWorkspaceRevision((r) => r + 1)}
+              onRequestTrustProject={() => setTrustModalOpen(true)}
+              onInsertChatMention={(token) =>
+                setPromptInput((prev) => (prev ? `${prev} ${token} ` : `${token} `))
+              }
             />
           ),
         };
@@ -828,20 +1032,23 @@ export function StudioApp(): React.ReactElement {
   if (popoutParams.current.projectId && activeProject) {
     return (
       <div className="h-screen w-screen overflow-hidden">
-        <WorkbenchPanel
-          project={activeProject}
-          workspaceRevision={workspaceRevision}
-          maximized={true}
-          isPopout={true}
-          initialTab={popoutParams.current.tab}
-          onToggleMaximize={() => {}}
-          onWorkspaceChanged={() => setWorkspaceRevision((r) => r + 1)}
-        />
+        <Suspense fallback={null}>
+          <WorkbenchPanel
+            project={activeProject}
+            workspaceRevision={workspaceRevision}
+            maximized={true}
+            isPopout={true}
+            initialTab={popoutParams.current.tab}
+            onToggleMaximize={() => {}}
+            onWorkspaceChanged={() => setWorkspaceRevision((r) => r + 1)}
+          />
+        </Suspense>
       </div>
     );
   }
 
   return (
+    <Suspense fallback={null}>
     <div
       className="flex h-screen w-screen flex-col overflow-hidden"
       style={{ backgroundColor: "var(--ui-bg-app)" }}
@@ -858,8 +1065,74 @@ export function StudioApp(): React.ReactElement {
         onCloseTab={handleCloseTab}
         onNewProject={() => setNewProjectDialogOpen(true)}
         onOpenProject={() => void handleOpenLocalFolder()}
-        onFeedback={() => openExternalLink(MEOWA_HELP_LINKS.feedback)}
+        onFeedback={() => openExternalLink(resolveCommunitySupportUrl(locale))}
       />
+
+      {/* 发现远端新版本时在顶部展示可关闭的轻量更新横幅 */}
+      {updateNotice ? (
+        <div
+          className="flex shrink-0 items-center justify-between gap-3 border-b px-4 py-1.5 text-xs"
+          style={{
+            backgroundColor: "var(--ui-accent-soft)",
+            borderColor: "var(--ui-border)",
+            color: "var(--ui-text-primary)",
+          }}
+        >
+          <span>
+            {dict.help.updateAvailablePrefix} v{updateNotice.latestVersion}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => openExternalLink(updateNotice.downloadUrl)}
+              className="rounded px-2.5 py-0.5 font-semibold"
+              style={{
+                backgroundColor: "var(--ui-accent)",
+                color: "var(--ui-accent-fg)",
+              }}
+            >
+              {dict.help.updateDownloadBtn}
+            </button>
+            <button
+              type="button"
+              onClick={() => setUpdateNotice(null)}
+              className="px-1 opacity-70 hover:opacity-100"
+              title={dict.help.close}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 本地守护进程异常断开时展示一键重启恢复横幅，避免前端静默失效 */}
+      {daemonDownError ? (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-3 border-b px-4 py-2 text-xs"
+          style={{
+            backgroundColor: "var(--ui-bg-elevated)",
+            borderColor: "var(--ui-danger)",
+            color: "var(--ui-danger)",
+          }}
+        >
+          <span className="truncate">
+            {dict.help.daemonDisconnected} ({daemonDownError})
+          </span>
+          <button
+            type="button"
+            disabled={restartingDaemon}
+            onClick={() => void handleRestartDaemon()}
+            className="shrink-0 rounded px-3 py-1 font-semibold disabled:opacity-60"
+            style={{
+              backgroundColor: "var(--ui-accent)",
+              color: "var(--ui-accent-fg)",
+            }}
+          >
+            {restartingDaemon ? dict.help.daemonRestarting : dict.help.daemonRestartBtn}
+          </button>
+        </div>
+      ) : null}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* 1. 左侧栏：导航页与项目内共用图标栏；项目内额外显示对话列表（工作台最大化时收起图标栏并隐藏对话列表） */}
@@ -879,9 +1152,12 @@ export function StudioApp(): React.ReactElement {
         signingIn={accountSigningIn}
         onAccountClick={handleAccountClick}
       />
-      {/* 中栏对话列表：仅项目内显示，立项视图或工作台最大化时隐藏 */}
+      {/* 中栏对话列表（双轨：本地研发对话 + 只读云画布记录）：仅项目内显示，立项视图或工作台最大化时隐藏 */}
       {!showNavPage && activeProject && !showPlanner && !workbenchMaximized ? (
         <ProjectConversationList
+          project={activeProject}
+          cloudConnected={Boolean(accountName)}
+          workspaceRevision={workspaceRevision}
           conversations={conversations}
           activeConversationId={activeConversation?.id ?? null}
           onSelectConversation={(conv) => {
@@ -890,6 +1166,7 @@ export function StudioApp(): React.ReactElement {
               .then((res) => setActiveConversation(res.conversation));
           }}
           onNewConversation={() => void handleNewConversation()}
+          onFocusCanvas={() => focusWorkbenchTab("canvas")}
         />
       ) : null}
 
@@ -901,11 +1178,29 @@ export function StudioApp(): React.ReactElement {
               <HomeView
                 mode={navSection === "home" ? "home" : "all"}
                 projects={projects}
+                cloudProjects={cloudProjects}
+                cloudConnected={Boolean(accountName)}
+                cloudSigningIn={accountSigningIn}
+                cloudLoading={cloudLoading}
                 busy={creatingProject}
                 error={homeError ?? importError}
                 onNewProject={() => setNewProjectDialogOpen(true)}
                 onImportProject={() => void handleOpenLocalFolder()}
                 onOpenProject={(proj) => void openProjectWorkspace(proj)}
+                onOpenCloudProject={(cp) => void handleOpenCloudCanvasProject(cp.id, "canvas-direct")}
+                onCreateGameFromCloudProject={(cp) =>
+                  void handleOpenCloudCanvasProject(cp.id, "godot-game")
+                }
+                onTogglePinProject={handleTogglePinProject}
+                onTogglePinCloudProject={handleTogglePinCloudProject}
+                onRenameProject={handleRenameProject}
+                onRenameCloudProject={handleRenameCloudProject}
+                onDeleteProject={(proj) => setDeleteTarget({ kind: "local", project: proj })}
+                onDeleteCloudProject={(cp) =>
+                  setDeleteTarget({ kind: "cloud-only", cloudProject: cp })
+                }
+                onRequestCloudSignIn={handleAccountClick}
+                onRefreshCloudProjects={() => void refreshCloudProjects(true)}
                 onSubmitIdea={(idea) => void handleSubmitIdea(idea)}
                 onViewAllProjects={() => setNavSection("projects")}
                 importSlot={
@@ -950,31 +1245,18 @@ export function StudioApp(): React.ReactElement {
               <div className="p-8">
                 <TemplateGalleryView onCreatedProject={openCreatedProject} />
               </div>
-            ) : navSection === "assetLibrary" ? (
-              <ComingSoonPage
-                icon={<Images className="h-6 w-6" strokeWidth={1.5} />}
-                title={dict.projectRail.assetLibrary}
-                description={dict.projectRail.assetLibraryDesc}
-              />
-            ) : navSection === "materialMarket" ? (
-              <ComingSoonPage
-                icon={<Store className="h-6 w-6" strokeWidth={1.5} />}
-                title={dict.projectRail.materialMarket}
-                description={dict.projectRail.materialMarketDesc}
-              />
-            ) : navSection === "featureGuide" ? (
-              <ComingSoonPage
-                icon={<Compass className="h-6 w-6" strokeWidth={1.5} />}
-                title={dict.projectRail.featureGuide}
-                description={dict.projectRail.featureGuideDesc}
-              />
             ) : (
-              <div className="p-8">
-                <CommunityShowcaseView onRemixedProject={openCreatedProject} />
-              </div>
+              <AssetLibraryView
+                connected={Boolean(accountName)}
+                signingIn={accountSigningIn}
+                onRequestSignIn={handleAccountClick}
+                onOpenCloudProject={(cloudId) =>
+                  void handleOpenCloudCanvasProject(cloudId, "canvas-direct")
+                }
+              />
             )}
           </div>
-          {navSection === "home" ? <HelpButton /> : null}
+          <HelpButton />
         </main>
       ) : null}
       {activeProject ? (
@@ -1015,7 +1297,12 @@ export function StudioApp(): React.ReactElement {
                 {/* 进入立项视图（策划 Agent） */}
                 <button
                   type="button"
-                  onClick={() => setPlannerOpen(activeProject.id, true)}
+                  onClick={() => {
+                    setPlannerOpen(activeProject.id, true);
+                    void studioApi
+                      .updateProjectMeta(activeProject.id, { preferredView: "planner" })
+                      .catch(() => undefined);
+                  }}
                   className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
                   style={{
                     backgroundColor: "var(--ui-bg-elevated)",
@@ -1049,7 +1336,7 @@ export function StudioApp(): React.ReactElement {
                     color: "var(--ui-accent-fg)",
                   }}
                 >
-                  <UploadCloud className="h-3 w-3" strokeWidth={1.5} />
+                  <Package className="h-3 w-3" strokeWidth={1.5} />
                   <span>{dict.publishModal.openBtn}</span>
                 </button>
 
@@ -1285,6 +1572,20 @@ export function StudioApp(): React.ReactElement {
               hostVisible={!showNavPage && !showPlanner}
               maximized={workbenchMaximized}
               onToggleMaximize={() => setWorkbenchMaximized((v) => !v)}
+              onRequestTrustProject={() => setTrustModalOpen(true)}
+              cloudConnected={Boolean(accountName)}
+              linkedCloudSummary={
+                (() => {
+                  const cid = resolveProjectCloudId(activeProject);
+                  return cid ? (cloudProjects.find((c) => c.id === cid) ?? null) : null;
+                })()
+              }
+              onProjectUpdated={(updated) => {
+                setActiveProject(updated);
+                void refreshProjects();
+                if (accountName) void refreshCloudProjects(true);
+              }}
+              onRequestCloudSignIn={handleAccountClick}
               onWorkspaceChanged={() => {
                 setWorkspaceRevision((r) => r + 1);
                 if (activeConversation) {
@@ -1311,8 +1612,21 @@ export function StudioApp(): React.ReactElement {
         <GameDesignerView
           key={activeProject.id}
           project={activeProject}
-          onClose={() => setPlannerOpen(activeProject.id, false)}
+          onClose={() => {
+            setPlannerOpen(activeProject.id, false);
+            void studioApi
+              .updateProjectMeta(activeProject.id, { preferredView: "workbench" })
+              .catch(() => undefined);
+          }}
           onOpenSettings={() => setProvidersOpen(true)}
+          onStartedGameDev={({ project: updatedProj }) => {
+            setActiveProject(updatedProj);
+            setPlannerOpen(updatedProj.id, false);
+            setWorkbenchMaximized(false);
+            focusWorkbenchTab("canvas");
+            setWorkspaceRevision((r) => r + 1);
+            void refreshProjects();
+          }}
         />
       ) : null}
 
@@ -1323,6 +1637,17 @@ export function StudioApp(): React.ReactElement {
         open={newProjectDialogOpen}
         busy={creatingProject}
         onClose={() => setNewProjectDialogOpen(false)}
+        onCreateBlankGodot={() => void handleCreateBlankProject("godot")}
+        onCreateBlankWeb={() => void handleCreateBlankProject("web")}
+        onChooseTemplate={() => {
+          setNewProjectDialogOpen(false);
+          if (showNavPage || !activeProject) {
+            setNavSection("templates");
+          } else {
+            setPlannerOpen(activeProject.id, false);
+            openPageTab("templates");
+          }
+        }}
         onConnectLocal={() => {
           setNewProjectDialogOpen(false);
           void handleOpenLocalFolder();
@@ -1330,19 +1655,21 @@ export function StudioApp(): React.ReactElement {
         onStartPlanning={() => void handleStartPlanning()}
       />
 
-      {/* 模型服务商配置弹窗 */}
-      <ProviderSettingsModal
-        open={providersOpen}
-        providers={providers}
-        onClose={() => setProvidersOpen(false)}
-        onUpdated={(nextProviders) => {
-          setProviders(nextProviders);
-          void refreshCatalog();
-        }}
-      />
+      {/* 模型服务商与按需引擎模块配置弹窗（仅打开时加载） */}
+      {providersOpen ? (
+        <ProviderSettingsModal
+          open={providersOpen}
+          providers={providers}
+          onClose={() => setProvidersOpen(false)}
+          onUpdated={(nextProviders) => {
+            setProviders(nextProviders);
+            void refreshCatalog();
+          }}
+        />
+      ) : null}
 
-      {/* 导出打包与社区发布弹窗 */}
-      {activeProject ? (
+      {/* 导出打包与社区发布弹窗（仅打开时加载） */}
+      {activeProject && publishOpen ? (
         <ExportPublishModal
           open={publishOpen}
           project={activeProject}
@@ -1373,7 +1700,36 @@ export function StudioApp(): React.ReactElement {
           }
         }}
       />
+
+      {/* 分级安全项目删除弹窗（受管回收站 / 外部目录保护 / 可选删云项目与 projects:delete 升级授权） */}
+      <ProjectDeleteModal
+        target={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={({ target: deletedTarget, localRemovedFromList, cloudDeleted }) => {
+          setDeleteTarget(null);
+          if (deletedTarget.kind === "local") {
+            if (localRemovedFromList) {
+              handleCloseTab(deletedTarget.project.id);
+              setPlannerOpen(deletedTarget.project.id, false);
+            } else {
+              // 仅删除云端并保留本地工程：刷新当前 activeProject
+              void studioApi.listProjects().then((res) => {
+                const latest = res.projects.find((p) => p.id === deletedTarget.project.id);
+                if (latest && activeProject?.id === latest.id) {
+                  setActiveProject(latest);
+                }
+              });
+              setWorkspaceRevision((r) => r + 1);
+            }
+          }
+          void refreshProjects();
+          if (cloudDeleted || accountName) {
+            void refreshCloudProjects(true);
+          }
+        }}
+      />
     </div>
+    </Suspense>
   );
 }
 
@@ -1399,18 +1755,11 @@ function readInitialChatWidth(): number {
 }
 
 
-/** 项目外导航页分区 */
-type StudioNavSection =
-  | "home"
-  | "projects"
-  | "templates"
-  | "community"
-  | "assetLibrary"
-  | "materialMarket"
-  | "featureGuide";
+/** 项目外导航页分区（Beta 版仅保留已完整落地的入口） */
+type StudioNavSection = "home" | "projects" | "templates" | "assetLibrary";
 
 /** 图标栏可在右侧工作台打开的页面 Tab */
-type ProjectPageTabId = "assetLibrary" | "materialMarket" | "featureGuide" | "gamePlaza" | "templates";
+type ProjectPageTabId = "assetLibrary" | "templates";
 
 /** 项目内图标栏展开状态持久化键（默认收起） */
 const RAIL_EXPANDED_STORAGE_KEY = "meowa.studio.projectRailExpanded";

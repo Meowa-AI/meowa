@@ -1,5 +1,6 @@
 // 前端与本地 Fastify 守护进程的强鉴权 HTTP + SSE + 双引擎预览实时通信客户端
 import type { MeowaDesktopBridge } from "../desktop/preload.cjs";
+import type { OptionalModuleStatus } from "../shared/modules-contract.js";
 import type {
   MeowaSplitSourceManifest,
   PixelArtCheckReport,
@@ -18,12 +19,17 @@ import type {
 import type {
   AssetLinkRecord,
   BaseImageSourceKind,
+  CloudAssetLibraryItem,
+  CloudCanvasProjectSummary,
+  CloudCreativeMessageView,
+  CloudCreativeThreadSummary,
   MeowaCloudAccountStatus,
   MeowaV2WorkflowKind,
   TrackedV2JobRecord,
 } from "../shared/cloud-v2-contract.js";
 import type {
   GameDesignerDocContent,
+  GameDesignerDocSummary,
   GameDesignerState,
   GameDesignerSubmitRequest,
 } from "../shared/game-designer-contract.js";
@@ -35,7 +41,11 @@ import type {
   ConversationSummary,
   ModelOAuthOperationStatus,
   ModelProviderSummary,
+  ProjectDeleteCheckResponse,
+  ProjectDeleteRequest,
+  ProjectDeleteResponse,
   ProjectEngineKind,
+  ProjectPreferredView,
   ProjectState,
   PromptMode,
   RuntimeSseEvent,
@@ -89,6 +99,22 @@ import type {
   SkillSecurityScanView,
   UndoSagaStage,
 } from "../shared/harness-contracts.js";
+import type {
+  ApplyProjectLibraryUpdateRequest,
+  ApplyProjectLibraryUpdateResponse,
+  IngestFromCanvasElementRequest,
+  IngestFromCloudItemRequest,
+  IngestFromWorkspaceRequest,
+  IngestUploadedFilesRequest,
+  LibraryFolder,
+  LibraryItem,
+  LibraryItemKind,
+  LibraryStorageStatus,
+  MaterializeLibraryItemRequest,
+  MaterializeLibraryItemResponse,
+  PatchLibraryItemRequest,
+  ProjectLibraryUpdateCandidate,
+} from "../shared/library-contract.js";
 
 declare global {
   interface Window {
@@ -105,7 +131,7 @@ export function getRuntimeConnection(): { readonly baseUrl: string; readonly tok
   }
   return {
     baseUrl: "/api",
-    token: LOCAL_DEV_FALLBACK_TOKEN,
+    token: import.meta.env?.DEV ? LOCAL_DEV_FALLBACK_TOKEN : "",
   };
 }
 
@@ -134,18 +160,63 @@ async function daemonFetch<T>(endpointPath: string, init?: RequestInit): Promise
     const body = (await response.json().catch(() => null)) as {
       error?: string;
       message?: string;
+      code?: string;
+      remoteTitle?: string;
+      activeJobId?: string;
+      hazards?: unknown;
     } | null;
-    // Fastify 标准异常体形如 { error: "Internal Server Error", message: "具体原因" }，优先展示详细 message
-    throw new Error(body?.message || body?.error || `请求失败 (${response.status})`);
+    // Fastify 标准异常体形如 { error: "Internal Server Error", message: "具体原因" }，优先展示详细 message，并保留业务扩展字段
+    const err = new Error(body?.message || body?.error || `请求失败 (${response.status})`) as Error & {
+      code?: string;
+      statusCode?: number;
+      remoteTitle?: string;
+      activeJobId?: string;
+      hazards?: unknown;
+    };
+    if (body?.code) err.code = body.code;
+    if (body?.remoteTitle) err.remoteTitle = body.remoteTitle;
+    if (body?.activeJobId) err.activeJobId = body.activeJobId;
+    if (body?.hazards !== undefined) err.hazards = body.hazards;
+    err.statusCode = response.status;
+    throw err;
   }
 
   return (await response.json()) as T;
 }
 
-/** 拼接免自定义 Header 的本地云媒体展示代理地址（遵循前端规范：媒体 GET 请求不带自定义 Header） */
-export function buildCloudMediaProxyUrl(assetId: string): string {
+/** 拼接免自定义 Header 的本地云媒体展示代理地址（支持直接传 assetId，或对完整路径做 u_<base64url> 安全编码） */
+export function buildCloudMediaProxyUrl(assetIdOrUrl: string): string {
   const { baseUrl, token } = getRuntimeConnection();
-  return `${baseUrl}/cloud-media/${encodeURIComponent(assetId)}?token=${encodeURIComponent(token)}`;
+  const trimmed = assetIdOrUrl.trim();
+  let encodedSegment: string;
+  if (trimmed.startsWith("/") || trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    const b64 = btoa(unescape(encodeURIComponent(trimmed)))
+      .replace(/\+/gu, "-")
+      .replace(/\//gu, "_")
+      .replace(/=+$/gu, "");
+    encodedSegment = `u_${b64}`;
+  } else {
+    encodedSegment = encodeURIComponent(trimmed);
+  }
+  return `${baseUrl}/cloud-media/${encodedSegment}?token=${encodeURIComponent(token)}`;
+}
+
+/** 拼接 Local-First 本机不可变 CAS 0ms 直读媒体地址（强缓存，永不重复下载） */
+export function buildLocalCasMediaUrl(sha256: string): string {
+  const { baseUrl, token } = getRuntimeConnection();
+  return `${baseUrl}/cas-media/${encodeURIComponent(sha256)}?token=${encodeURIComponent(token)}`;
+}
+
+/** 拼接工作区内本地已烘焙贴图或音频的 0ms 直读预览地址 */
+export function buildWorkspaceMediaUrl(projectId: string, relativePath: string): string {
+  const { baseUrl, token } = getRuntimeConnection();
+  return `${baseUrl}/workspace-media/${encodeURIComponent(projectId)}?path=${encodeURIComponent(relativePath)}&token=${encodeURIComponent(token)}`;
+}
+
+/** 拼接本地个人素材库受保护 CAS 对象 0ms 强缓存直读地址 */
+export function buildLibraryBlobMediaUrl(sha256: string): string {
+  const { baseUrl, token } = getRuntimeConnection();
+  return `${baseUrl}/library/blobs/${encodeURIComponent(sha256)}?token=${encodeURIComponent(token)}`;
 }
 
 export const studioApi = {
@@ -166,6 +237,9 @@ export const studioApi = {
         body: JSON.stringify({}),
       },
     ),
+
+  probeDesktopPkceEndpoint: () =>
+    daemonFetch<{ readonly supported: boolean }>("/cloud/auth/pkce/probe"),
 
   connectCloudApiKey: (apiKey: string, cloudBaseUrl?: string, accountEmail?: string) =>
     daemonFetch<MeowaCloudAccountStatus>("/cloud/auth/api-key", {
@@ -200,8 +274,85 @@ export const studioApi = {
       body: JSON.stringify(payload ?? {}),
     }),
 
-  listCloudProjects: () =>
-    daemonFetch<{ readonly projects: readonly Record<string, unknown>[] }>("/cloud/projects"),
+  listCloudProjects: (refresh = false) =>
+    daemonFetch<{ readonly projects: readonly CloudCanvasProjectSummary[] }>(
+      `/cloud/projects${refresh ? "?refresh=1" : ""}`,
+    ),
+
+  openCloudProjectWorkspace: (
+    cloudProjectId: string,
+    options?: { readonly engineKind?: ProjectEngineKind; readonly customName?: string },
+  ) =>
+    daemonFetch<{
+      readonly project: ProjectState;
+      readonly board: CanonicalCanvasBoard;
+      readonly initialConversation: ConversationDetail;
+    }>(`/cloud/projects/${encodeURIComponent(cloudProjectId)}/open-workspace`, {
+      method: "POST",
+      body: JSON.stringify(options ?? {}),
+    }),
+
+  listCloudAssetLibrary: (params?: {
+    readonly category?: CloudAssetLibraryItem["category"] | "all";
+    readonly query?: string;
+    readonly cloudProjectId?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set("category", params.category);
+    if (params?.query) qs.set("query", params.query);
+    if (params?.cloudProjectId) qs.set("cloudProjectId", params.cloudProjectId);
+    const suffix = qs.toString();
+    return daemonFetch<{ readonly items: readonly CloudAssetLibraryItem[] }>(
+      `/cloud/asset-library${suffix ? `?${suffix}` : ""}`,
+    );
+  },
+
+  importCloudAssetItemToProject: (
+    projectId: string,
+    payload: {
+      readonly cloudProjectId: string;
+      readonly elementId: string;
+      readonly boardId?: string;
+      readonly materializeToAssets?: boolean;
+    },
+  ) =>
+    daemonFetch<{
+      readonly ok: boolean;
+      readonly board: CanonicalCanvasBoard;
+      readonly addedElementId: string;
+      readonly workspaceRelativePath?: string;
+      readonly localCasSha256?: string;
+    }>(`/projects/${encodeURIComponent(projectId)}/cloud/import-asset-item`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  syncCanvasBoardToCloud: (projectId: string, boardId: string) =>
+    daemonFetch<{ readonly board: CanonicalCanvasBoard }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/sync-cloud`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  pullCanvasBoardFromCloud: (projectId: string, boardId: string) =>
+    daemonFetch<{ readonly board: CanonicalCanvasBoard }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/pull-cloud`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  hydrateCloudCanvasNode: (projectId: string, boardId: string, elementId: string) =>
+    daemonFetch<{ readonly hydrated: boolean; readonly localCasSha256?: string }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/hydrate-node`,
+      {
+        method: "POST",
+        body: JSON.stringify({ elementId }),
+      },
+    ),
 
   listCloudJobs: (projectId?: string) =>
     daemonFetch<{ readonly jobs: readonly TrackedV2JobRecord[] }>(
@@ -384,6 +535,102 @@ export const studioApi = {
       {
         method: "POST",
         body: JSON.stringify(payload),
+      },
+    ),
+
+  /** 从特定画布板发起 V2 AI 生图/加工（main 板同步写云端 ChatThread 与原子闭账本，子画布走本地隔离） */
+  runCanvasBoardV2Workflow: (
+    projectId: string,
+    boardId: string,
+    payload: {
+      readonly workflow: MeowaV2WorkflowKind;
+      readonly promptText?: string;
+      readonly operationId?: string;
+      readonly localInputPath?: string;
+      readonly payload?: Record<string, unknown>;
+      readonly targetSubdir?: string;
+      readonly baseFilename?: string;
+      readonly worldX?: number;
+      readonly worldY?: number;
+    },
+  ) =>
+    daemonFetch<{
+      readonly ok: boolean;
+      readonly mode: "cloud-synced-main" | "local-only-subboard";
+      readonly operationId: string;
+      readonly jobId?: string;
+      readonly requestMessageId?: string;
+      readonly threadId?: string;
+      readonly files: readonly AssetLinkRecord[];
+      readonly board: CanonicalCanvasBoard;
+    }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/v2-workflow`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  /** 通知守护进程用户在异步任务尚未物化完成前已主动从画布删除目标元素 */
+  markPendingCanvasElementDeleted: (projectId: string, elementId: string) =>
+    daemonFetch<{ readonly ok: boolean }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/pending-element-deleted`,
+      {
+        method: "POST",
+        body: JSON.stringify({ elementId }),
+      },
+    ),
+
+  /** 读取已绑定云项目的只读创作记录（双轨会话栏「云画布记录」） */
+  listCloudCreativeRecords: (
+    projectId: string,
+    params?: { readonly threadId?: string; readonly afterSeq?: number; readonly limit?: number },
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.threadId) qs.set("threadId", params.threadId);
+    if (params?.afterSeq !== undefined) qs.set("afterSeq", String(params.afterSeq));
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    const suffix = qs.toString();
+    return daemonFetch<{
+      readonly cloudProjectId: string | null;
+      readonly threads: readonly CloudCreativeThreadSummary[];
+      readonly activeThreadId: string | null;
+      readonly messages: readonly CloudCreativeMessageView[];
+      readonly nextAfterSeq: number | null;
+    }>(
+      `/projects/${encodeURIComponent(projectId)}/cloud/creative-records${suffix ? `?${suffix}` : ""}`,
+    );
+  },
+
+  /** 显式开启本地工程的云端同步（串行懒绑定并首次推送 main 主画布） */
+  lazyBindProjectToCloud: (projectId: string) =>
+    daemonFetch<{ readonly project: ProjectState; readonly board: CanonicalCanvasBoard }>(
+      `/projects/${encodeURIComponent(projectId)}/cloud/lazy-bind`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  /** 更新尚未打开为本地工作区的纯云项目（重命名或置顶） */
+  updateUnopenedCloudProject: (
+    cloudProjectId: string,
+    patch: { readonly title?: string; readonly pinnedAt?: number | null },
+  ) =>
+    daemonFetch<{ readonly id: string; readonly title: string; readonly pinnedAt: number | null }>(
+      `/cloud/projects/${encodeURIComponent(cloudProjectId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  /** 删除尚未打开为本地工作区的纯云项目（校验 projects:delete Scope 与 409 活跃任务保护） */
+  deleteUnopenedCloudProject: (cloudProjectId: string) =>
+    daemonFetch<{ readonly deleted: true }>(
+      `/cloud/projects/${encodeURIComponent(cloudProjectId)}`,
+      {
+        method: "DELETE",
       },
     ),
 
@@ -678,9 +925,108 @@ export const studioApi = {
       body: JSON.stringify(payload),
     }),
 
+  /** 项目元数据治理：重命名（带云标题冲突保护）、置顶（pinnedAt）与首选视图偏好 */
+  updateProjectMeta: (
+    projectId: string,
+    patch: {
+      readonly name?: string;
+      readonly pinnedAt?: number | null;
+      readonly preferredView?: ProjectPreferredView;
+      readonly forceTitleOverwrite?: boolean;
+    },
+  ) =>
+    daemonFetch<{ readonly project: ProjectState; readonly cloudSynced: boolean }>(
+      `/projects/${encodeURIComponent(projectId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  /** 删除项目前五维脏状态预检与短效一次性确认令牌签发 */
+  prepareProjectDeleteCheck: (projectId: string) =>
+    daemonFetch<ProjectDeleteCheckResponse>(
+      `/projects/${encodeURIComponent(projectId)}/delete-check`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  /** 执行七步分级安全项目删除 */
+  deleteProject: (projectId: string, payload: ProjectDeleteRequest) =>
+    daemonFetch<ProjectDeleteResponse>(
+      `/projects/${encodeURIComponent(projectId)}/delete`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  /** 恢复处于 unavailable（远端 404 或无权限）的云绑定项目 */
+  recoverProjectCloudBinding: (
+    projectId: string,
+    action: "convert-to-local" | "recreate-cloud",
+  ) =>
+    daemonFetch<{ readonly project: ProjectState }>(
+      `/projects/${encodeURIComponent(projectId)}/cloud-binding/recover`,
+      {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      },
+    ),
+
+  /** 查询打开项目时的三优先级智能路由建议（workbench / planner / canvas） */
+  getProjectOpenRouteHint: (projectId: string) =>
+    daemonFetch<{
+      readonly recommendedView: ProjectPreferredView;
+      readonly hasEngineFiles: boolean;
+    }>(`/projects/${encodeURIComponent(projectId)}/open-route-hint`),
+
   /** 策划 Agent（立项）：读取本地状态快照 */
   getGameDesignerState: (projectId: string) =>
     daemonFetch<GameDesignerState>(`/projects/${encodeURIComponent(projectId)}/game-designer`),
+
+  /** 策划 Agent：零云画布副作用水合（拉取策划对话线程、接力网页端 active-run、同步设计文档） */
+  hydrateGameDesigner: (
+    projectId: string,
+    payload?: {
+      readonly cloudProjectId?: string;
+      readonly threadId?: string;
+      readonly forceMessages?: boolean;
+    },
+  ) =>
+    daemonFetch<GameDesignerState>(
+      `/projects/${encodeURIComponent(projectId)}/game-designer/hydrate`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
+
+  /** 策划 Agent：解决本地立项文档与云端设计文档的并发冲突 */
+  resolveGameDesignerConflict: (
+    projectId: string,
+    payload: { readonly path: string; readonly strategy: "adopt-cloud" | "keep-local" },
+  ) =>
+    daemonFetch<GameDesignerState>(
+      `/projects/${encodeURIComponent(projectId)}/game-designer/resolve-conflict`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  /** 策划 Agent：基于当前立项策划案正式开启 Godot / Web 游戏开发并将文档挂载上主画布 */
+  startGameDevFromPlanner: (projectId: string, engineKind: ProjectEngineKind) =>
+    daemonFetch<{
+      readonly project: ProjectState;
+      readonly board: CanonicalCanvasBoard | null;
+      readonly docs: readonly GameDesignerDocSummary[];
+    }>(`/projects/${encodeURIComponent(projectId)}/game-designer/start-dev`, {
+      method: "POST",
+      body: JSON.stringify({ engineKind }),
+    }),
 
   /** 策划 Agent：提交一轮消息或选择题回答 */
   submitGameDesignerMessage: (projectId: string, payload: GameDesignerSubmitRequest) =>
@@ -995,7 +1341,185 @@ export const studioApi = {
       body: JSON.stringify(settings),
     }),
 
-  subscribeEvents(onEvent: (evt: RuntimeSseEvent) => void): () => void {
+  listOptionalModules: () =>
+    daemonFetch<{ readonly modules: readonly OptionalModuleStatus[] }>("/modules"),
+
+  getOptionalModule: (moduleId: string) =>
+    daemonFetch<{ readonly module: OptionalModuleStatus }>(
+      `/modules/${encodeURIComponent(moduleId)}`,
+    ),
+
+  installOptionalModule: (moduleId: string) =>
+    daemonFetch<{ readonly jobId: string; readonly status: OptionalModuleStatus }>(
+      `/modules/${encodeURIComponent(moduleId)}/install`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  cancelOptionalModule: (moduleId: string) =>
+    daemonFetch<{ readonly cancelled: boolean }>(
+      `/modules/${encodeURIComponent(moduleId)}/cancel`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  uninstallOptionalModule: (moduleId: string) =>
+    daemonFetch<{ readonly module: OptionalModuleStatus }>(
+      `/modules/${encodeURIComponent(moduleId)}`,
+      { method: "DELETE" },
+    ),
+
+  // ── 个人素材库（本地优先、跨项目共享）──
+  getLibraryStatus: () =>
+    daemonFetch<{ readonly status: LibraryStorageStatus }>("/library/status"),
+
+  relocateLibraryDir: (targetDir: string | null) =>
+    daemonFetch<{ readonly ok: boolean; readonly status: LibraryStorageStatus }>(
+      "/library/location",
+      {
+        method: "PUT",
+        body: JSON.stringify({ targetDir }),
+      },
+    ),
+
+  runLibraryGc: () =>
+    daemonFetch<{
+      readonly ok: boolean;
+      readonly purgedTrashItems: number;
+      readonly deletedOrphanBlobs: number;
+      readonly reclaimedBytes: number;
+      readonly status: LibraryStorageStatus;
+    }>("/library/gc", { method: "POST", body: JSON.stringify({}) }),
+
+  createLibraryFolder: (name: string) =>
+    daemonFetch<{ readonly folder: LibraryFolder; readonly folders: readonly LibraryFolder[] }>(
+      "/library/folders",
+      {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      },
+    ),
+
+  deleteLibraryFolder: (folderId: string) =>
+    daemonFetch<{ readonly ok: boolean; readonly folders: readonly LibraryFolder[] }>(
+      `/library/folders/${encodeURIComponent(folderId)}`,
+      { method: "DELETE" },
+    ),
+
+  listLibraryItems: (params?: {
+    readonly kind?: LibraryItemKind | "all";
+    readonly query?: string;
+    readonly tag?: string;
+    readonly folderId?: string;
+    readonly trash?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.kind) qs.set("kind", params.kind);
+    if (params?.query) qs.set("query", params.query);
+    if (params?.tag) qs.set("tag", params.tag);
+    if (params?.folderId) qs.set("folderId", params.folderId);
+    if (params?.trash) qs.set("trash", "1");
+    const qStr = qs.toString();
+    return daemonFetch<{
+      readonly items: readonly LibraryItem[];
+      readonly unreadable: boolean;
+    }>(`/library/items${qStr ? `?${qStr}` : ""}`);
+  },
+
+  uploadLibraryItems: (payload: IngestUploadedFilesRequest) =>
+    daemonFetch<{ readonly ok: boolean; readonly item: LibraryItem }>("/library/items/upload", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  ingestWorkspaceFilesToLibrary: (payload: IngestFromWorkspaceRequest) =>
+    daemonFetch<{ readonly ok: boolean; readonly item: LibraryItem }>(
+      "/library/items/ingest-workspace",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  ingestCanvasElementToLibrary: (payload: IngestFromCanvasElementRequest) =>
+    daemonFetch<{ readonly ok: boolean; readonly item: LibraryItem }>(
+      "/library/items/ingest-canvas",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  ingestCloudItemToLibrary: (payload: IngestFromCloudItemRequest) =>
+    daemonFetch<{ readonly ok: boolean; readonly item: LibraryItem }>(
+      "/library/items/ingest-cloud",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  patchLibraryItem: (itemId: string, patch: PatchLibraryItemRequest) =>
+    daemonFetch<{ readonly ok: boolean; readonly item: LibraryItem }>(
+      `/library/items/${encodeURIComponent(itemId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  uploadLibraryThumbnail: (itemId: string, thumbWebpBase64: string) =>
+    daemonFetch<{ readonly ok: boolean; readonly item: LibraryItem }>(
+      `/library/items/${encodeURIComponent(itemId)}/thumbnail`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ thumbWebpBase64 }),
+      },
+    ),
+
+  deleteLibraryItem: (itemId: string, permanent = false) =>
+    daemonFetch<{ readonly ok: boolean }>(
+      `/library/items/${encodeURIComponent(itemId)}${permanent ? "?permanent=1" : ""}`,
+      { method: "DELETE" },
+    ),
+
+  restoreLibraryItem: (itemId: string) =>
+    daemonFetch<{ readonly ok: boolean; readonly item: LibraryItem }>(
+      `/library/items/${encodeURIComponent(itemId)}/restore`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  materializeLibraryItemToProject: (
+    projectId: string,
+    payload: MaterializeLibraryItemRequest,
+  ) =>
+    daemonFetch<MaterializeLibraryItemResponse>(
+      `/projects/${encodeURIComponent(projectId)}/library/materialize`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  checkProjectLibraryUpdates: (projectId: string) =>
+    daemonFetch<{ readonly updates: readonly ProjectLibraryUpdateCandidate[] }>(
+      `/projects/${encodeURIComponent(projectId)}/library/updates`,
+    ),
+
+  applyProjectLibraryUpdate: (
+    projectId: string,
+    payload: ApplyProjectLibraryUpdateRequest,
+  ) =>
+    daemonFetch<ApplyProjectLibraryUpdateResponse>(
+      `/projects/${encodeURIComponent(projectId)}/library/apply-update`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  subscribeEvents(
+    onEvent: (evt: RuntimeSseEvent) => void,
+    options?: { readonly onError?: () => void },
+  ): () => void {
     const { baseUrl, token } = getRuntimeConnection();
     const url = `${baseUrl}/events?token=${encodeURIComponent(token)}`;
     const source = new EventSource(url);
@@ -1007,6 +1531,10 @@ export const studioApi = {
       } catch {
         // 忽略心跳帧
       }
+    };
+
+    source.onerror = () => {
+      options?.onError?.();
     };
 
     return () => {

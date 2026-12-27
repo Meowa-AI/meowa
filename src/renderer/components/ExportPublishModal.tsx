@@ -1,6 +1,6 @@
-// M6 本地 ZIP 导出与独立沙箱域名社区发布弹窗
+// 本地游戏工程 ZIP 导出弹窗（Beta 版仅保留真实可用的本地导出，隐藏未接云端的社区发布入口，并透明标注产物类型）
 import React, { useState } from "react";
-import { AlertTriangle, CheckCircle2, Globe, Package, UploadCloud, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, FolderOpen, Package, X } from "lucide-react";
 import type { ProjectState } from "../../shared/contracts.js";
 import type {
   CommunityGameListing,
@@ -18,24 +18,20 @@ export interface ExportPublishModalProps {
 }
 
 export function ExportPublishModal(props: ExportPublishModalProps): React.ReactElement | null {
-  const { open, project, onClose, onPublished } = props;
+  const { open, project, onClose } = props;
   const { dict } = useStudioPreferences();
 
   const [target, setTarget] = useState<ExportTargetKind>(
     project.engineKind === "godot" ? "godot-web" : "web-zip",
   );
-  const [title, setTitle] = useState(project.name);
-  const [summary, setSummary] = useState("");
-  const [remixAllowed, setRemixAllowed] = useState(true);
-  const [busyMode, setBusyMode] = useState<"export" | "publish" | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [exportResult, setExportResult] = useState<ExportPackageResult | null>(null);
-  const [publishedListing, setPublishedListing] = useState<CommunityGameListing | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   if (!open) return null;
 
   const handleExportOnly = async () => {
-    setBusyMode("export");
+    setExporting(true);
     setErrorMsg(null);
     try {
       const res = await studioApi.exportProjectPackage(project.id, target);
@@ -43,31 +39,31 @@ export function ExportPublishModal(props: ExportPublishModalProps): React.ReactE
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyMode(null);
+      setExporting(false);
     }
   };
 
-  const handlePublish = async () => {
-    setBusyMode("publish");
-    setErrorMsg(null);
-    try {
-      const res = await studioApi.publishProject(project.id, {
-        title: title.trim() || project.name,
-        summary: summary.trim() || undefined,
-        remixAllowed,
-      });
-      setExportResult(res.exportResult);
-      setPublishedListing(res.listing);
-      onPublished?.(res.listing);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyMode(null);
-    }
+  const openReleaseFolder = () => {
+    if (!exportResult || !window.meowaDesktop?.openExternalPath) return;
+    // 打开归档文件所在的 release 目录（避免直接执行文件）
+    const slashIdx = Math.max(
+      exportResult.archivePath.lastIndexOf("\\"),
+      exportResult.archivePath.lastIndexOf("/"),
+    );
+    const parentDir = slashIdx > 0 ? exportResult.archivePath.slice(0, slashIdx) : project.workspacePath;
+    void window.meowaDesktop.openExternalPath(parentDir);
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={dict.publishModal.title}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] p-6 backdrop-blur-[2px]"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         className="flex w-full max-w-xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{
@@ -118,14 +114,17 @@ export function ExportPublishModal(props: ExportPublishModalProps): React.ReactE
 
               <button
                 type="button"
-                disabled={busyMode !== null}
+                disabled={exporting}
                 onClick={() => void handleExportOnly()}
-                className="inline-flex items-center gap-1.5 rounded border px-3.5 py-1.5 font-medium"
-                style={{ borderColor: "var(--ui-border-strong)" }}
+                className="inline-flex items-center gap-1.5 rounded px-3.5 py-1.5 font-semibold disabled:opacity-60"
+                style={{
+                  backgroundColor: "var(--ui-accent)",
+                  color: "var(--ui-accent-fg)",
+                }}
               >
                 <Package className="h-3.5 w-3.5" />
                 <span>
-                  {busyMode === "export"
+                  {exporting
                     ? dict.publishModal.exportingBtn
                     : dict.publishModal.exportLocalBtn}
                 </span>
@@ -133,111 +132,79 @@ export function ExportPublishModal(props: ExportPublishModalProps): React.ReactE
             </div>
           </div>
 
-          {/* 社区沙箱一键发布区域 */}
-          <div
-            className="space-y-3 rounded-lg border p-3.5"
-            style={{
-              borderColor: "var(--ui-border)",
-              backgroundColor: "var(--ui-bg-muted)",
-            }}
-          >
-            <div className="flex items-center gap-1.5 font-semibold">
-              <Globe className="h-3.5 w-3.5" style={{ color: "var(--ui-accent)" }} />
-              <span>{dict.publishModal.publishSectionTitle}</span>
-            </div>
-
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder={dict.publishModal.gameTitlePlaceholder}
-              className="w-full rounded border px-2.5 py-1.5 outline-none"
-              style={{
-                backgroundColor: "var(--ui-bg-surface)",
-                borderColor: "var(--ui-border)",
-              }}
-            />
-
-            <textarea
-              rows={2}
-              value={summary}
-              onChange={(e) => setSummary(e.target.value)}
-              placeholder={dict.publishModal.gameSummaryPlaceholder}
-              className="w-full resize-none rounded border px-2.5 py-1.5 outline-none"
-              style={{
-                backgroundColor: "var(--ui-bg-surface)",
-                borderColor: "var(--ui-border)",
-              }}
-            />
-
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={remixAllowed}
-                onChange={(e) => setRemixAllowed(e.target.checked)}
-              />
-              <span>{dict.publishModal.allowRemixLabel}</span>
-            </label>
-
-            <button
-              type="button"
-              disabled={busyMode !== null}
-              onClick={() => void handlePublish()}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded py-2 font-semibold"
-              style={{
-                backgroundColor: "var(--ui-accent)",
-                color: "var(--ui-accent-fg)",
-              }}
-            >
-              <UploadCloud className="h-4 w-4" />
-              <span>
-                {busyMode === "publish"
-                  ? dict.publishModal.publishingBtn
-                  : dict.publishModal.publishBtn}
-              </span>
-            </button>
-          </div>
-
-          {/* 审计报告与成功回执 */}
+          {/* 审计报告与产物类型透明提示 */}
           {exportResult ? (
             <div
-              className="space-y-1.5 rounded border p-3 font-mono text-[11px]"
+              className="space-y-2 rounded border p-3 font-mono text-[11px]"
               style={{
                 borderColor: "var(--ui-border)",
                 backgroundColor: "var(--ui-bg-elevated)",
               }}
             >
-              <div className="flex items-center gap-1.5" style={{ color: "var(--ui-success)" }}>
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                <span className="truncate">
-                  {dict.publishModal.archiveSavedPrefix} {exportResult.archivePath}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5" style={{ color: "var(--ui-success)" }}>
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    {dict.publishModal.archiveSavedPrefix} {exportResult.archivePath}
+                  </span>
+                </div>
+                {window.meowaDesktop?.openExternalPath ? (
+                  <button
+                    type="button"
+                    onClick={openReleaseFolder}
+                    className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 font-sans text-[11px]"
+                    style={{ borderColor: "var(--ui-border-strong)" }}
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                    <span>{dict.publishModal.openFolderBtn}</span>
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="rounded px-1.5 py-0.5 font-sans text-[11px] font-medium"
+                  style={{
+                    backgroundColor: "var(--ui-bg-surface)",
+                    color:
+                      exportResult.exportMode === "release_build"
+                        ? "var(--ui-success)"
+                        : "var(--ui-warning)",
+                  }}
+                >
+                  {exportResult.exportMode === "release_build"
+                    ? dict.publishModal.modeReleaseBadge
+                    : dict.publishModal.modeSourceBadge}
+                </span>
+                <span className="opacity-80">
+                  buildHash32: {exportResult.buildHash32} ({exportResult.fileCount})
                 </span>
               </div>
-              <div>
-                buildHash32: {exportResult.buildHash32} ({exportResult.fileCount} files)
-              </div>
+
+              {exportResult.exportMode === "source_archive" ? (
+                <div
+                  className="flex items-start gap-1.5 rounded border p-2 font-sans text-[11px] leading-relaxed"
+                  style={{
+                    borderColor: "var(--ui-warning)",
+                    color: "var(--ui-warning)",
+                    backgroundColor: "var(--ui-bg-surface)",
+                  }}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{dict.publishModal.modeSourceHint}</span>
+                </div>
+              ) : null}
+
               {exportResult.warnings.map((w, idx) => (
                 <div
                   key={idx}
-                  className="flex items-start gap-1.5 pt-1"
+                  className="flex items-start gap-1.5 pt-1 font-sans"
                   style={{ color: "var(--ui-warning)" }}
                 >
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>{w.message}</span>
                 </div>
               ))}
-            </div>
-          ) : null}
-
-          {publishedListing ? (
-            <div
-              className="rounded border p-3 font-mono text-[11px]"
-              style={{
-                borderColor: "var(--ui-success)",
-                color: "var(--ui-success)",
-              }}
-            >
-              {dict.publishModal.sandboxUrlPrefix} {publishedListing.sandboxPlayUrl}
             </div>
           ) : null}
         </div>

@@ -1,14 +1,28 @@
-// 立项视图：左侧立项文档（云端设计文档树 + Markdown 阅读），右侧策划 Agent 对话（含选择题卡片）
-// 运行中每 3 秒经本机守护进程轮询云端事件；每轮结束后文档自动镜像到工作区 design/kickoff/
+// 立项视图：左侧立项文档（云端设计文档树 + Markdown 阅读 + 双端冲突治理），右侧策划 Agent 对话（支持云项目历史水合、多策划线程切换与网页端活跃运行无缝接力）
+// 运行中每 3 秒经本机守护进程轮询云端事件；点击「基于此策划开发游戏」时才将立项文档作为 document 卡片挂载上主画布
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, ClipboardList, FileText, RefreshCw, Square, X } from "lucide-react";
+import {
+  ArrowUp,
+  ClipboardList,
+  FileText,
+  Gamepad2,
+  Globe,
+  Loader2,
+  RefreshCw,
+  Square,
+  X,
+} from "lucide-react";
 import {
   GAME_DESIGNER_ERROR_CODES,
   type GameDesignerDocContent,
   type GameDesignerMessage,
   type GameDesignerState,
 } from "../../shared/game-designer-contract.js";
-import type { ProjectState } from "../../shared/contracts.js";
+import {
+  resolveProjectCloudId,
+  type ProjectEngineKind,
+  type ProjectState,
+} from "../../shared/contracts.js";
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
 import { ChatMarkdown } from "./ChatMarkdown.js";
@@ -22,16 +36,25 @@ interface GameDesignerViewProps {
   readonly onClose: () => void;
   /** 打开设置中心（用于连接云账号） */
   readonly onOpenSettings: () => void;
+  /** 用户点击「基于此策划开发 Godot / Web 游戏」完成挂载立项文档并切换引擎后的回调 */
+  readonly onStartedGameDev?: (result: {
+    readonly project: ProjectState;
+    readonly engineKind: ProjectEngineKind;
+  }) => void;
 }
 
 type AskMessage = Extract<GameDesignerMessage, { role: "ask" }>;
 
 export function GameDesignerView(props: GameDesignerViewProps): React.ReactElement {
-  const { project, onClose, onOpenSettings } = props;
+  const { project, onClose, onOpenSettings, onStartedGameDev } = props;
   const { dict, locale } = useStudioPreferences();
   const t = dict.gameDesigner;
+  const boundCloudId = resolveProjectCloudId(project);
 
   const [state, setState] = useState<GameDesignerState | null>(null);
+  const [hydrating, setHydrating] = useState(false);
+  const [resolvingConflictPath, setResolvingConflictPath] = useState<string | null>(null);
+  const [startingEngine, setStartingEngine] = useState<ProjectEngineKind | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -64,25 +87,39 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
     [t],
   );
 
-  // 切换项目时重新加载状态
+  // 切换项目时重新加载状态；若该项目已关联云项目，自动执行零云画布副作用水合以恢复网页端策划对话并接力 active-run
   useEffect(() => {
     let cancelled = false;
     setState(null);
     setDoc(null);
     setSelectedDocPath(null);
     setError(null);
-    void studioApi
-      .getGameDesignerState(project.id)
-      .then((res) => {
-        if (!cancelled) setState(res);
-      })
-      .catch((err: unknown) => {
+    void (async () => {
+      try {
+        const localSnap = await studioApi.getGameDesignerState(project.id);
+        if (cancelled) return;
+        setState(localSnap);
+        if (boundCloudId && (!localSnap.bound || localSnap.messages.length === 0 || !localSnap.threads)) {
+          setHydrating(true);
+          try {
+            const hydrated = await studioApi.hydrateGameDesigner(project.id, {
+              cloudProjectId: boundCloudId,
+            });
+            if (!cancelled) setState(hydrated);
+          } catch {
+            // 未登录云账号或离线时静默保留本地立项快照
+          } finally {
+            if (!cancelled) setHydrating(false);
+          }
+        }
+      } catch (err) {
         if (!cancelled) setError(describeError(err));
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };
-  }, [project.id, describeError]);
+  }, [boundCloudId, project.id, describeError]);
 
   // 运行中定时轮询；结束一轮后刷新当前文档
   const running = state?.running ?? false;
@@ -114,26 +151,27 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
     if (first) setSelectedDocPath(first.path);
   }, [docs, selectedDocPath]);
 
+  const loadSelectedDoc = useCallback(
+    async (docPath: string) => {
+      setDocLoading(true);
+      try {
+        const res = await studioApi.readGameDesignerDoc(project.id, docPath);
+        setDoc(res);
+      } catch (err) {
+        setError(describeError(err));
+      } finally {
+        setDocLoading(false);
+      }
+    },
+    [describeError, project.id],
+  );
+
   const selectedRevision = selectedSummary?.revision;
   useEffect(() => {
     if (!selectedDocPath) return undefined;
-    let cancelled = false;
-    setDocLoading(true);
-    void studioApi
-      .readGameDesignerDoc(project.id, selectedDocPath)
-      .then((res) => {
-        if (!cancelled) setDoc(res);
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(describeError(err));
-      })
-      .finally(() => {
-        if (!cancelled) setDocLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [project.id, selectedDocPath, selectedRevision, describeError]);
+    void loadSelectedDoc(selectedDocPath);
+    return undefined;
+  }, [loadSelectedDoc, selectedDocPath, selectedRevision]);
 
   // 新消息到达时滚动到底部
   const messageCount = state?.messages.length ?? 0;
@@ -143,6 +181,67 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
   }, [messageCount, running]);
 
   const language = locale === "en" ? "en" : "zh";
+
+  const handleSwitchThread = async (nextThreadId: string) => {
+    if (!nextThreadId || nextThreadId === state?.threadId || hydrating || running) return;
+    setHydrating(true);
+    setError(null);
+    try {
+      const hydrated = await studioApi.hydrateGameDesigner(project.id, {
+        ...(boundCloudId ? { cloudProjectId: boundCloudId } : {}),
+        threadId: nextThreadId,
+        forceMessages: true,
+      });
+      setState(hydrated);
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setHydrating(false);
+    }
+  };
+
+  const handleResolveConflict = async (
+    conflictPath: string,
+    strategy: "adopt-cloud" | "keep-local",
+  ) => {
+    if (resolvingConflictPath) return;
+    setResolvingConflictPath(conflictPath);
+    setError(null);
+    try {
+      const next = await studioApi.resolveGameDesignerConflict(project.id, {
+        path: conflictPath,
+        strategy,
+      });
+      setState(next);
+      if (selectedDocPath === conflictPath || selectedSummary?.workspacePath === conflictPath) {
+        if (selectedDocPath) {
+          await loadSelectedDoc(selectedDocPath);
+        }
+      }
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setResolvingConflictPath(null);
+    }
+  };
+
+  const handleStartGameDev = async (engineKind: "godot" | "web") => {
+    if (startingEngine || running) return;
+    setStartingEngine(engineKind);
+    setError(null);
+    try {
+      const res = await studioApi.startGameDevFromPlanner(project.id, engineKind);
+      if (onStartedGameDev) {
+        onStartedGameDev({ project: res.project, engineKind });
+      } else {
+        onClose();
+      }
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setStartingEngine(null);
+    }
+  };
 
   const handleSend = async () => {
     const text = input.trim();
@@ -159,7 +258,6 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
         }),
       );
     } catch (err) {
-      // 发送失败时恢复输入，便于直接重试
       setInput(text);
       setError(describeError(err));
     } finally {
@@ -230,11 +328,12 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
   };
 
   const messages = state?.messages ?? [];
+  const threads = state?.threads ?? [];
   const cloudNotConnected = error === t.errorCloudNotConnected;
 
   return (
     <div className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ backgroundColor: "var(--ui-bg-app)" }}>
-      {/* 顶栏：标题 + 同步文档 + 返回工作台 */}
+      {/* 顶栏：标题 + 多策划线程切换 + 一键启动游戏开发（挂载文档上主画布） + 同步文档 + 返回工作台 */}
       <header
         className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-5"
         style={{ borderColor: "var(--ui-border)" }}
@@ -245,8 +344,71 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
           <span className="truncate" style={{ color: "var(--ui-text-muted)" }}>
             {project.name}
           </span>
+          {threads.length > 1 ? (
+            <label className="ml-2 inline-flex items-center gap-1 text-[11.5px]">
+              <span style={{ color: "var(--ui-text-muted)" }}>{t.threadLabel}</span>
+              <select
+                value={state?.threadId ?? ""}
+                disabled={hydrating || running}
+                onChange={(e) => void handleSwitchThread(e.target.value)}
+                className="max-w-[180px] rounded border px-2 py-0.5 text-[11.5px] outline-none"
+                style={{
+                  backgroundColor: "var(--ui-bg-surface)",
+                  borderColor: "var(--ui-border)",
+                  color: "var(--ui-text-primary)",
+                }}
+              >
+                {threads.map((th) => (
+                  <option key={th.id} value={th.id}>
+                    {th.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
         </div>
+
         <div className="flex items-center gap-1.5">
+          {docs.length > 0 ? (
+            <>
+              <button
+                type="button"
+                disabled={Boolean(startingEngine) || running}
+                onClick={() => void handleStartGameDev("godot")}
+                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-semibold disabled:opacity-40"
+                style={{
+                  backgroundColor: "var(--ui-accent)",
+                  color: "var(--ui-accent-fg)",
+                }}
+              >
+                {startingEngine === "godot" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Gamepad2 className="h-3.5 w-3.5" />
+                )}
+                <span>{startingEngine === "godot" ? t.startingDevBtn : t.startGodotDevBtn}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(startingEngine) || running}
+                onClick={() => void handleStartGameDev("web")}
+                className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11.5px] font-medium hover:bg-[var(--ui-bg-hover)] disabled:opacity-40"
+                style={{
+                  borderColor: "var(--ui-border-strong)",
+                  color: "var(--ui-text-primary)",
+                }}
+              >
+                {startingEngine === "web" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Globe className="h-3.5 w-3.5" />
+                )}
+                <span>{startingEngine === "web" ? t.startingDevBtn : t.startWebDevBtn}</span>
+              </button>
+            </>
+          ) : null}
+
           <button
             type="button"
             onClick={() => void handleSyncDocs()}
@@ -271,10 +433,10 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
       </header>
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* 左：立项文档 */}
+        {/* 左：立项文档与双端并发编辑冲突治理 */}
         <section className="flex min-w-0 flex-1 overflow-hidden">
           <nav
-            className="w-[220px] shrink-0 overflow-y-auto border-r px-2 py-3"
+            className="w-[232px] shrink-0 overflow-y-auto border-r px-2 py-3"
             style={{ borderColor: "var(--ui-border)" }}
           >
             <div className="px-2 pb-2 text-[11px] font-medium" style={{ color: "var(--ui-text-muted)" }}>
@@ -282,7 +444,7 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
             </div>
             {docs.length === 0 ? (
               <p className="px-2 text-[12px] leading-relaxed" style={{ color: "var(--ui-text-muted)" }}>
-                {t.docsEmpty}
+                {hydrating ? t.hydratingNotice : t.docsEmpty}
               </p>
             ) : (
               docs.map((d) => {
@@ -314,16 +476,47 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
             )}
             {state && state.syncConflicts.length > 0 ? (
               <div
-                className="mx-1 mt-3 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
-                style={{ borderColor: "var(--ui-border)", color: "var(--ui-warning)" }}
+                className="mx-1 mt-3 space-y-2 rounded-md border px-2 py-2 text-[11px] leading-snug"
+                style={{ borderColor: "var(--ui-warning)", color: "var(--ui-warning)" }}
               >
-                {t.syncConflicts}
-                <ul className="mt-1 space-y-0.5 font-mono">
-                  {state.syncConflicts.map((p) => (
-                    <li key={p} className="truncate" title={p}>
-                      {p}
-                    </li>
-                  ))}
+                <div>{t.syncConflicts}</div>
+                <ul className="space-y-2">
+                  {state.syncConflicts.map((p) => {
+                    const busy = resolvingConflictPath === p;
+                    return (
+                      <li key={p} className="space-y-1">
+                        <div className="truncate font-mono" title={p}>
+                          {p}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={Boolean(resolvingConflictPath)}
+                            onClick={() => void handleResolveConflict(p, "adopt-cloud")}
+                            className="rounded border px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--ui-bg-hover)] disabled:opacity-40"
+                            style={{
+                              borderColor: "var(--ui-border-strong)",
+                              color: "var(--ui-text-primary)",
+                            }}
+                          >
+                            {busy ? "…" : t.adoptCloudBtn}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(resolvingConflictPath)}
+                            onClick={() => void handleResolveConflict(p, "keep-local")}
+                            className="rounded border px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--ui-bg-hover)] disabled:opacity-40"
+                            style={{
+                              borderColor: "var(--ui-border)",
+                              color: "var(--ui-text-secondary)",
+                            }}
+                          >
+                            {t.keepLocalBtn}
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               </div>
             ) : null}
@@ -348,7 +541,7 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
                 style={{ color: "var(--ui-text-muted)" }}
               >
                 <ClipboardList className="h-8 w-8" strokeWidth={1.3} />
-                <span>{docLoading ? t.docLoading : t.docPlaceholder}</span>
+                <span>{docLoading || hydrating ? t.docLoading : t.docPlaceholder}</span>
               </div>
             )}
           </article>
@@ -360,7 +553,15 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
           style={{ borderColor: "var(--ui-border)" }}
         >
           <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[13.5px] leading-[1.65]">
-            {messages.length === 0 && !running ? (
+            {hydrating && messages.length === 0 ? (
+              <div
+                className="flex items-center justify-center gap-2 pt-10 text-[12.5px]"
+                style={{ color: "var(--ui-text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>{t.hydratingNotice}</span>
+              </div>
+            ) : messages.length === 0 && !running ? (
               <div className="pt-6 text-center">
                 <div className="text-[15px] font-semibold">{t.welcomeTitle}</div>
                 <p className="mt-2 text-[12.5px]" style={{ color: "var(--ui-text-muted)" }}>

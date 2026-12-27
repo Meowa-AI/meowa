@@ -3,10 +3,9 @@
 import React, { useRef, useState } from "react";
 import {
   BookOpen,
-  Compass,
+  FileText,
   Languages,
   Folder,
-  Gamepad2,
   Gift,
   Image,
   Images,
@@ -17,15 +16,17 @@ import {
   PanelsTopLeft,
   Send,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Store,
   Sun,
   SunDim,
   Workflow,
 } from "lucide-react";
+import { MEOWA_HELP_LINKS } from "../../shared/brand.js";
 import type { UiThemeMode } from "../../shared/contracts.js";
 import { useStudioPreferences } from "../i18n.js";
+import { openExternalLink } from "./HelpButton.js";
 import { PopoverMenu, PopoverMenuItem, PopoverMenuSeparator } from "./PopoverMenu.js";
 
 /** 图标栏条目标识（由宿主 app.tsx 决定具体行为：切换中栏 / 右侧开 Tab / 系统浏览器打开） */
@@ -75,7 +76,7 @@ interface RailEntry {
   readonly external?: boolean;
 }
 
-/** 图标栏分组（首组无标题） */
+/** 图标栏分组（首组无标题；Beta 版仅保留已真实打通的入口，隐藏未完成占位页） */
 const RAIL_GROUPS: readonly {
   readonly title: "groupCreate" | "groupCommunity" | null;
   readonly items: readonly RailEntry[];
@@ -85,14 +86,12 @@ const RAIL_GROUPS: readonly {
     items: [
       { id: "project", icon: Folder },
       { id: "assetLibrary", icon: Images },
-      { id: "materialMarket", icon: Store },
     ],
   },
   {
     title: "groupCreate",
     items: [
       { id: "canvas", icon: PanelsTopLeft },
-      { id: "featureGuide", icon: Compass },
       { id: "designer", icon: Sparkles },
       { id: "skills", icon: Image },
       { id: "workflows", icon: Workflow, external: true },
@@ -102,7 +101,6 @@ const RAIL_GROUPS: readonly {
   {
     title: "groupCommunity",
     items: [
-      { id: "gamePlaza", icon: Gamepad2 },
       { id: "templates", icon: LayoutDashboard },
       { id: "inviteRewards", icon: Gift, external: true },
       { id: "latestEvents", icon: Send, external: true },
@@ -323,6 +321,27 @@ function SettingsMenuButton(props: {
               shortcut={dict.locale.switchLabel}
               onClick={toggleLocale}
             />
+            <PopoverMenuSeparator />
+            {/* 项目内也可随时访问隐私政策、用户协议与当前版本号 */}
+            <PopoverMenuItem
+              icon={<ShieldCheck className="h-4 w-4" strokeWidth={1.7} />}
+              label={dict.help.privacy}
+              onClick={() => {
+                setMenuPos(null);
+                openExternalLink(MEOWA_HELP_LINKS.privacy);
+              }}
+            />
+            <PopoverMenuItem
+              icon={<FileText className="h-4 w-4" strokeWidth={1.7} />}
+              label={dict.help.terms}
+              onClick={() => {
+                setMenuPos(null);
+                openExternalLink(MEOWA_HELP_LINKS.terms);
+              }}
+            />
+            <div className="px-2.5 pb-1 pt-1.5 text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+              {dict.help.version} {__APP_VERSION__}
+            </div>
           </PopoverMenu>
         </div>
       ) : null}

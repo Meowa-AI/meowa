@@ -2,6 +2,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  BookmarkCheck,
+  BookmarkPlus,
+  Cloud,
+  CloudOff,
   Code2,
   ExternalLink,
   FileText,
@@ -10,17 +14,37 @@ import {
   GitBranch,
   History,
   LayoutGrid,
+  Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Workflow,
   X,
 } from "lucide-react";
-import { CanvasWorkbench, type CanvasRuntimeAdapter } from "@meowa/canvas-workbench";
-import type { ProjectState, WorkspaceFileNode } from "../../shared/contracts.js";
+import {
+  CanvasWorkbench,
+  type CanonicalCanvasElement,
+  type CanvasRuntimeAdapter,
+} from "@meowa/canvas-workbench";
+import type {
+  CloudCanvasProjectSummary,
+  MeowaV2WorkflowKind,
+} from "../../shared/cloud-v2-contract.js";
+import {
+  resolveProjectCloudId,
+  type ProjectState,
+  type WorkspaceFileNode,
+} from "../../shared/contracts.js";
 import type { CommitSourceKind, GameContextGraphView } from "../../shared/harness-contracts.js";
-import { buildCloudMediaProxyUrl, studioApi } from "../api.js";
+import {
+  buildCloudMediaProxyUrl,
+  buildLocalCasMediaUrl,
+  buildWorkspaceMediaUrl,
+  studioApi,
+} from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
 import { HarnessPipelineAndSkillsPanel } from "./HarnessPipelineAndSkillsPanel.js";
 import { LivePreviewPanel } from "./LivePreviewPanel.js";
@@ -52,7 +76,15 @@ interface WorkbenchPanelProps {
   readonly initialTab?: WorkbenchTabId;
   readonly onToggleMaximize: () => void;
   readonly onWorkspaceChanged?: () => void;
+  readonly onRequestTrustProject?: () => void;
   readonly onInsertChatMention?: (mentionToken: string) => void;
+  /** 云账号是否已连接（控制开启云同步横幅与画布 V2 云生图入口） */
+  readonly cloudConnected?: boolean;
+  /** 若当前工程绑定了云端项目，对应的 sync-manifest 实时摘要（用于识别 readOnly 等状态） */
+  readonly linkedCloudSummary?: CloudCanvasProjectSummary | null;
+  /** 项目元数据（如懒绑定、恢复云绑定）变更后刷新外层 activeProject */
+  readonly onProjectUpdated?: (nextProject: ProjectState) => void;
+  readonly onRequestCloudSignIn?: () => void;
   /** 额外打开的页面 Tab（追加在内置 Tab 之后） */
   readonly pageTabs?: readonly WorkbenchPageTab[];
   /** 外部切换 Tab 请求（图标栏点击画布 / Skill / 页面 Tab 时下发） */
@@ -72,12 +104,38 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
     initialTab = "canvas",
     onToggleMaximize,
     onWorkspaceChanged,
+    onRequestTrustProject,
     onInsertChatMention,
+    cloudConnected = false,
+    linkedCloudSummary = null,
+    onProjectUpdated,
+    onRequestCloudSignIn,
     pageTabs = [],
     focusRequest = null,
     onClosePageTab,
   } = props;
   const { dict, locale } = useStudioPreferences();
+
+  // 画布云端 V2 AI 生图弹窗状态与云绑定治理忙碌状态
+  const [cloudGenTarget, setCloudGenTarget] = useState<{
+    readonly boardId: string;
+    readonly isMainBoard: boolean;
+    readonly selectedNode?: CanonicalCanvasElement;
+    readonly worldX: number;
+    readonly worldY: number;
+  } | null>(null);
+  const [cloudGenWorkflow, setCloudGenWorkflow] =
+    useState<MeowaV2WorkflowKind>("image-generate");
+  const [cloudGenPrompt, setCloudGenPrompt] = useState("");
+  const [cloudGenPixelSize, setCloudGenPixelSize] = useState<32 | 64 | 128>(64);
+  const [cloudGenBusy, setCloudGenBusy] = useState(false);
+  const [cloudGenError, setCloudGenError] = useState<string | null>(null);
+  const [bindingBusy, setBindingBusy] = useState(false);
+  const [bindingError, setBindingError] = useState<string | null>(null);
+
+  const boundCloudId = resolveProjectCloudId(project);
+  const syncState = project.cloudBinding?.syncState;
+  const isCloudReadOnly = Boolean(linkedCloudSummary?.readOnly);
 
   const [activeTab, setActiveTab] = useState<WorkbenchTabId | `page:${string}`>(initialTab);
   // 响应外部切换请求（仅在 nonce 变化时生效，避免覆盖用户随后的手动切换）
@@ -99,6 +157,8 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
   const [fileContent, setFileContent] = useState<string>("");
   const [fileTruncated, setFileTruncated] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [savingFileToLib, setSavingFileToLib] = useState(false);
+  const [savedFileToLibPath, setSavedFileToLibPath] = useState<string | null>(null);
 
   // 语义血缘图谱与单调修订序列状态
   const [graphQuery, setGraphQuery] = useState("");
@@ -187,10 +247,60 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
           companionFilesBase64: params.companionFilesBase64,
         }),
       checkOrFixPixelArt: (params) => studioApi.checkOrFixPixelArt(project.id, params),
-      listCloudProjects: async () => (await studioApi.listCloudProjects()).projects,
+      listCloudProjects: async () =>
+        (await studioApi.listCloudProjects())
+          .projects as unknown as readonly Record<string, unknown>[],
       importCloudProject: async (cloudProjectId) =>
         (await studioApi.importCloudCanvasProject(project.id, cloudProjectId)).board,
-      resolveCloudMediaUrl: (cloudAssetId) => buildCloudMediaProxyUrl(cloudAssetId),
+      syncBoardToCloud:
+        !isCloudReadOnly && syncState !== "unavailable" && syncState !== "paused"
+          ? async (boardId) =>
+              (await studioApi.syncCanvasBoardToCloud(project.id, boardId)).board
+          : undefined,
+      pullBoardFromCloud:
+        syncState !== "unavailable" && syncState !== "paused"
+          ? async (boardId) =>
+              (await studioApi.pullCanvasBoardFromCloud(project.id, boardId)).board
+          : undefined,
+      resolveCloudMediaUrl: (cloudAssetIdOrUrl) => buildCloudMediaProxyUrl(cloudAssetIdOrUrl),
+      resolveLocalCasMediaUrl: (sha256) => buildLocalCasMediaUrl(sha256),
+      resolveWorkspaceFileUrl: (relativePath) => buildWorkspaceMediaUrl(project.id, relativePath),
+      hydrateCloudNodeSource: async (boardId, elementId) =>
+        studioApi.hydrateCloudCanvasNode(project.id, boardId, elementId),
+      saveElementToPersonalLibrary: async (boardId, elementId) => {
+        await studioApi.ingestCanvasElementToLibrary({
+          projectId: project.id,
+          boardId,
+          elementId,
+        });
+      },
+      dropPersonalLibraryItem: async ({ itemId, boardId, worldX, worldY }) => {
+        if (!project.trustedAt) {
+          onRequestTrustProject?.();
+          throw new Error("Project is untrusted");
+        }
+        try {
+          const res = await studioApi.materializeLibraryItemToProject(project.id, {
+            itemId,
+            placeOnBoard: true,
+            boardId,
+            worldX,
+            worldY,
+          });
+          onWorkspaceChanged?.();
+          const latestBoard =
+            res.board ?? (await studioApi.getCanvasBoard(project.id, boardId)).board;
+          return {
+            board: latestBoard,
+            ...(res.addedElementId ? { addedElementId: res.addedElementId } : {}),
+          };
+        } catch (err) {
+          if ((err as { code?: string }).code === "PROJECT_UNTRUSTED") {
+            onRequestTrustProject?.();
+          }
+          throw err;
+        }
+      },
       setDraftStatus: async (draftId, active, meta) => {
         await studioApi
           .setCanvasDraftState(project.id, {
@@ -203,6 +313,22 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
           .catch(() => undefined);
       },
       onInsertChatMention,
+      onElementsDeleted: async (_boardId, elementIds) => {
+        await Promise.all(
+          elementIds.map((id) =>
+            studioApi.markPendingCanvasElementDeleted(project.id, id).catch(() => undefined),
+          ),
+        );
+      },
+      onOpenCloudGenerate: (req) => {
+        setCloudGenError(null);
+        setCloudGenWorkflow(
+          req.selectedNode?.type === "image" && req.selectedNode.workspaceBinding?.relativePath
+            ? "pixelate"
+            : "image-generate",
+        );
+        setCloudGenTarget(req);
+      },
       onJumpToSceneEntry: (engine, targetPath) => {
         setActiveTab("preview");
         if (engine === "godot") {
@@ -212,8 +338,111 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
         }
       },
     }),
-    [onInsertChatMention, project.id],
+    [
+      isCloudReadOnly,
+      onInsertChatMention,
+      onRequestTrustProject,
+      onWorkspaceChanged,
+      project.id,
+      project.trustedAt,
+      syncState,
+    ],
   );
+
+  const handleEnableCloudSync = async () => {
+    if (bindingBusy) return;
+    setBindingBusy(true);
+    setBindingError(null);
+    try {
+      const res = await studioApi.lazyBindProjectToCloud(project.id);
+      onProjectUpdated?.(res.project);
+      onWorkspaceChanged?.();
+    } catch (err) {
+      setBindingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBindingBusy(false);
+    }
+  };
+
+  const handleRecoverBinding = async (action: "convert-to-local" | "recreate-cloud") => {
+    if (bindingBusy) return;
+    setBindingBusy(true);
+    setBindingError(null);
+    try {
+      const res = await studioApi.recoverProjectCloudBinding(project.id, action);
+      onProjectUpdated?.(res.project);
+      onWorkspaceChanged?.();
+    } catch (err) {
+      setBindingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBindingBusy(false);
+    }
+  };
+
+  const handleSubmitCloudGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cloudGenTarget || cloudGenBusy) return;
+    if (!cloudConnected) {
+      onRequestCloudSignIn?.();
+      return;
+    }
+
+    const needsSourceImage =
+      cloudGenWorkflow === "pixelate" || cloudGenWorkflow === "remove-background";
+    const sourceRelPath =
+      cloudGenTarget.selectedNode?.type === "image"
+        ? cloudGenTarget.selectedNode.workspaceBinding?.relativePath
+        : undefined;
+
+    if (needsSourceImage && !sourceRelPath) {
+      setCloudGenError(dict.canvasCloudGenerate.noSelectedImageError);
+      return;
+    }
+
+    const trimmedPrompt = cloudGenPrompt.trim();
+    const payload: Record<string, unknown> = {};
+    if (cloudGenWorkflow === "image-generate") {
+      payload.prompt = trimmedPrompt || "Game art sprite";
+      payload.resolution = "1K";
+      payload.aspect_ratio = "1:1";
+    } else if (cloudGenWorkflow === "pixel-exact-generate") {
+      payload.prompt = trimmedPrompt || "Crisp pixel art sprite";
+      payload.width = cloudGenPixelSize;
+      payload.height = cloudGenPixelSize;
+    } else if (cloudGenWorkflow === "sfx-generate" || cloudGenWorkflow === "music-generate") {
+      payload.prompt = trimmedPrompt || "Retro arcade game sound";
+    }
+
+    setCloudGenBusy(true);
+    setCloudGenError(null);
+    try {
+      await studioApi.runCanvasBoardV2Workflow(project.id, cloudGenTarget.boardId, {
+        workflow: cloudGenWorkflow,
+        ...(trimmedPrompt ? { promptText: trimmedPrompt } : {}),
+        ...(needsSourceImage && sourceRelPath ? { localInputPath: sourceRelPath } : {}),
+        payload,
+        targetSubdir:
+          cloudGenWorkflow === "sfx-generate" || cloudGenWorkflow === "music-generate"
+            ? "assets/audio"
+            : "assets/sprites",
+        worldX: cloudGenTarget.worldX,
+        worldY: cloudGenTarget.worldY,
+      });
+      // 若主画布生图触发了首次懒绑定云项目，同步刷新上层 activeProject
+      if (!boundCloudId && cloudGenTarget.isMainBoard) {
+        const list = await studioApi.listProjects().catch(() => null);
+        const refreshed = list?.projects.find((p) => p.id === project.id);
+        if (refreshed) onProjectUpdated?.(refreshed);
+      }
+      setCloudGenTarget(null);
+      setCloudGenPrompt("");
+      onWorkspaceChanged?.();
+    } catch (err) {
+      setCloudGenError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCloudGenBusy(false);
+    }
+  };
 
   return (
     <section
@@ -428,12 +657,60 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                           color: "var(--ui-text-secondary)",
                         }}
                       >
-                        <span>{selectedPath}</span>
-                        {fileTruncated ? (
-                          <span style={{ color: "var(--ui-warning)" }}>
-                            {dict.workbench.truncatedNotice}
-                          </span>
-                        ) : null}
+                        <span className="truncate">{selectedPath}</span>
+                        <div className="flex items-center gap-2">
+                          {/\.(png|webp|gif|jpe?g|wav|ogg|mp3)$/iu.test(selectedPath) ? (
+                            <button
+                              type="button"
+                              disabled={savingFileToLib}
+                              onClick={() => {
+                                setSavingFileToLib(true);
+                                void studioApi
+                                  .ingestWorkspaceFilesToLibrary({
+                                    projectId: project.id,
+                                    relativePaths: [selectedPath],
+                                  })
+                                  .then(() => {
+                                    setSavedFileToLibPath(selectedPath);
+                                    window.setTimeout(() => {
+                                      setSavedFileToLibPath((cur) =>
+                                        cur === selectedPath ? null : cur,
+                                      );
+                                    }, 2200);
+                                  })
+                                  .catch(() => undefined)
+                                  .finally(() => setSavingFileToLib(false));
+                              }}
+                              className="inline-flex items-center gap-1 rounded border px-2 py-0.5 font-sans text-[11px] font-medium disabled:opacity-50"
+                              style={{
+                                borderColor:
+                                  savedFileToLibPath === selectedPath
+                                    ? "var(--ui-success)"
+                                    : "var(--ui-border-strong)",
+                                color:
+                                  savedFileToLibPath === selectedPath
+                                    ? "var(--ui-success)"
+                                    : "var(--ui-text-primary)",
+                              }}
+                            >
+                              {savedFileToLibPath === selectedPath ? (
+                                <BookmarkCheck className="h-3 w-3" />
+                              ) : (
+                                <BookmarkPlus className="h-3 w-3" />
+                              )}
+                              <span>
+                                {savedFileToLibPath === selectedPath
+                                  ? dict.workbench.savedFileToLibraryBtn
+                                  : dict.workbench.saveFileToLibraryBtn}
+                              </span>
+                            </button>
+                          ) : null}
+                          {fileTruncated ? (
+                            <span style={{ color: "var(--ui-warning)" }}>
+                              {dict.workbench.truncatedNotice}
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
                       <pre
                         className="flex-1 overflow-auto p-3.5 font-mono text-xs leading-relaxed"
@@ -622,11 +899,337 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
             )}
           </div>
         ) : activeTab === "canvas" ? (
-          <CanvasWorkbench
-            adapter={canvasAdapter}
-            locale={locale}
-            workspaceRevision={workspaceRevision}
-          />
+          <div className="flex h-full w-full flex-col overflow-hidden">
+            {/* 云端项目绑定状态横幅（只读保护 / 远端 404 恢复 / 切号暂停 / 本地工程显式开启云同步） */}
+            {syncState === "unavailable" ? (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2 text-xs"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-warning)",
+                  color: "var(--ui-warning)",
+                }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <CloudOff className="h-3.5 w-3.5 shrink-0" />
+                  <span>{dict.cloudBindingBanner.unavailableNotice}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={bindingBusy}
+                    onClick={() => void handleRecoverBinding("convert-to-local")}
+                    className="rounded border px-2.5 py-1 text-[11px] font-medium disabled:opacity-40"
+                    style={{
+                      borderColor: "var(--ui-border-strong)",
+                      color: "var(--ui-text-primary)",
+                      backgroundColor: "var(--ui-bg-surface)",
+                    }}
+                  >
+                    {dict.cloudBindingBanner.convertToLocalBtn}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bindingBusy}
+                    onClick={() => void handleRecoverBinding("recreate-cloud")}
+                    className="rounded px-2.5 py-1 text-[11px] font-semibold disabled:opacity-40"
+                    style={{
+                      backgroundColor: "var(--ui-accent)",
+                      color: "var(--ui-accent-fg)",
+                    }}
+                  >
+                    {dict.cloudBindingBanner.recreateCloudBtn}
+                  </button>
+                </div>
+              </div>
+            ) : syncState === "paused" ? (
+              <div
+                className="flex items-center gap-2 border-b px-3.5 py-1.5 text-xs"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-border)",
+                  color: "var(--ui-text-secondary)",
+                }}
+              >
+                <CloudOff className="h-3.5 w-3.5 shrink-0" />
+                <span>{dict.cloudBindingBanner.pausedAccountMismatch}</span>
+              </div>
+            ) : isCloudReadOnly ? (
+              <div
+                className="flex items-center gap-2 border-b px-3.5 py-1.5 text-xs"
+                style={{
+                  backgroundColor: "var(--ui-bg-elevated)",
+                  borderColor: "var(--ui-border)",
+                  color: "var(--ui-text-secondary)",
+                }}
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+                <span>{dict.cloudBindingBanner.readOnlyNotice}</span>
+              </div>
+            ) : !boundCloudId && cloudConnected ? (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-1.5 text-xs"
+                style={{
+                  backgroundColor: "var(--ui-bg-muted)",
+                  borderColor: "var(--ui-border)",
+                  color: "var(--ui-text-secondary)",
+                }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <Cloud className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ui-accent)" }} />
+                  <span>{dict.cloudBindingBanner.enableCloudSyncHint}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={bindingBusy}
+                  onClick={() => void handleEnableCloudSync()}
+                  className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-semibold disabled:opacity-40"
+                  style={{
+                    backgroundColor: "var(--ui-accent)",
+                    color: "var(--ui-accent-fg)",
+                  }}
+                >
+                  {bindingBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                  <span>
+                    {bindingBusy
+                      ? dict.cloudBindingBanner.enablingCloudSyncBtn
+                      : dict.cloudBindingBanner.enableCloudSyncBtn}
+                  </span>
+                </button>
+              </div>
+            ) : null}
+
+            {bindingError ? (
+              <div
+                className="border-b px-3.5 py-1.5 text-xs"
+                style={{
+                  borderColor: "var(--ui-danger)",
+                  color: "var(--ui-danger)",
+                  backgroundColor: "var(--ui-bg-surface)",
+                }}
+              >
+                {bindingError}
+              </div>
+            ) : null}
+
+            <div className="min-h-0 flex-1 overflow-hidden">
+              <CanvasWorkbench
+                adapter={canvasAdapter}
+                locale={locale}
+                workspaceRevision={workspaceRevision}
+              />
+            </div>
+
+            {/* 画布云端 V2 AI 生图与加工弹窗（主画布自动同步写云端 ChatThread 与 outputs/materialize，子画布保持本地隔离） */}
+            {cloudGenTarget ? (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={dict.canvasCloudGenerate.modalTitle}
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+                onClick={() => {
+                  if (!cloudGenBusy) setCloudGenTarget(null);
+                }}
+              >
+                <div
+                  className="w-full max-w-[460px] rounded-2xl border p-5 shadow-2xl"
+                  style={{
+                    backgroundColor: "var(--ui-bg-surface)",
+                    borderColor: "var(--ui-border-strong)",
+                    color: "var(--ui-text-primary)",
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="h-4 w-4" style={{ color: "var(--ui-accent)" }} />
+                      <h3 className="text-[15px] font-semibold">
+                        {dict.canvasCloudGenerate.modalTitle}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={cloudGenBusy}
+                      onClick={() => setCloudGenTarget(null)}
+                      className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-hover)]"
+                      style={{ color: "var(--ui-text-muted)" }}
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div
+                    className="mt-3 rounded-lg border px-3 py-2 text-[11.5px] font-medium"
+                    style={{
+                      backgroundColor: "var(--ui-bg-elevated)",
+                      borderColor: cloudGenTarget.isMainBoard
+                        ? "var(--ui-accent)"
+                        : "var(--ui-border)",
+                      color: cloudGenTarget.isMainBoard
+                        ? "var(--ui-accent)"
+                        : "var(--ui-text-secondary)",
+                    }}
+                  >
+                    {cloudGenTarget.isMainBoard
+                      ? dict.canvasCloudGenerate.mainBoardSyncBadge
+                      : dict.canvasCloudGenerate.subBoardLocalBadge}
+                  </div>
+
+                  <form className="mt-3.5 space-y-3 text-[12.5px]" onSubmit={(e) => void handleSubmitCloudGenerate(e)}>
+                    <div>
+                      <label className="mb-1 block font-medium">
+                        {dict.canvasCloudGenerate.workflowLabel}
+                      </label>
+                      <select
+                        value={cloudGenWorkflow}
+                        disabled={cloudGenBusy}
+                        onChange={(e) =>
+                          setCloudGenWorkflow(e.target.value as MeowaV2WorkflowKind)
+                        }
+                        className="w-full rounded-lg border px-3 py-2 outline-none"
+                        style={{
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          borderColor: "var(--ui-border-strong)",
+                          color: "var(--ui-text-primary)",
+                        }}
+                      >
+                        <option value="image-generate">
+                          {dict.canvasCloudGenerate.wfImageGenerate}
+                        </option>
+                        <option value="pixel-exact-generate">
+                          {dict.canvasCloudGenerate.wfPixelExact}
+                        </option>
+                        <option value="pixelate">
+                          {dict.canvasCloudGenerate.wfPixelate}
+                        </option>
+                        <option value="remove-background">
+                          {dict.canvasCloudGenerate.wfRemoveBg}
+                        </option>
+                        <option value="sfx-generate">
+                          {dict.canvasCloudGenerate.wfSfx}
+                        </option>
+                        <option value="music-generate">
+                          {dict.canvasCloudGenerate.wfMusic}
+                        </option>
+                      </select>
+                    </div>
+
+                    {cloudGenWorkflow === "pixel-exact-generate" ? (
+                      <div>
+                        <label className="mb-1 block font-medium">
+                          {dict.canvasCloudGenerate.pixelSizeLabel}
+                        </label>
+                        <div className="flex gap-2">
+                          {([32, 64, 128] as const).map((sz) => (
+                            <button
+                              key={sz}
+                              type="button"
+                              onClick={() => setCloudGenPixelSize(sz)}
+                              className="rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold"
+                              style={{
+                                borderColor:
+                                  cloudGenPixelSize === sz
+                                    ? "var(--ui-accent)"
+                                    : "var(--ui-border)",
+                                backgroundColor:
+                                  cloudGenPixelSize === sz
+                                    ? "var(--ui-accent-soft)"
+                                    : "var(--ui-bg-elevated)",
+                              }}
+                            >
+                              {sz}×{sz}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {cloudGenWorkflow === "pixelate" ||
+                    cloudGenWorkflow === "remove-background" ? (
+                      <div
+                        className="rounded-lg border px-3 py-2 text-[12px]"
+                        style={{
+                          borderColor: "var(--ui-border)",
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          color: "var(--ui-text-secondary)",
+                        }}
+                      >
+                        {cloudGenTarget.selectedNode?.type === "image" &&
+                        cloudGenTarget.selectedNode.workspaceBinding?.relativePath ? (
+                          <span>
+                            {dict.canvasCloudGenerate.selectedSourceLabel}{" "}
+                            <code className="font-mono">
+                              {cloudGenTarget.selectedNode.workspaceBinding.relativePath}
+                            </code>
+                          </span>
+                        ) : (
+                          <span style={{ color: "var(--ui-warning)" }}>
+                            {dict.canvasCloudGenerate.noSelectedImageError}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="mb-1 block font-medium">
+                          {dict.canvasCloudGenerate.promptLabel}
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={cloudGenPrompt}
+                          disabled={cloudGenBusy}
+                          onChange={(e) => setCloudGenPrompt(e.target.value)}
+                          placeholder={dict.canvasCloudGenerate.promptPlaceholder}
+                          className="w-full resize-none rounded-lg border px-3 py-2 outline-none"
+                          style={{
+                            backgroundColor: "var(--ui-bg-elevated)",
+                            borderColor: "var(--ui-border-strong)",
+                            color: "var(--ui-text-primary)",
+                          }}
+                        />
+                      </div>
+                    )}
+
+                    {cloudGenError ? (
+                      <div className="text-[12px]" style={{ color: "var(--ui-danger)" }}>
+                        {cloudGenError}
+                      </div>
+                    ) : null}
+
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={cloudGenBusy}
+                        onClick={() => setCloudGenTarget(null)}
+                        className="rounded-lg border px-3.5 py-1.5 font-medium"
+                        style={{
+                          borderColor: "var(--ui-border)",
+                          color: "var(--ui-text-secondary)",
+                        }}
+                      >
+                        {dict.canvasCloudGenerate.cancelBtn}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={cloudGenBusy}
+                        className="inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 font-semibold disabled:opacity-40"
+                        style={{
+                          backgroundColor: "var(--ui-accent)",
+                          color: "var(--ui-accent-fg)",
+                        }}
+                      >
+                        {cloudGenBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                        <span>
+                          {cloudGenBusy
+                            ? dict.canvasCloudGenerate.submittingBtn
+                            : dict.canvasCloudGenerate.submitBtn}
+                        </span>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            ) : null}
+          </div>
         ) : activePageTab ? (
           <div className="h-full w-full overflow-y-auto">{activePageTab.content}</div>
         ) : null}
