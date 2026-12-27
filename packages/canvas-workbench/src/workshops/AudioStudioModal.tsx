@@ -10,6 +10,8 @@ import { useCanvasWorkbench } from "../context/CanvasWorkbenchContext.js";
 
 export interface AudioStudioModalProps {
   readonly assetId: string;
+  /** 标记该节点已关联云端或外部音频资产，避免 8-bit 合成器在未确认时误覆写原音乐/音效 */
+  readonly hasExternalAudio?: boolean;
   readonly onCompiled: (compiledFiles: readonly string[], preset: SfxSynthPreset) => void;
   readonly onClose: () => void;
 }
@@ -24,7 +26,7 @@ const PRESETS: readonly SfxSynthPreset[] = [
 ];
 
 export function AudioStudioModal(props: AudioStudioModalProps): React.ReactElement {
-  const { assetId, onCompiled, onClose } = props;
+  const { assetId, hasExternalAudio = false, onCompiled, onClose } = props;
   const { adapter, copy } = useCanvasWorkbench();
   const draftId = useId();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -35,6 +37,8 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
   const [fadeInMs, setFadeInMs] = useState(5);
   const [fadeOutMs, setFadeOutMs] = useState(35);
   const [normalizePeakDb, setNormalizePeakDb] = useState(-1);
+  const [hasExistingSynthSource, setHasExistingSynthSource] = useState(false);
+  const [confirmOverwriteExternal, setConfirmOverwriteExternal] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -44,6 +48,9 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
     void adapter.readSplitSource(assetId).then((loaded) => {
       if (cancelled || !loaded || loaded.manifest.format !== "audio-split") return;
       const doc = loaded.manifest.audioDoc;
+      if (doc.sourceMode === "synth") {
+        setHasExistingSynthSource(true);
+      }
       if (doc.synth?.preset) setPreset(doc.synth.preset);
       if (doc.synth?.seed !== undefined) setSeed(doc.synth.seed);
       if (doc.synth?.durationMs !== undefined) setDurationMs(doc.synth.durationMs);
@@ -56,6 +63,8 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
       void adapter.setDraftStatus(draftId, false);
     };
   }, [adapter, assetId, draftId]);
+
+  const overwriteGuardActive = hasExternalAudio && !hasExistingSynthSource && !confirmOverwriteExternal;
 
   useEffect(() => {
     void adapter.setDraftStatus(draftId, dirty, {
@@ -155,7 +164,12 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
   ]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={copy.audioModalTitle}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6"
+    >
       <div
         className="flex w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{
@@ -186,9 +200,9 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || overwriteGuardActive}
               onClick={() => void handleSaveAndCompile()}
-              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium"
+              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{
                 backgroundColor: "var(--ui-accent)",
                 color: "var(--ui-accent-fg)",
@@ -202,6 +216,29 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
             </button>
           </div>
         </header>
+
+        {hasExternalAudio && !hasExistingSynthSource ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs"
+            style={{
+              borderColor: "var(--ui-border)",
+              backgroundColor: "var(--ui-bg-elevated)",
+              color: "var(--ui-warning)",
+            }}
+          >
+            <span>
+              当前音频节点关联了云端或外部音频资产；直接保存将用 8-bit 合成音效覆盖原文件。
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+              <input
+                type="checkbox"
+                checked={confirmOverwriteExternal}
+                onChange={(e) => setConfirmOverwriteExternal(e.target.checked)}
+              />
+              <span>确认以 8-bit 合成覆盖</span>
+            </label>
+          </div>
+        ) : null}
 
         {notice ? (
           <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-success)" }}>

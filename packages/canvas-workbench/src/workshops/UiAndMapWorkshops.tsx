@@ -2,6 +2,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Grid, LayoutTemplate, Plus, Save, Trash2, X } from "lucide-react";
 import {
+  decodeBase64Bytes,
   encodeBase64Bytes,
   encodeRgbaToPngBytes,
   type MeowaUiWidgetKind,
@@ -119,7 +120,12 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
   const selected = widgets.find((w) => w.id === selectedId);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={copy.uiModalTitle}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6"
+    >
       <div
         className="flex h-[80vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{
@@ -449,6 +455,39 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
   const mapDraftId = useId();
   const isPaintingRef = useRef(false);
 
+  // 打开地图工坊时自动从分层源工程恢复已保存的地形网格，避免重开重置丢失上次绘制内容
+  useEffect(() => {
+    let cancelled = false;
+    void adapter.readSplitSource(assetId).then((loaded) => {
+      if (cancelled || !loaded) return;
+      const gridB64 = loaded.companionFilesBase64?.["map_grid.json"];
+      if (!gridB64) return;
+      try {
+        const text = new TextDecoder().decode(decodeBase64Bytes(gridB64));
+        const parsed = JSON.parse(text) as { cols?: number; rows?: number; cells?: unknown };
+        if (
+          parsed.cols === cols &&
+          parsed.rows === rows &&
+          Array.isArray(parsed.cells) &&
+          parsed.cells.length === cols * rows
+        ) {
+          const restored = new Uint8Array(cols * rows);
+          for (let i = 0; i < restored.length; i += 1) {
+            const v = Number(parsed.cells[i]);
+            restored[i] = Number.isFinite(v) && v >= 0 && v <= 3 ? v : 1;
+          }
+          setGrid(restored);
+          setDirty(false);
+        }
+      } catch {
+        // 忽略格式异常的网格缓存
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [adapter, assetId, cols, rows]);
+
   useEffect(() => {
     void adapter.setDraftStatus(mapDraftId, dirty, {
       kind: "workshop-draft",
@@ -545,6 +584,9 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
       const w = cols * tilePx;
       const h = rows * tilePx;
       const pngBytes = await encodeRgbaToPngBytes(buildMapRgba(), w, h);
+      const gridJsonBytes = new TextEncoder().encode(
+        JSON.stringify({ cols, rows, cells: Array.from(grid) }),
+      );
       const res = await adapter.saveSplitSourceAndCompile({
         assetId,
         manifest: {
@@ -570,8 +612,10 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
         },
         companionFilesBase64: {
           "map_frame0.png": encodeBase64Bytes(pngBytes),
+          "map_grid.json": encodeBase64Bytes(gridJsonBytes),
         },
       });
+      setDirty(false);
       onCompiled(res.compiledFiles, cols, rows);
     } finally {
       setSaving(false);
@@ -579,7 +623,12 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={copy.mapModalTitle}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6"
+    >
       <div
         className="flex w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{

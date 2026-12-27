@@ -90,3 +90,22 @@ export {
   type SplitPixelFrameEntry,
   type SplitPixelLayerEntry,
 } from "./splitSourceCompiler.js";
+
+export {
+  BUILTIN_PIXEL_PALETTES,
+  computeOpaqueBoundsRgba,
+  generateNormalMapRgba,
+  pixelateLocalRgba,
+  removeBackgroundLocalRgba,
+  splitSpriteComponentsRgba,
+  type LocalRemoveBgMode,
+  type LocalRemoveBgOptions,
+  type OpaquePixelBounds,
+  type SplitComponentItem,
+} from "./localImageAlgorithms.js";
+
+export {
+  bakeLocalVfxFrames,
+  type LocalVfxBakeOptions,
+  type LocalVfxPresetKind,
+} from "./localVfxEngine.js";

@@ -192,7 +192,12 @@ export function SpriteAnimationWorkshopModal(
   }, [adapter, anchor, assetId, copy.compiledNoticePrefix, fps, frames, loop, onCompiled, size]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={copy.animModalTitle}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6"
+    >
       <div
         className="flex h-[80vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{

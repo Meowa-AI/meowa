@@ -18,7 +18,10 @@ export const WEB_CANONICAL_NODE_TYPES = [
   "parallax",
   "ui",
   "local-animation-node",
+  "layered-image-node",
   "workflow-node",
+  "character-reskin-node",
+  "paperdoll-node",
   "group",
 ] as const;
 
@@ -61,6 +64,14 @@ export interface CanvasNodeBase {
   readonly locked?: boolean;
   readonly parentGroupId?: string;
   readonly workspaceBinding?: WorkspaceFileBinding;
+  /** Local-First 本地 CAS SHA-256 指纹（0ms 本机零延迟读取） */
+  readonly localCasSha256?: string;
+  /** 云端规范媒体地址 */
+  readonly cloudMediaUrl?: string;
+  /** 云端缩略图地址 */
+  readonly cloudThumbUrl?: string;
+  /** 生成提示词或资产描述摘要 */
+  readonly promptExcerpt?: string;
 }
 
 export interface CanvasDocumentNode extends CanvasNodeBase {
@@ -148,6 +159,8 @@ export interface CanonicalCanvasBoard {
   readonly title: string;
   readonly revision: number;
   readonly cloudProjectId?: string;
+  readonly cloudRevision?: number;
+  readonly cloudSyncState?: "local-only" | "synced" | "dirty" | "syncing" | "conflict";
   readonly elements: readonly CanonicalCanvasElement[];
 }
 
@@ -199,7 +212,21 @@ export interface CanvasRuntimeAdapter {
   }>;
   listCloudProjects(): Promise<readonly Record<string, unknown>[]>;
   importCloudProject(cloudProjectId: string): Promise<CanonicalCanvasBoard>;
-  resolveCloudMediaUrl(cloudAssetId: string): string;
+  syncBoardToCloud?(boardId: string): Promise<CanonicalCanvasBoard>;
+  pullBoardFromCloud?(boardId: string): Promise<CanonicalCanvasBoard>;
+  resolveCloudMediaUrl(cloudAssetIdOrUrl: string): string;
+  resolveLocalCasMediaUrl?(sha256: string): string;
+  resolveWorkspaceFileUrl?(relativePath: string): string;
+  hydrateCloudNodeSource?(boardId: string, elementId: string): Promise<{ readonly hydrated: boolean }>;
+  /** 将当前画布上的图像/序列帧/音频节点一键收藏至本地个人素材库 */
+  saveElementToPersonalLibrary?(boardId: string, elementId: string): Promise<void>;
+  /** 将拖拽到画布视口世界坐标的个人素材库条目物化落盘并放置到画布 */
+  dropPersonalLibraryItem?(params: {
+    readonly itemId: string;
+    readonly boardId: string;
+    readonly worldX: number;
+    readonly worldY: number;
+  }): Promise<{ readonly board: CanonicalCanvasBoard; readonly addedElementId?: string }>;
   setDraftStatus(
     draftId: string,
     active: boolean,
@@ -211,6 +238,16 @@ export interface CanvasRuntimeAdapter {
   ): Promise<void>;
   onInsertChatMention?(mentionToken: string): void;
   onJumpToSceneEntry?(engine: "godot" | "web", targetPath: string): void;
+  /** 当用户在画布上删除节点时回调（用于标记在途 V2 生成占位或目标节点已被删除，防终态复活） */
+  onElementsDeleted?(boardId: string, elementIds: readonly string[]): Promise<void> | void;
+  /** 打开云端 V2 AI 生图/加工面板（main 主画布自动写云端对话记录，子画布走本地隔离） */
+  onOpenCloudGenerate?(params: {
+    readonly boardId: string;
+    readonly isMainBoard: boolean;
+    readonly selectedNode?: CanonicalCanvasElement;
+    readonly worldX: number;
+    readonly worldY: number;
+  }): void;
 }
 
 /** 画布与子工坊完整双语文案结构 */
@@ -280,6 +317,10 @@ export interface CanvasWorkbenchCopy {
   readonly advTargetFpsLabel: string;
   readonly advOutpaintMarginLabel: string;
   readonly advWorkflowDagLabel: string;
+  readonly saveToLibraryBtn: string;
+  readonly savedToLibraryBtn: string;
+  readonly dropLibraryHint: string;
+  readonly cloudGenerateBtn: string;
 }
 
 export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
@@ -348,6 +389,10 @@ export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
   advTargetFpsLabel: "目标帧率 (FPS)",
   advOutpaintMarginLabel: "智能扩图外延边距 (px)",
   advWorkflowDagLabel: "V2 异步资产管线 DAG 节点序列",
+  saveToLibraryBtn: "收藏到我的素材",
+  savedToLibraryBtn: "已入个人库",
+  dropLibraryHint: "松开即可将素材复制到工程并放入画布",
+  cloudGenerateBtn: "AI 云生图",
 };
 
 export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
@@ -416,4 +461,8 @@ export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
   advTargetFpsLabel: "Target FPS",
   advOutpaintMarginLabel: "Outpaint Margin (px)",
   advWorkflowDagLabel: "V2 Async Pipeline DAG Steps",
+  saveToLibraryBtn: "Save to My Library",
+  savedToLibraryBtn: "Saved to Library",
+  dropLibraryHint: "Drop to copy asset into project and place on canvas",
+  cloudGenerateBtn: "AI Generate",
 };

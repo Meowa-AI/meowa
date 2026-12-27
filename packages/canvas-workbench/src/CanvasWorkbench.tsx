@@ -1,4 +1,4 @@
-// @meowa/canvas-workbench 顶层工作台组件（整合无限画布、双向策划案/数值表编辑器、美术/音频/UI/地图工坊与云画布导入）
+// @meowa/canvas-workbench 顶层工作台组件（整合无限画布、双向策划案/数值表编辑器、端侧零延迟去背/像素化/VFX工坊、美术/音频/UI/地图工坊与云画布同步）
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { CloudDownload, X } from "lucide-react";
 import {
@@ -15,6 +15,7 @@ import type {
 import { InfiniteCanvas, type OpenWorkshopRequest } from "./viewport/InfiniteCanvas.js";
 import { AdvancedWebNodeModal } from "./workshops/AdvancedWebNodeModal.js";
 import { AudioStudioModal } from "./workshops/AudioStudioModal.js";
+import { LocalToolkitAndVfxModal } from "./workshops/LocalToolkitAndVfxModal.js";
 import { PixelEditorModal } from "./workshops/PixelEditorModal.js";
 import { SpineWorkshopModal } from "./workshops/SpineWorkshopModal.js";
 import { SpriteAnimationWorkshopModal } from "./workshops/SpriteAnimationWorkshopModal.js";
@@ -90,6 +91,27 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
     }
   };
 
+  // 打开工坊前，若该节点来自网页版云画布且尚未在本地 .meowa/sources/<id>/ 建源，自动从本地 CAS / 云端按需水合无损源
+  const handleRequestOpenWorkshop = useCallback(
+    async (req: OpenWorkshopRequest) => {
+      if (
+        activeBoard &&
+        adapter.hydrateCloudNodeSource &&
+        (req.kind === "pixel" ||
+          req.kind === "anim" ||
+          req.kind === "local-fx" ||
+          req.kind === "audio") &&
+        (req.node.cloudMediaUrl ||
+          req.node.localCasSha256 ||
+          (req.node.type === "image" && req.node.media.cloudAssetId))
+      ) {
+        await adapter.hydrateCloudNodeSource(activeBoard.id, req.node.id).catch(() => undefined);
+      }
+      setActiveWorkshop(req);
+    },
+    [activeBoard, adapter],
+  );
+
   if (!activeBoard) {
     return <div className="flex h-full items-center justify-center text-xs opacity-60">...</div>;
   }
@@ -103,8 +125,30 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
           void adapter.getBoard(boardId).then((b) => setActiveBoard(b));
         }}
         onChangeBoard={handleBoardEdited}
-        onOpenWorkshop={(req) => setActiveWorkshop(req)}
+        onExternalBoardReplaced={(nextBoard) => {
+          setActiveBoard(nextBoard);
+          setBoards((prev) => prev.map((b) => (b.id === nextBoard.id ? nextBoard : b)));
+        }}
+        onOpenWorkshop={(req) => void handleRequestOpenWorkshop(req)}
         onOpenCloudImport={() => void openCloudImportModal()}
+        onSyncToCloud={
+          adapter.syncBoardToCloud && activeBoard.cloudProjectId
+            ? async () => {
+                const synced = await adapter.syncBoardToCloud!(activeBoard.id);
+                setActiveBoard(synced);
+                setBoards((prev) => prev.map((b) => (b.id === synced.id ? synced : b)));
+              }
+            : undefined
+        }
+        onPullFromCloud={
+          adapter.pullBoardFromCloud && activeBoard.cloudProjectId
+            ? async () => {
+                const pulled = await adapter.pullBoardFromCloud!(activeBoard.id);
+                setActiveBoard(pulled);
+                setBoards((prev) => prev.map((b) => (b.id === pulled.id ? pulled : b)));
+              }
+            : undefined
+        }
       />
 
       {/* 双向 GDD 与数值表弹窗 */}
@@ -122,6 +166,96 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
           boardId={activeBoard.id}
           node={activeWorkshop.node}
           onSaved={() => void reloadBoards(activeBoard.id)}
+          onClose={() => setActiveWorkshop(null)}
+        />
+      ) : null}
+
+      {/* 端侧零延迟去背景、像素化、战斗特效 VFX、2D 法线与自动拆件工坊 */}
+      {activeWorkshop?.kind === "local-fx" && activeWorkshop.node.type === "image" ? (
+        <LocalToolkitAndVfxModal
+          node={activeWorkshop.node}
+          sourceImageUrl={
+            activeWorkshop.node.localCasSha256 && adapter.resolveLocalCasMediaUrl
+              ? adapter.resolveLocalCasMediaUrl(activeWorkshop.node.localCasSha256)
+              : activeWorkshop.node.workspaceBinding?.relativePath &&
+                  adapter.resolveWorkspaceFileUrl &&
+                  /\.(png|webp|gif|jpe?g)$/iu.test(activeWorkshop.node.workspaceBinding.relativePath)
+                ? adapter.resolveWorkspaceFileUrl(activeWorkshop.node.workspaceBinding.relativePath)
+                : activeWorkshop.node.cloudMediaUrl
+                  ? adapter.resolveCloudMediaUrl(activeWorkshop.node.cloudMediaUrl)
+                  : activeWorkshop.node.media.cloudAssetId
+                    ? adapter.resolveCloudMediaUrl(activeWorkshop.node.media.cloudAssetId)
+                    : null
+          }
+          onAppliedSingle={(res) => {
+            const targetNode = activeWorkshop.node;
+            if (targetNode.type !== "image") return;
+            const isMultiFrame = res.frameCount > 1;
+            const cols = isMultiFrame ? Math.max(1, Math.ceil(Math.sqrt(res.frameCount))) : 1;
+            const rows = isMultiFrame ? Math.max(1, Math.ceil(res.frameCount / cols)) : 1;
+            handleBoardEdited({
+              ...activeBoard,
+              elements: activeBoard.elements.map((el) =>
+                el.id === targetNode.id && el.type === "image"
+                  ? {
+                      ...el,
+                      ...(res.primaryCasSha256 ? { localCasSha256: res.primaryCasSha256 } : {}),
+                      media: {
+                        ...el.media,
+                        kind: isMultiFrame ? "animated-image" : "static-image",
+                        naturalWidth: res.width,
+                        naturalHeight: res.height,
+                        revision: el.media.revision + 1,
+                        ...(isMultiFrame
+                          ? {
+                              frameGrid: {
+                                rows,
+                                columns: cols,
+                                frameCount: res.frameCount,
+                                fps: res.fps,
+                              },
+                            }
+                          : {}),
+                      },
+                      workspaceBinding: res.compiledFiles[0]
+                        ? { schemaVersion: 1, relativePath: res.compiledFiles[0] }
+                        : el.workspaceBinding,
+                    }
+                  : el,
+              ),
+            });
+          }}
+          onAppliedSplitComponents={(parts) => {
+            const targetNode = activeWorkshop.node;
+            const newNodes = parts.map((p, idx) => ({
+              id: `${targetNode.id}_split_${Date.now().toString(36).slice(-4)}_${idx}`,
+              type: "image" as const,
+              title: p.title,
+              x: targetNode.x + targetNode.width + 40 + (idx % 4) * 160,
+              y: targetNode.y + Math.floor(idx / 4) * 160,
+              width: 144,
+              height: 152,
+              ...(p.primaryCasSha256 ? { localCasSha256: p.primaryCasSha256 } : {}),
+              media: {
+                kind: "static-image" as const,
+                revision: 1,
+                naturalWidth: p.width,
+                naturalHeight: p.height,
+              },
+              presentation: {
+                sampling:
+                  targetNode.type === "image" ? targetNode.presentation.sampling : ("nearest" as const),
+              },
+              workspaceBinding: {
+                schemaVersion: 1 as const,
+                relativePath: p.compiledPath,
+              },
+            }));
+            handleBoardEdited({
+              ...activeBoard,
+              elements: [...activeBoard.elements, ...newNodes],
+            });
+          }}
           onClose={() => setActiveWorkshop(null)}
         />
       ) : null}
@@ -214,6 +348,9 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
       {activeWorkshop?.kind === "audio" ? (
         <AudioStudioModal
           assetId={activeWorkshop.node.id}
+          hasExternalAudio={Boolean(
+            activeWorkshop.node.cloudMediaUrl || activeWorkshop.node.localCasSha256,
+          )}
           onCompiled={(files) => {
             if (files[0]) {
               handleBoardEdited({
@@ -300,7 +437,12 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
 
       {/* 云端老用户画布导入弹窗 */}
       {cloudImportOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={copy.cloudImportTitle}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] p-6 backdrop-blur-[2px]"
+        >
           <div
             className="flex max-h-[75vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border shadow-2xl"
             style={{
@@ -332,7 +474,7 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
               ) : (
                 cloudProjects.map((proj, idx) => {
                   const pid = String(proj.id ?? proj.project_id ?? idx);
-                  const pname = String(proj.name ?? proj.title ?? pid);
+                  const pname = String(proj.title ?? proj.name ?? pid);
                   return (
                     <div
                       key={pid}

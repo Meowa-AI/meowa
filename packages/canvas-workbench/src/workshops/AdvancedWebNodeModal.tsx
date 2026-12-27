@@ -18,6 +18,12 @@ export interface AdvancedWebNodeModalProps {
   readonly onClose: () => void;
 }
 
+/** 将内部协议节点类型映射为用户可见的安全展示标签（严禁暴露底层供应商模型名） */
+function formatDisplayNodeType(nodeType: string): string {
+  if (nodeType === "seedance-frame-node") return "video-frame-node";
+  return nodeType;
+}
+
 export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.ReactElement {
   const { node, onSavePayload, onClose } = props;
   const { copy } = useCanvasWorkbench();
@@ -43,7 +49,12 @@ export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.Re
   });
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={node.title ?? formatDisplayNodeType(node.type)}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(31,28,24,0.32)] backdrop-blur-[2px] p-6"
+    >
       <div
         className="flex w-full max-w-lg flex-col overflow-hidden rounded-xl border shadow-2xl"
         style={{
@@ -59,7 +70,7 @@ export function AdvancedWebNodeModal(props: AdvancedWebNodeModalProps): React.Re
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Sparkles className="h-4 w-4" style={{ color: "var(--ui-accent)" }} />
             <span>
-              {node.title ?? node.id} ({node.type})
+              {node.title ?? node.id} ({formatDisplayNodeType(node.type)})
             </span>
           </div>
           <button type="button" onClick={onClose} className="rounded p-1 hover:opacity-80">

@@ -3,19 +3,29 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AtSign,
   Bone,
+  BookmarkCheck,
+  BookmarkPlus,
+  CheckCircle2,
   CloudDownload,
+  CloudUpload,
   ExternalLink,
   FileText,
   Film,
   FolderKanban,
   Grid,
   Image as ImageIcon,
+  Layers,
   LayoutTemplate,
   Maximize,
+  Pause,
+  Play,
+  RefreshCw,
   Sparkles,
   Table2,
   Trash2,
+  UserCheck,
   Volume2,
+  Wand2,
 } from "lucide-react";
 import { useCanvasWorkbench } from "../context/CanvasWorkbenchContext.js";
 import type {
@@ -23,6 +33,7 @@ import type {
   CanonicalCanvasElement,
   CanvasDocumentNode,
   CanvasImageNode,
+  CanvasSceneEntryNode,
   CanvasTableNode,
 } from "../types.js";
 
@@ -32,6 +43,7 @@ export interface OpenWorkshopRequest {
     | "table"
     | "pixel"
     | "anim"
+    | "local-fx"
     | "spine"
     | "audio"
     | "ui"
@@ -45,8 +57,12 @@ export interface InfiniteCanvasProps {
   readonly boards: readonly CanonicalCanvasBoard[];
   readonly onSelectBoard: (boardId: string) => void;
   readonly onChangeBoard: (nextBoard: CanonicalCanvasBoard) => void;
+  /** 当外部动作（如拖拽投放个人素材）已在服务端原子保存画布时，直接同步内存画布而不重复触发防抖写盘 */
+  readonly onExternalBoardReplaced?: (nextBoard: CanonicalCanvasBoard) => void;
   readonly onOpenWorkshop: (req: OpenWorkshopRequest) => void;
   readonly onOpenCloudImport: () => void;
+  readonly onSyncToCloud?: () => Promise<void>;
+  readonly onPullFromCloud?: () => Promise<void>;
 }
 
 /** 纯函数计算节点是否落在当前可见世界视口包络盒内（供视口裁剪与单元测试共用） */
@@ -82,10 +98,17 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
     boards,
     onSelectBoard,
     onChangeBoard,
+    onExternalBoardReplaced,
     onOpenWorkshop,
     onOpenCloudImport,
+    onSyncToCloud,
+    onPullFromCloud,
   } = props;
   const { adapter, copy } = useCanvasWorkbench();
+  const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
+  const [savingLibraryNodeId, setSavingLibraryNodeId] = useState<string | null>(null);
+  const [savedLibraryNodeId, setSavedLibraryNodeId] = useState<string | null>(null);
+  const [isLibraryDragOver, setIsLibraryDragOver] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [viewSize, setViewSize] = useState({ width: 1200, height: 800 });
@@ -202,12 +225,14 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedIds.size === 0) return;
+    const deletedIds = [...selectedIds];
     onChangeBoard({
       ...board,
       elements: board.elements.filter((el) => !selectedIds.has(el.id)),
     });
     setSelectedIds(new Set());
-  }, [board, onChangeBoard, selectedIds]);
+    void adapter.onElementsDeleted?.(board.id, deletedIds);
+  }, [adapter, board, onChangeBoard, selectedIds]);
 
   // 快捷键：Ctrl+G 编组、Delete 删除选中
   useEffect(() => {
@@ -538,6 +563,78 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
             <ToolbarBtn label={copy.groupBtn} onClick={handleGroupSelected} />
           ) : null}
 
+          {selectedIds.size === 1
+            ? (() => {
+                const onlyId = [...selectedIds][0];
+                const onlyEl = board.elements.find((e) => e.id === onlyId);
+                if (!onlyEl) return null;
+                const canSaveToLib =
+                  Boolean(adapter.saveElementToPersonalLibrary) &&
+                  (onlyEl.type === "image" || onlyEl.type === "audio");
+                const isJustSaved = savedLibraryNodeId === onlyEl.id;
+                return (
+                  <>
+                    {onlyEl.type === "image" ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenWorkshop({ kind: "local-fx", node: onlyEl })}
+                        className="inline-flex items-center gap-1 rounded border px-2.5 py-1 text-xs font-medium"
+                        style={{
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          borderColor: "var(--ui-accent)",
+                          color: "var(--ui-accent)",
+                        }}
+                      >
+                        <Wand2 className="h-3.5 w-3.5" />
+                        <span>Local FX / Remove BG</span>
+                      </button>
+                    ) : null}
+                    {canSaveToLib ? (
+                      <button
+                        type="button"
+                        disabled={savingLibraryNodeId === onlyEl.id}
+                        onClick={() => {
+                          if (!adapter.saveElementToPersonalLibrary) return;
+                          setSavingLibraryNodeId(onlyEl.id);
+                          void adapter
+                            .saveElementToPersonalLibrary(board.id, onlyEl.id)
+                            .then(() => {
+                              setSavedLibraryNodeId(onlyEl.id);
+                              window.setTimeout(() => {
+                                setSavedLibraryNodeId((cur) =>
+                                  cur === onlyEl.id ? null : cur,
+                                );
+                              }, 2200);
+                            })
+                            .catch(() => undefined)
+                            .finally(() => setSavingLibraryNodeId(null));
+                        }}
+                        className="inline-flex items-center gap-1 rounded border px-2.5 py-1 text-xs font-medium disabled:opacity-50"
+                        style={{
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          borderColor: isJustSaved
+                            ? "var(--ui-success)"
+                            : "var(--ui-border-strong)",
+                          color: isJustSaved
+                            ? "var(--ui-success)"
+                            : "var(--ui-text-primary)",
+                        }}
+                      >
+                        {isJustSaved ? (
+                          <BookmarkCheck className="h-3.5 w-3.5" />
+                        ) : (
+                          <BookmarkPlus className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {isJustSaved ? copy.savedToLibraryBtn : copy.saveToLibraryBtn}
+                        </span>
+                      </button>
+                    ) : null}
+                  </>
+                );
+              })()
+            : null}
+
           {selectedIds.size > 0 && adapter.onInsertChatMention ? (
             <button
               type="button"
@@ -565,6 +662,37 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
             </button>
           ) : null}
 
+          {adapter.onOpenCloudGenerate ? (
+            <button
+              type="button"
+              onClick={() => {
+                const centerWorld = screenToWorld(
+                  (viewportRef.current?.getBoundingClientRect().left ?? 0) + viewSize.width * 0.45,
+                  (viewportRef.current?.getBoundingClientRect().top ?? 0) + viewSize.height * 0.42,
+                );
+                const onlyId = selectedIds.size === 1 ? [...selectedIds][0] : undefined;
+                const selectedNode = onlyId
+                  ? board.elements.find((e) => e.id === onlyId)
+                  : undefined;
+                adapter.onOpenCloudGenerate?.({
+                  boardId: board.id,
+                  isMainBoard: board.id === "main",
+                  ...(selectedNode ? { selectedNode } : {}),
+                  worldX: Math.round(centerWorld.x / 8) * 8,
+                  worldY: Math.round(centerWorld.y / 8) * 8,
+                });
+              }}
+              className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-semibold"
+              style={{
+                backgroundColor: "var(--ui-accent)",
+                color: "var(--ui-accent-fg)",
+              }}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{copy.cloudGenerateBtn}</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
             onClick={onOpenCloudImport}
@@ -577,6 +705,54 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
             <CloudDownload className="h-3.5 w-3.5" />
             <span>{copy.importCloudBtn}</span>
           </button>
+
+          {board.id === "main" && board.cloudProjectId && (onSyncToCloud || onPullFromCloud) ? (
+            <div className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px]" style={{ borderColor: "var(--ui-border-strong)" }}>
+              <CheckCircle2
+                className="h-3 w-3"
+                style={{
+                  color:
+                    board.cloudSyncState === "dirty"
+                      ? "var(--ui-warning)"
+                      : "var(--ui-success)",
+                }}
+              />
+              <span className="font-mono opacity-80">
+                {board.cloudSyncState === "dirty"
+                  ? "Local Dirty"
+                  : `Cloud v${String(board.cloudRevision ?? 1)}`}
+              </span>
+              {onPullFromCloud ? (
+                <button
+                  type="button"
+                  disabled={cloudSyncBusy}
+                  onClick={() => {
+                    setCloudSyncBusy(true);
+                    void onPullFromCloud().finally(() => setCloudSyncBusy(false));
+                  }}
+                  title="Pull latest from Web Canvas"
+                  className="rounded p-0.5 hover:opacity-80 disabled:opacity-40"
+                >
+                  <RefreshCw className={`h-3 w-3 ${cloudSyncBusy ? "animate-spin" : ""}`} />
+                </button>
+              ) : null}
+              {onSyncToCloud ? (
+                <button
+                  type="button"
+                  disabled={cloudSyncBusy}
+                  onClick={() => {
+                    setCloudSyncBusy(true);
+                    void onSyncToCloud().finally(() => setCloudSyncBusy(false));
+                  }}
+                  title="Push changes to Web Canvas"
+                  className="rounded p-0.5 hover:opacity-80 disabled:opacity-40"
+                  style={{ color: "var(--ui-accent)" }}
+                >
+                  <CloudUpload className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
           <button
             type="button"
@@ -694,6 +870,55 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
           interactionRef.current = null;
           setMarqueeWorldRect(null);
         }}
+        onDragOver={(e) => {
+          if (
+            !adapter.dropPersonalLibraryItem ||
+            !Array.from(e.dataTransfer.types).includes("application/x-meowa-library-item")
+          ) {
+            return;
+          }
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "copy";
+          if (!isLibraryDragOver) {
+            setIsLibraryDragOver(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+          setIsLibraryDragOver(false);
+        }}
+        onDrop={(e) => {
+          setIsLibraryDragOver(false);
+          if (!adapter.dropPersonalLibraryItem) return;
+          const raw = e.dataTransfer.getData("application/x-meowa-library-item");
+          if (!raw) return;
+          e.preventDefault();
+          try {
+            const parsed = JSON.parse(raw) as { itemId?: string };
+            if (!parsed?.itemId) return;
+            const world = screenToWorld(e.clientX, e.clientY);
+            void adapter
+              .dropPersonalLibraryItem({
+                itemId: parsed.itemId,
+                boardId: board.id,
+                worldX: world.x,
+                worldY: world.y,
+              })
+              .then((res) => {
+                if (onExternalBoardReplaced) {
+                  onExternalBoardReplaced(res.board);
+                } else {
+                  onChangeBoard(res.board);
+                }
+                if (res.addedElementId) {
+                  setSelectedIds(new Set([res.addedElementId]));
+                }
+              })
+              .catch(() => undefined);
+          } catch {
+            // 忽略非法拖拽载荷
+          }
+        }}
         className="relative flex-1 overflow-hidden"
         style={{
           backgroundColor: "var(--ui-bg-canvas)",
@@ -797,6 +1022,27 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
           ) : null}
         </div>
 
+        {/* 拖拽个人素材库卡片悬停时的视觉落点引导层 */}
+        {isLibraryDragOver ? (
+          <div
+            className="pointer-events-none absolute inset-3 flex items-start justify-center rounded-xl border-2 border-dashed pt-4"
+            style={{
+              borderColor: "var(--ui-accent)",
+              backgroundColor: "rgba(65, 166, 246, 0.06)",
+            }}
+          >
+            <span
+              className="rounded-full px-3 py-1 text-xs font-semibold shadow"
+              style={{
+                backgroundColor: "var(--ui-accent)",
+                color: "var(--ui-accent-fg)",
+              }}
+            >
+              {copy.dropLibraryHint}
+            </span>
+          </div>
+        ) : null}
+
         {/* 右下角视口裁剪实时指标角标 */}
         <div
           className="pointer-events-none absolute right-3 bottom-3 rounded border px-2.5 py-1 font-mono text-[11px] opacity-85"
@@ -836,6 +1082,72 @@ function CanvasNodeCardBody(props: {
 }): React.ReactElement {
   const { element, onAction } = props;
   const { adapter, copy } = useCanvasWorkbench();
+  const [audioPlaying, setAudioPlaying] = useState(false);
+  const [animFrameIdx, setAnimFrameIdx] = useState(0);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (audioElRef.current) {
+        audioElRef.current.pause();
+        audioElRef.current = null;
+      }
+    };
+  }, []);
+
+  // 精灵表序列帧内联步进预览定时器
+  const frameGrid = element.type === "image" ? element.media.frameGrid : undefined;
+  useEffect(() => {
+    if (!frameGrid || frameGrid.frameCount <= 1) return undefined;
+    const intervalMs = Math.max(50, Math.round(1000 / Math.max(1, frameGrid.fps ?? 10)));
+    const timer = window.setInterval(() => {
+      setAnimFrameIdx((cur) => (cur + 1) % frameGrid.frameCount);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [frameGrid]);
+
+  // 三级 Local-First 0ms 媒体 URL 优先级解析：本地 CAS -> 本地工作区烘焙产物 -> 本地云缓存代理
+  const resolveBestVisualUrl = (): string | null => {
+    if (element.localCasSha256 && adapter.resolveLocalCasMediaUrl) {
+      return adapter.resolveLocalCasMediaUrl(element.localCasSha256);
+    }
+    if (
+      element.workspaceBinding?.relativePath &&
+      adapter.resolveWorkspaceFileUrl &&
+      /\.(png|webp|gif|jpe?g)$/iu.test(element.workspaceBinding.relativePath)
+    ) {
+      return adapter.resolveWorkspaceFileUrl(element.workspaceBinding.relativePath);
+    }
+    if (element.cloudThumbUrl) {
+      return adapter.resolveCloudMediaUrl(element.cloudThumbUrl);
+    }
+    if (element.cloudMediaUrl && element.type !== "audio" && element.type !== "spine") {
+      return adapter.resolveCloudMediaUrl(element.cloudMediaUrl);
+    }
+    if (element.type === "image" && element.media.cloudAssetId) {
+      return adapter.resolveCloudMediaUrl(element.media.cloudAssetId);
+    }
+    return null;
+  };
+
+  const resolveBestAudioUrl = (): string | null => {
+    if (element.localCasSha256 && adapter.resolveLocalCasMediaUrl) {
+      return adapter.resolveLocalCasMediaUrl(element.localCasSha256);
+    }
+    if (
+      element.workspaceBinding?.relativePath &&
+      adapter.resolveWorkspaceFileUrl &&
+      /\.(wav|ogg|mp3)$/iu.test(element.workspaceBinding.relativePath)
+    ) {
+      return adapter.resolveWorkspaceFileUrl(element.workspaceBinding.relativePath);
+    }
+    const rawAudioUrl =
+      element.cloudMediaUrl ??
+      ("payload" in element && typeof element.payload.audioUrl === "string"
+        ? element.payload.audioUrl
+        : undefined);
+    return rawAudioUrl ? adapter.resolveCloudMediaUrl(rawAudioUrl) : null;
+  };
 
   if (element.type === "group") {
     return (
@@ -845,6 +1157,8 @@ function CanvasNodeCardBody(props: {
       </div>
     );
   }
+
+  const visualUrl = resolveBestVisualUrl();
 
   return (
     <>
@@ -930,10 +1244,30 @@ function CanvasNodeCardBody(props: {
             </div>
           </div>
         ) : element.type === "image" ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-1.5">
-            {element.media.cloudAssetId ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-1.5 overflow-hidden">
+            {visualUrl && frameGrid && frameGrid.columns > 1 ? (
+              <div
+                aria-label={element.title ?? element.id}
+                className="h-24 w-24 shrink-0 rounded"
+                style={{
+                  backgroundImage: `url("${visualUrl}")`,
+                  backgroundSize: `${frameGrid.columns * 100}% ${frameGrid.rows * 100}%`,
+                  backgroundPosition: `${
+                    frameGrid.columns > 1
+                      ? ((animFrameIdx % frameGrid.columns) / (frameGrid.columns - 1)) * 100
+                      : 0
+                  }% ${
+                    frameGrid.rows > 1
+                      ? (Math.floor(animFrameIdx / frameGrid.columns) / (frameGrid.rows - 1)) * 100
+                      : 0
+                  }%`,
+                  imageRendering:
+                    element.presentation.sampling === "nearest" ? "pixelated" : "auto",
+                }}
+              />
+            ) : visualUrl ? (
               <img
-                src={adapter.resolveCloudMediaUrl(element.media.cloudAssetId)}
+                src={visualUrl}
                 alt={element.title ?? element.id}
                 className="max-h-28 max-w-full object-contain"
                 style={{
@@ -962,21 +1296,100 @@ function CanvasNodeCardBody(props: {
                 : ""}
             </div>
           </div>
+        ) : element.type === "audio" ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2">
+            {(() => {
+              const audioUrl = resolveBestAudioUrl();
+              const dur =
+                typeof element.payload.durationSeconds === "number"
+                  ? `${element.payload.durationSeconds.toFixed(1)}s`
+                  : typeof element.payload.preset === "string"
+                    ? element.payload.preset
+                    : "Audio";
+              return (
+                <>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (audioPlaying) {
+                        audioElRef.current?.pause();
+                        setAudioPlaying(false);
+                        return;
+                      }
+                      if (!audioUrl) {
+                        onAction();
+                        return;
+                      }
+                      const player = new Audio(audioUrl);
+                      audioElRef.current = player;
+                      setAudioPlaying(true);
+                      player.onended = () => setAudioPlaying(false);
+                      player.onerror = () => setAudioPlaying(false);
+                      void player.play().catch(() => setAudioPlaying(false));
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium"
+                    style={{
+                      backgroundColor: "var(--ui-accent)",
+                      color: "var(--ui-accent-fg)",
+                    }}
+                  >
+                    {audioPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                    <span>{audioPlaying ? copy.pauseBtn : copy.playBtn}</span>
+                    <span className="font-mono opacity-85">{dur}</span>
+                  </button>
+                  {element.workspaceBinding ? (
+                    <div className="w-full truncate text-center font-mono text-[10px] opacity-70">
+                      {element.workspaceBinding.relativePath}
+                    </div>
+                  ) : null}
+                </>
+              );
+            })()}
+          </div>
         ) : (
-          <div className="flex flex-1 flex-col justify-between">
-            <div className="font-mono text-[11px] opacity-80">Canonical: {element.type}</div>
-            {element.workspaceBinding ? (
-              <div className="truncate font-mono text-[10px] opacity-70">
-                {element.workspaceBinding.relativePath}
+          <div className="flex flex-1 flex-col justify-between overflow-hidden">
+            {visualUrl ? (
+              <div className="flex flex-1 items-center justify-center overflow-hidden pb-1">
+                <img
+                  src={visualUrl}
+                  alt={element.title ?? element.id}
+                  className="max-h-24 max-w-full rounded object-contain"
+                />
               </div>
             ) : (
-              <div className="text-[10px] opacity-60">{copy.readOnlyFallbackNotice}</div>
+              <div className="font-mono text-[11px] opacity-80">
+                {element.type === "seedance-frame-node" ? "video-frame-node" : element.type}
+              </div>
             )}
+            <div className="flex items-center justify-between gap-1 truncate font-mono text-[10px] opacity-75">
+              <span className="truncate">
+                {element.workspaceBinding?.relativePath ?? summarizeExtendedWebNode(element)}
+              </span>
+            </div>
           </div>
         )}
       </div>
     </>
   );
+}
+
+/** 提取高阶网页复合节点（角色换皮工作区、纸娃娃衣橱、多层图层、UI、地图）的规格摘要 */
+function summarizeExtendedWebNode(el: Exclude<CanonicalCanvasElement, CanvasImageNode | CanvasDocumentNode | CanvasTableNode | CanvasSceneEntryNode>): string {
+  if (el.type === "character-reskin-node") {
+    const cr = el.payload.characterReskin as { actions?: Record<string, unknown> } | undefined;
+    const count = cr?.actions ? Object.keys(cr.actions).length : 0;
+    return `Character Workspace · ${count} actions`;
+  }
+  if (el.type === "paperdoll-node") {
+    const pd = el.payload.paperdoll as { items?: unknown[] } | undefined;
+    return `Paperdoll Wardrobe · ${Array.isArray(pd?.items) ? pd.items.length : 0} clips`;
+  }
+  if (el.type === "layered-image-node") {
+    const li = el.payload.layeredImage as { layers?: unknown[] } | undefined;
+    return `Layered Image · ${Array.isArray(li?.layers) ? li.layers.length : 0} layers`;
+  }
+  return el.type;
 }
 
 function NodeTypeIcon(props: { readonly type: CanonicalCanvasElement["type"] }) {
@@ -998,6 +1411,11 @@ function NodeTypeIcon(props: { readonly type: CanonicalCanvasElement["type"] }) 
     case "animation-node":
     case "local-animation-node":
       return <Film className="h-3.5 w-3.5 shrink-0" />;
+    case "layered-image-node":
+      return <Layers className="h-3.5 w-3.5 shrink-0" />;
+    case "character-reskin-node":
+    case "paperdoll-node":
+      return <UserCheck className="h-3.5 w-3.5 shrink-0" />;
     default:
       return <Sparkles className="h-3.5 w-3.5 shrink-0" />;
   }
