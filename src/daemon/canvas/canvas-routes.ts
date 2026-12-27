@@ -1,11 +1,15 @@
 // 注册项目级 Canonical 画布、双向 GDD/数值表、分层源工程无头烘焙与云画布导入 REST 路由
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import type { MeowaSplitSourceManifest } from "@meowa/godot-exporters";
 import type {
   CanonicalCanvasBoard,
   GameDataTableDocument,
 } from "../../shared/canvas-contract.js";
+import type { LocalFirstCloudSyncEngine } from "../meowa-cloud/local-first-sync.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
+import { assertRealPathInsideWorkspace } from "../workspace/write-coordinator.js";
 import {
   parseDelimitedTextToTable,
   type CanvasWorkspaceService,
@@ -14,13 +18,14 @@ import {
 export interface RegisterCanvasRoutesOptions {
   readonly projects: ProjectRegistry;
   readonly canvasService: CanvasWorkspaceService;
+  readonly localFirstSync?: LocalFirstCloudSyncEngine;
 }
 
 export function registerCanvasRoutes(
   app: FastifyInstance,
   options: RegisterCanvasRoutesOptions,
 ): void {
-  const { projects, canvasService } = options;
+  const { projects, canvasService, localFirstSync } = options;
 
   app.get<{ Params: { projectId: string } }>(
     "/projects/:projectId/canvas/boards",
@@ -258,5 +263,99 @@ export function registerCanvasRoutes(
         : null,
     );
     return { ok: true };
+  });
+
+  // 手动立即将本地画布推送回网页版云端（带 SHA-256 秒传去重与乐观锁三方合并）
+  app.post<{ Params: { projectId: string; boardId: string } }>(
+    "/projects/:projectId/canvas/boards/:boardId/sync-cloud",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      if (!localFirstSync) return reply.code(503).send({ error: "Local-First sync engine not active" });
+      try {
+        const board = await localFirstSync.syncBoardToCloudNow(project, request.params.boardId);
+        return { board };
+      } catch (err) {
+        return reply
+          .code(409)
+          .send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  // 从网页版云端拉取最新画布节点增量合并至本地画布
+  app.post<{ Params: { projectId: string; boardId: string } }>(
+    "/projects/:projectId/canvas/boards/:boardId/pull-cloud",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      if (!localFirstSync) return reply.code(503).send({ error: "Local-First sync engine not active" });
+      try {
+        const board = await localFirstSync.pullBoardFromCloud(project, request.params.boardId);
+        return { board };
+      } catch (err) {
+        return reply
+          .code(400)
+          .send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  // 双击云端节点打开工坊时，按需将本地 CAS 或云端原始图像/音频水合进 .meowa/sources/<elementId>/
+  app.post<{
+    Params: { projectId: string; boardId: string };
+    Body: { elementId: string };
+  }>("/projects/:projectId/canvas/boards/:boardId/hydrate-node", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      return await canvasService.hydrateSplitSourceFromCloudNode(
+        project,
+        request.params.boardId,
+        request.body.elementId,
+      );
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // 本地工作区媒体文件 0ms 零延迟预览流（供画布卡片渲染本地已烘焙贴图与音频，强制限制在工程根目录内）
+  app.get<{
+    Params: { projectId: string };
+    Querystring: { path: string };
+  }>("/workspace-media/:projectId", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      const cleanRel = (request.query.path ?? "").replace(/^res:\/\//iu, "").replace(/^\/+/u, "");
+      const { targetFullPath } = await assertRealPathInsideWorkspace(
+        project.workspacePath,
+        cleanRel,
+      );
+      const ext = path.extname(targetFullPath).toLowerCase();
+      const mimeMap: Record<string, string> = {
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".wav": "audio/wav",
+        ".ogg": "audio/ogg",
+        ".mp3": "audio/mpeg",
+        ".mp4": "video/mp4",
+      };
+      const mime = mimeMap[ext];
+      if (!mime) {
+        return reply.code(403).send({ error: "Unsupported workspace preview media extension" });
+      }
+      const bytes = await readFile(targetFullPath);
+      return reply.type(mime).header("cache-control", "no-cache").send(bytes);
+    } catch (err) {
+      return reply
+        .code(404)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 }

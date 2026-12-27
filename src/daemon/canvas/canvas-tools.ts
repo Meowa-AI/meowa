@@ -1,13 +1,31 @@
 // 面向内置 Pi 与全部 BYOS CLI 统一暴露的同源画布读写、像素质检修复与无头 Godot 资源烘焙 MCP 工具集
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { SfxSynthPreset } from "@meowa/godot-exporters";
+import {
+  bakeLocalVfxFrames,
+  compileRgbaFramesToGodotResFiles,
+  computeOpaqueBoundsRgba,
+  decodePngBytesToRgba,
+  encodeRgbaToPngBytes,
+  generateNormalMapRgba,
+  removeBackgroundLocalRgba,
+  splitSpriteComponentsRgba,
+  type LocalRemoveBgMode,
+  type LocalVfxPresetKind,
+  type SfxSynthPreset,
+} from "@meowa/godot-exporters";
 import type {
   CanonicalCanvasElement,
   GameDataTableDocument,
 } from "../../shared/canvas-contract.js";
 import type { ProjectState } from "../../shared/contracts.js";
 import type { RegisteredMeowaTool } from "../mcp/mcp-hub.js";
+import {
+  assertRealPathInsideWorkspace,
+  type WorkspaceWriteCoordinator,
+} from "../workspace/write-coordinator.js";
 import type { CanvasWorkspaceService } from "./canvas-service.js";
 
 function jsonResult(payload: unknown) {
@@ -20,6 +38,7 @@ function jsonResult(payload: unknown) {
 export function createCanvasRegisteredTools(
   project: ProjectState,
   canvasService: CanvasWorkspaceService,
+  coordinator?: WorkspaceWriteCoordinator,
 ): RegisteredMeowaTool[] {
   return [
     {
@@ -261,6 +280,235 @@ export function createCanvasRegisteredTools(
               applyFix: true,
             }),
           );
+        },
+      }),
+    },
+    {
+      readOnlySafe: false,
+      definition: defineTool({
+        name: "meowa_local_remove_background",
+        label: "Instant Local Background Removal (0 Credits)",
+        description:
+          "Remove solid, green-screen, magenta, or noisy alpha backgrounds from a workspace PNG locally in milliseconds with zero network latency or credit cost. Protects interior highlights in 'auto-edge-flood' mode and returns exact non-transparent collision bounds.",
+        parameters: Type.Object({
+          relativePath: Type.String({
+            description: "Input workspace PNG path, e.g. 'assets/sprites/hero_raw.png'.",
+          }),
+          outputRelativePath: Type.Optional(
+            Type.String({
+              description: "Optional output PNG path (defaults to overwriting relativePath in-place).",
+            }),
+          ),
+          mode: Type.Optional(
+            Type.Union([
+              Type.Literal("auto-edge-flood"),
+              Type.Literal("chroma-key"),
+              Type.Literal("alpha-clean"),
+            ]),
+          ),
+          keyColorHex: Type.Optional(
+            Type.String({
+              description: "Optional target background hex color such as '#ffffff' or '#00b140'.",
+            }),
+          ),
+          tolerance: Type.Optional(Type.Number({ minimum: 1, maximum: 180 })),
+          feather: Type.Optional(Type.Number({ minimum: 0, maximum: 60 })),
+        }),
+        execute: async (_callId, input, signal) => {
+          signal?.throwIfAborted();
+          if (!coordinator) throw new Error("Workspace coordinator unavailable");
+          const cleanIn = input.relativePath.replace(/\\/gu, "/").replace(/^\/+/u, "");
+          const cleanOut = (input.outputRelativePath ?? cleanIn)
+            .replace(/\\/gu, "/")
+            .replace(/^\/+/u, "");
+          const { targetFullPath } = await assertRealPathInsideWorkspace(
+            project.workspacePath,
+            cleanIn,
+          );
+          const decoded = await decodePngBytesToRgba(await readFile(targetFullPath));
+          const removed = removeBackgroundLocalRgba(
+            decoded.rgba,
+            decoded.width,
+            decoded.height,
+            {
+              mode: (input.mode ?? "auto-edge-flood") as LocalRemoveBgMode,
+              ...(input.keyColorHex ? { keyColorHex: input.keyColorHex } : {}),
+              ...(input.tolerance !== undefined ? { tolerance: input.tolerance } : {}),
+              ...(input.feather !== undefined ? { feather: input.feather } : {}),
+            },
+          );
+          const outPng = await encodeRgbaToPngBytes(removed.rgba, decoded.width, decoded.height);
+          await coordinator.writeBatchAtomically(project.workspacePath, [
+            { relativePath: cleanOut, content: outPng },
+          ]);
+          const opaqueBounds = computeOpaqueBoundsRgba(
+            removed.rgba,
+            decoded.width,
+            decoded.height,
+          );
+          return jsonResult({
+            ok: true,
+            outputRelativePath: cleanOut,
+            detectedBgHex: removed.detectedBgHex,
+            removedPixels: removed.removedPixels,
+            opaqueBounds,
+          });
+        },
+      }),
+    },
+    {
+      readOnlySafe: false,
+      definition: defineTool({
+        name: "meowa_local_split_sprite_components",
+        label: "Instant Local Connected-Component Sprite Splitter",
+        description:
+          "Split a multi-item PNG sheet (icons, props, equipment, UI slices, projectiles) into standalone transparent PNG files locally via 8-connected component bounding boxes.",
+        parameters: Type.Object({
+          relativePath: Type.String({
+            description: "Input transparent PNG sheet path, e.g. 'assets/sprites/items_sheet.png'.",
+          }),
+          targetSubdir: Type.Optional(
+            Type.String({
+              description: "Output folder for split PNGs (defaults to '<stem>_parts' next to input).",
+            }),
+          ),
+          minPixelArea: Type.Optional(Type.Integer({ minimum: 4, maximum: 4096 })),
+          gapMergePx: Type.Optional(Type.Integer({ minimum: 0, maximum: 32 })),
+        }),
+        execute: async (_callId, input, signal) => {
+          signal?.throwIfAborted();
+          if (!coordinator) throw new Error("Workspace coordinator unavailable");
+          const cleanIn = input.relativePath.replace(/\\/gu, "/").replace(/^\/+/u, "");
+          const { targetFullPath } = await assertRealPathInsideWorkspace(
+            project.workspacePath,
+            cleanIn,
+          );
+          const decoded = await decodePngBytesToRgba(await readFile(targetFullPath));
+          const parts = splitSpriteComponentsRgba(decoded.rgba, decoded.width, decoded.height, {
+            minPixelArea: input.minPixelArea ?? 24,
+            gapMergePx: input.gapMergePx ?? 3,
+          });
+          const stem = path.basename(cleanIn, path.extname(cleanIn));
+          const outDir = (
+            input.targetSubdir ?? `${path.posix.dirname(cleanIn)}/${stem}_parts`
+          )
+            .replace(/\\/gu, "/")
+            .replace(/^\.\/+|^\/+|\/+$/gu, "");
+
+          const writes = [];
+          const items = [];
+          for (const part of parts) {
+            const rel = `${outDir}/${stem}_${String(part.index + 1).padStart(2, "0")}.png`;
+            const png = await encodeRgbaToPngBytes(part.rgba, part.width, part.height);
+            writes.push({ relativePath: rel, content: png });
+            items.push({
+              index: part.index,
+              relativePath: rel,
+              resPath: `res://${rel}`,
+              width: part.width,
+              height: part.height,
+              sourceBbox: part.bbox,
+            });
+          }
+          if (writes.length > 0) {
+            await coordinator.writeBatchAtomically(project.workspacePath, writes);
+          }
+          return jsonResult({
+            ok: true,
+            componentCount: items.length,
+            items,
+          });
+        },
+      }),
+    },
+    {
+      readOnlySafe: false,
+      definition: defineTool({
+        name: "meowa_local_bake_combat_vfx",
+        label: "Instant Local Combat VFX & 2D Normal Map Baker",
+        description:
+          "Locally synthesize combat VFX frame animations (sword-slash, hit-flash, afterimage, outline-glow, dissolve) into Godot 4.6 SpriteFrames (.tres) + PNG strip, or generate a tangent-space 2D normal map (_n.png) with zero cloud latency.",
+        parameters: Type.Object({
+          relativePath: Type.String({
+            description: "Source workspace PNG sprite path.",
+          }),
+          effect: Type.Union([
+            Type.Literal("sword-slash"),
+            Type.Literal("hit-flash"),
+            Type.Literal("afterimage"),
+            Type.Literal("outline-glow"),
+            Type.Literal("dissolve"),
+            Type.Literal("normal-map"),
+          ]),
+          tintHex: Type.Optional(
+            Type.String({ description: "Optional hex color tint such as '#38bdf8' or '#ef4444'." }),
+          ),
+          frameCount: Type.Optional(Type.Integer({ minimum: 4, maximum: 16 })),
+        }),
+        execute: async (_callId, input, signal) => {
+          signal?.throwIfAborted();
+          if (!coordinator) throw new Error("Workspace coordinator unavailable");
+          const cleanIn = input.relativePath.replace(/\\/gu, "/").replace(/^\/+/u, "");
+          const { targetFullPath } = await assertRealPathInsideWorkspace(
+            project.workspacePath,
+            cleanIn,
+          );
+          const decoded = await decodePngBytesToRgba(await readFile(targetFullPath));
+          const stem = path.basename(cleanIn, path.extname(cleanIn));
+          const parentDir = path.posix.dirname(cleanIn).replace(/^\.$/u, "assets/sprites");
+
+          if (input.effect === "normal-map") {
+            const normalRgba = generateNormalMapRgba(decoded.rgba, decoded.width, decoded.height);
+            const normalPng = await encodeRgbaToPngBytes(normalRgba, decoded.width, decoded.height);
+            const outRel = `${parentDir}/${stem}_n.png`;
+            await coordinator.writeBatchAtomically(project.workspacePath, [
+              { relativePath: outRel, content: normalPng },
+            ]);
+            return jsonResult({
+              ok: true,
+              effect: "normal-map",
+              normalMapPath: outRel,
+              resPath: `res://${outRel}`,
+            });
+          }
+
+          const bakedFrames = bakeLocalVfxFrames(
+            [{ width: decoded.width, height: decoded.height, durationMs: 75, rgba: decoded.rgba }],
+            {
+              preset: input.effect as LocalVfxPresetKind,
+              ...(input.tintHex ? { tintHex: input.tintHex } : {}),
+              frameCount: input.frameCount ?? 6,
+            },
+          );
+          const animStem = `${stem}_${input.effect.replace(/-/gu, "_")}`;
+          const compiled = await compileRgbaFramesToGodotResFiles({
+            assetId: animStem,
+            targetSubdir: parentDir,
+            frames: bakedFrames,
+            animated: true,
+            sampling: "nearest",
+            options: {
+              animationName: "default",
+              timingMode: "uniform",
+              fps: 13,
+              loop: input.effect === "outline-glow" || input.effect === "afterimage",
+              autoplay: true,
+              anchor: "center",
+            },
+          });
+          await coordinator.writeBatchAtomically(
+            project.workspacePath,
+            compiled.map((o) => ({
+              relativePath: o.relativeResPath.replace(/^res:\/\//iu, "").replace(/^\/+/u, ""),
+              content: o.content,
+            })),
+          );
+          return jsonResult({
+            ok: true,
+            effect: input.effect,
+            frameCount: bakedFrames.length,
+            compiledResPaths: compiled.map((c) => c.relativeResPath),
+          });
         },
       }),
     },

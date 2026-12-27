@@ -23,7 +23,7 @@ import {
 } from "../workspace/write-coordinator.js";
 import type { SqliteHarnessLedger } from "../infra/sqlite-ledger.js";
 import type { MeowaCloudAuthManager } from "./pkce-auth.js";
-import type { MeowaCloudV2Client } from "./v2-client.js";
+import { CloudHttpError, type MeowaCloudV2Client } from "./v2-client.js";
 
 const MIME_TO_EXT: Readonly<Record<string, string>> = {
   "image/png": ".png",
@@ -67,6 +67,14 @@ export class AssetMaterializer {
   #uploads: Record<string, string> = {};
   #jobs: TrackedV2JobRecord[] = [];
   #ledger: SqliteHarnessLedger | null = null;
+  #casIngestHook:
+    | ((params: {
+        readonly bytes: Buffer;
+        readonly mimeType: string;
+        readonly cloudAssetId?: string;
+        readonly cloudUrl?: string;
+      }) => Promise<string>)
+    | null = null;
   /** 进程内活跃计费请求去重锁（同指纹请求并发触发时直接复用在途 Promise，杜绝并发双发扣费） */
   readonly #inFlightSubmissions = new Map<string, Promise<readonly AssetLinkRecord[]>>();
 
@@ -89,6 +97,18 @@ export class AssetMaterializer {
   /** 绑定 SQLite 持久 outbox 账本，确保提交计费任务前先落盘确定性 Idempotency-Key */
   setLedger(ledger: SqliteHarnessLedger): void {
     this.#ledger = ledger;
+  }
+
+  /** 绑定 Local-First 全局 CAS 入库钩子：所有 V2 生成的云资产下载落地瞬间自动封存入本机永久 CAS，永不二次下载 */
+  setCasIngestHook(
+    hook: (params: {
+      readonly bytes: Buffer;
+      readonly mimeType: string;
+      readonly cloudAssetId?: string;
+      readonly cloudUrl?: string;
+    }) => Promise<string>,
+  ): void {
+    this.#casIngestHook = hook;
   }
 
   async load(): Promise<void> {
@@ -136,12 +156,16 @@ export class AssetMaterializer {
 
   /**
    * 将任意本地工程文件（如手绘草图、Codex/BYOK 生成原图）幂等转换为云端 V2 asset_id：
-   * 相同环境 + 相同 SHA-256 直接命中本地映射表，零重复网络上传。
+   * 缓存键严格按 `(cloudOrigin, accountId, cloudProjectId, sha256)` 四元组隔离，杜绝跨账号或跨项目 pfile_* 越权引用。
    */
   async ensureCloudInputAssetId(
     workspacePath: string,
     relativeOrFullPath: string,
-  ): Promise<{ readonly assetId: string; readonly sha256: string }> {
+    options?: {
+      readonly cloudProjectId?: string;
+      readonly forceReupload?: boolean;
+    },
+  ): Promise<{ readonly assetId: string; readonly sha256: string; readonly mimeType: string }> {
     const relInput = path.isAbsolute(relativeOrFullPath)
       ? path.relative(workspacePath, relativeOrFullPath)
       : relativeOrFullPath;
@@ -151,22 +175,28 @@ export class AssetMaterializer {
     );
     const bytes = await readFile(safePath);
     const sha256 = computeSha256Hex(bytes);
-    const cacheKey = `${this.auth.getCloudBaseUrl()}::${sha256}`;
+    const mimeType = guessInputMime(safePath);
+    const accountKey = this.auth.getAccountIdentityKey() ?? "anon";
+    const projScope = options?.cloudProjectId?.trim() || "null";
+    const cacheKey = `${this.auth.getCloudBaseUrl()}::${accountKey}::${projScope}::${sha256}`;
 
-    const cachedAssetId = this.#uploads[cacheKey];
-    if (cachedAssetId) {
-      return { assetId: cachedAssetId, sha256 };
+    if (!options?.forceReupload) {
+      const cachedAssetId = this.#uploads[cacheKey];
+      if (cachedAssetId) {
+        return { assetId: cachedAssetId, sha256, mimeType };
+      }
     }
 
     const uploaded = await this.client.uploadInputAsset({
       bytes,
       filename: path.basename(safePath),
-      mimeType: guessInputMime(safePath),
+      mimeType,
       sha256,
+      ...(options?.cloudProjectId ? { projectId: options.cloudProjectId } : {}),
     });
     this.#uploads[cacheKey] = uploaded.assetId;
     await this.#persistUploadCache();
-    return { assetId: uploaded.assetId, sha256 };
+    return { assetId: uploaded.assetId, sha256, mimeType };
   }
 
   /**
@@ -188,9 +218,33 @@ export class AssetMaterializer {
         params.workspacePath,
         params.localInputPath,
       );
-      mergedPayload.input_asset_id = assetId;
-      mergedPayload.asset_id = assetId;
-      mergedPayload.image_asset_id = assetId;
+      // 后端所有 /api/v2/* 均开启 Pydantic extra="forbid"，严格按各端点真实输入字段写入，严禁塞入多别名触发 422
+      if (
+        params.workflow === "pixelate" ||
+        params.workflow === "remove-background" ||
+        params.workflow === "spine-reskin"
+      ) {
+        mergedPayload.source_asset_id = assetId;
+      } else if (
+        params.workflow === "image-generate" ||
+        params.workflow === "pixel-exact-generate" ||
+        params.workflow === "spine-template" ||
+        params.workflow === "music-generate"
+      ) {
+        const existingRefs = Array.isArray(mergedPayload.reference_asset_ids)
+          ? (mergedPayload.reference_asset_ids as unknown[]).filter(
+              (v): v is string => typeof v === "string" && v.trim().length > 0,
+            )
+          : [];
+        if (!existingRefs.includes(assetId)) {
+          existingRefs.push(assetId);
+        }
+        mergedPayload.reference_asset_ids = existingRefs;
+      } else {
+        throw new Error(
+          `工作流 ${params.workflow} 不支持附带本地输入文件参数（请勿传入 localInputPath）`,
+        );
+      }
     }
 
     const defaultSubdir =
@@ -261,8 +315,14 @@ export class AssetMaterializer {
         );
       } catch (err) {
         if (this.#ledger) {
+          // 明确未扣费的 4xx 客户端拒绝（如 401 登录过期 / 402 积分不足 / 400 参数错）标为 failed 允许用户修复后重试；
+          // 仅网络中断/超时/5xx 等结果未明错误才标为 outcome_unknown 以阻止盲目重复扣费
+          const nextState =
+            err instanceof CloudHttpError && err.isDeterministicClientRejection()
+              ? "failed"
+              : "outcome_unknown";
           await this.#ledger
-            .updateCloudOutbox({ intentId, state: "outcome_unknown" })
+            .updateCloudOutbox({ intentId, state: nextState })
             .catch(() => undefined);
         }
         throw err;
@@ -352,7 +412,15 @@ export class AssetMaterializer {
       const relPath = `${record.targetSubdir}/${record.baseFilename}${suffix}${ext}`;
       const sha256 = computeSha256Hex(downloaded.bytes);
 
-      // 同步写入本地云媒体展示缓存，加速画布与聊天卡片秒开预览
+      // 同步写入本地云媒体展示缓存与全局 Local-First CAS 资产池，加速画布与跨项目复用 0ms 秒开
+      if (this.#casIngestHook) {
+        await this.#casIngestHook({
+          bytes: downloaded.bytes,
+          mimeType: downloaded.mimeType,
+          ...(out.assetId ? { cloudAssetId: out.assetId } : {}),
+          ...(out.downloadPath ? { cloudUrl: out.downloadPath } : {}),
+        }).catch(() => undefined);
+      }
       if (out.assetId) {
         const cacheMetaPath = path.join(this.#mediaCacheDir, `${out.assetId}.meta.json`);
         const cacheBinPath = path.join(this.#mediaCacheDir, `${out.assetId}.bin`);

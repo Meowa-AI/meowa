@@ -16,8 +16,9 @@ import {
   type GameDesignerMessage,
   type GameDesignerState,
   type GameDesignerSubmitRequest,
+  type GameDesignerThreadInfo,
 } from "../../shared/game-designer-contract.js";
-import type { ProjectState } from "../../shared/contracts.js";
+import { resolveProjectCloudId, type ProjectState } from "../../shared/contracts.js";
 import {
   computeSha256Hex,
   type AtomicFileWriteSpec,
@@ -37,13 +38,16 @@ export class GameDesignerError extends Error {
   }
 }
 
-/** 持久化的绑定与对话记录 */
+/** 持久化的绑定与对话记录（严格分离聊天消息 server_seq 游标与单次运行事件 lastSeq 游标） */
 interface GameDesignerBinding {
   cloudProjectId?: string;
   threadId?: string;
+  threads?: GameDesignerThreadInfo[];
   activeJobId?: string;
-  /** 当前运行任务已消费到的事件序号游标 */
+  /** 当前运行任务已消费到的事件序号游标（/runs/{jobId}/events） */
   lastSeq: number;
+  /** 当前会话线程已水合到的持久化聊天消息序号游标（/threads/{tid}/messages） */
+  lastMessageServerSeq?: number;
   activity?: string;
   messages: GameDesignerMessage[];
   docs: GameDesignerDocSummary[];
@@ -80,6 +84,11 @@ export interface GameDesignerServiceOptions {
   readonly dataDirectory: string;
   readonly cloudAuth: MeowaCloudAuthManager;
   readonly coordinator: WorkspaceWriteCoordinator;
+  /** 可选注入：首次立项创建专属云项目后同步写回 ProjectState.cloudBinding，确保策划与画布共享同一云 Project */
+  readonly onCloudProjectBound?: (
+    project: ProjectState,
+    cloudProjectId: string,
+  ) => Promise<void>;
   /** 设计文档镜像写入工作区后的回调（记录修订并广播 workspace.changed） */
   readonly onWorkspaceWritten: (
     project: ProjectState,
@@ -113,6 +122,21 @@ export class GameDesignerService {
           GAME_DESIGNER_ERROR_CODES.alreadyRunning,
           "Game designer is still working on the previous message.",
         );
+      }
+
+      // 若本地工程尚未绑定云端项目，先复用工程绑定的云项目或调用 POST /api/projects 创建独立普通云项目，
+      // 严禁省略 project_id 导致多个本地工程落入共享隐藏的 api_game_designer 项目并互相串线程！
+      if (!binding.cloudProjectId) {
+        const existingCloudId = resolveProjectCloudId(project);
+        if (existingCloudId) {
+          binding.cloudProjectId = existingCloudId;
+        } else {
+          const createdId = await this.#ensureDedicatedCloudProject(project);
+          if (createdId) {
+            binding.cloudProjectId = createdId;
+            await this.#options.onCloudProjectBound?.(project, createdId).catch(() => undefined);
+          }
+        }
       }
 
       const body: Record<string, unknown> = {
@@ -151,11 +175,27 @@ export class GameDesignerService {
         userText = [...labels, freeText].filter(Boolean).join("\n");
       }
 
-      const raw = await this.#cloudFetch("/api/v2/game-designer/runs", {
-        method: "POST",
-        headers: { "Idempotency-Key": String(body.client_operation_id) },
-        body: JSON.stringify(body),
-      });
+      let raw: Record<string, unknown>;
+      try {
+        raw = await this.#cloudFetch("/api/v2/game-designer/runs", {
+          method: "POST",
+          headers: { "Idempotency-Key": String(body.client_operation_id) },
+          body: JSON.stringify(body),
+        });
+      } catch (err) {
+        // 若选择题在网页端已被抢先回答导致过期冲突，立即重新水合云端线程消息刷新本地状态
+        if (
+          err instanceof GameDesignerError &&
+          err.code === GAME_DESIGNER_ERROR_CODES.askExpired &&
+          binding.cloudProjectId
+        ) {
+          await this.#hydrateFromRemoteBinding(project, binding, { forceMessages: true }).catch(
+            () => undefined,
+          );
+          await this.#save(project.id, binding);
+        }
+        throw err;
+      }
 
       const jobId = readString(raw, "job_id") ?? readString(raw, "run_id");
       if (!jobId) throw new Error("Cloud game designer run did not return a job id.");
@@ -249,7 +289,114 @@ export class GameDesignerService {
   async syncDocs(project: ProjectState): Promise<GameDesignerState> {
     return this.#withLock(project.id, async () => {
       const binding = await this.#load(project.id);
+      if (!binding.cloudProjectId) {
+        const boundId = resolveProjectCloudId(project);
+        if (boundId) binding.cloudProjectId = boundId;
+      }
       await this.#syncDocs(project, binding);
+      await this.#save(project.id, binding);
+      return toState(binding);
+    });
+  }
+
+  /**
+   * 零云端写入副作用水合（Hydrate）：
+   * 从网页端已有的策划项目完整拉取全部策划线程、分页重建聊天记录（含权威 ask_user sourceMessageId）、
+   * 探测并无缝接力网页端正在运行的 active-run 事件流，以及带双向哈希冲突保护地镜像 ProjectDesignDoc 至 design/kickoff/。
+   * 铁律：水合过程绝不修改 main.json 画布或调用 PUT /canvas，保证云端 canvasRevision 与 previewKind 100% 零变化！
+   */
+  async hydrateFromCloudProject(
+    project: ProjectState,
+    options?: {
+      readonly cloudProjectId?: string;
+      readonly threadId?: string;
+      readonly forceMessages?: boolean;
+    },
+  ): Promise<GameDesignerState> {
+    return this.#withLock(project.id, async () => {
+      const binding = await this.#load(project.id);
+      const targetCloudId =
+        options?.cloudProjectId?.trim() ||
+        binding.cloudProjectId ||
+        resolveProjectCloudId(project);
+      if (!targetCloudId || !this.#options.cloudAuth.getAccessToken()) {
+        return toState(binding);
+      }
+      binding.cloudProjectId = targetCloudId;
+      await this.#hydrateFromRemoteBinding(project, binding, {
+        ...(options?.threadId ? { preferredThreadId: options.threadId } : {}),
+        forceMessages: options?.forceMessages ?? binding.messages.length === 0,
+      });
+      await this.#save(project.id, binding);
+      return toState(binding);
+    });
+  }
+
+  /**
+   * 解决本地 design/kickoff/*.md 与云端 ProjectDesignDoc 的双端并发编辑冲突：
+   * - `"adopt-cloud"`：用云端最新版本覆盖本地文件并清除冲突标记；
+   * - `"keep-local"`：将本地磁盘修改推送回云端 `PUT /api/v2/game-designer/projects/:id/docs/file` 并更新同步基线。
+   */
+  async resolveDocConflict(
+    project: ProjectState,
+    docPath: string,
+    strategy: "adopt-cloud" | "keep-local",
+  ): Promise<GameDesignerState> {
+    return this.#withLock(project.id, async () => {
+      const binding = await this.#load(project.id);
+      if (!binding.cloudProjectId) {
+        throw new GameDesignerError("GAME_DESIGNER_NOT_BOUND", "No bound cloud project.", 404);
+      }
+      const normalizedCloudDocPath = docPath
+        .replace(/\\/gu, "/")
+        .replace(/^\/+/u, "")
+        .replace(/^design\/kickoff\//u, "");
+      const relTarget = toWorkspaceDocPath(normalizedCloudDocPath);
+      if (!relTarget) {
+        throw new GameDesignerError("INVALID_DOC_PATH", "Invalid design document path.", 400);
+      }
+      const fullLocalPath = path.join(project.workspacePath, relTarget);
+
+      if (strategy === "adopt-cloud") {
+        const file = await this.#cloudFetch(
+          `/api/v2/game-designer/projects/${encodeURIComponent(binding.cloudProjectId)}/docs/file?path=${encodeURIComponent(normalizedCloudDocPath)}`,
+        );
+        const content = typeof file.content === "string" ? file.content : "";
+        const revision = Number(file.revision ?? 0);
+        const result = await this.#options.coordinator.writeBatchAtomically(
+          project.workspacePath,
+          [{ relativePath: relTarget, content }],
+        );
+        binding.synced[normalizedCloudDocPath] = { revision, sha256: computeSha256Hex(content) };
+        binding.syncConflicts = binding.syncConflicts.filter(
+          (p) => p !== relTarget && p !== normalizedCloudDocPath,
+        );
+        await this.#options.onWorkspaceWritten(project, result.writtenPaths);
+      } else {
+        const localContent = await readFile(fullLocalPath, "utf8");
+        const updated = await this.#cloudFetch(
+          `/api/v2/game-designer/projects/${encodeURIComponent(binding.cloudProjectId)}/docs/file`,
+          {
+            method: "PUT",
+            body: JSON.stringify({
+              path: normalizedCloudDocPath,
+              content: localContent,
+            }),
+          },
+        );
+        const nextRev = Number(
+          updated.revision ?? (binding.synced[normalizedCloudDocPath]?.revision ?? 0) + 1,
+        );
+        binding.synced[normalizedCloudDocPath] = {
+          revision: nextRev,
+          sha256: computeSha256Hex(localContent),
+        };
+        binding.syncConflicts = binding.syncConflicts.filter(
+          (p) => p !== relTarget && p !== normalizedCloudDocPath,
+        );
+      }
+
+      await this.#syncDocs(project, binding).catch(() => undefined);
       await this.#save(project.id, binding);
       return toState(binding);
     });
@@ -338,7 +485,213 @@ export class GameDesignerService {
     await this.#options.onWorkspaceWritten(project, result.writtenPaths);
   }
 
-  /** 带账号凭证请求云端 v2 接口，统一处理未登录、额度耗尽等错误 */
+  /**
+   * 内部只读水合：分页拉取策划会话消息、探测接力网页端 active-run、同步设计文档树（零云画布副作用）
+   */
+  async #hydrateFromRemoteBinding(
+    project: ProjectState,
+    binding: GameDesignerBinding,
+    opts?: { readonly preferredThreadId?: string; readonly forceMessages?: boolean },
+  ): Promise<void> {
+    const cloudProjectId = binding.cloudProjectId;
+    if (!cloudProjectId) return;
+
+    // 1. 拉取项目 Manifest 解析全部策划线程（支持多轮续接线程切换）
+    const manifest = await this.#cloudFetch(
+      `/api/projects/${encodeURIComponent(cloudProjectId)}`,
+    ).catch(() => ({} as Record<string, unknown>));
+    let rawThreads: unknown[] = Array.isArray(manifest.threads) ? manifest.threads : [];
+    if (!Array.isArray(manifest.threads)) {
+      const threadsRes = await this.#cloudFetch(
+        `/api/projects/${encodeURIComponent(cloudProjectId)}/threads`,
+      ).catch(() => null);
+      if (threadsRes) {
+        if (Array.isArray(threadsRes.items)) rawThreads = threadsRes.items;
+        else if (Array.isArray(threadsRes.threads)) rawThreads = threadsRes.threads;
+      }
+    }
+    const gdThreads: GameDesignerThreadInfo[] = rawThreads
+      .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
+      .filter((t) => {
+        if (t.archived === true) return false;
+        const kind = String(t.kind ?? "").toLowerCase();
+        const title = String(t.title ?? "");
+        return (
+          kind === "agent" ||
+          kind === "game-designer" ||
+          kind === "game_designer" ||
+          title === "Game Designer" ||
+          /^game design/iu.test(title.trim())
+        );
+      })
+      .map((t) => ({
+        id: String(t.id ?? ""),
+        title: String(t.title ?? "Game Designer"),
+        lastMessageAt: typeof t.lastMessageAt === "number" ? t.lastMessageAt : null,
+      }))
+      .filter((t) => t.id.length > 0);
+
+    if (gdThreads.length > 0) {
+      binding.threads = gdThreads;
+    }
+
+    const nextThreadId =
+      opts?.preferredThreadId?.trim() ||
+      (binding.threadId && gdThreads.some((t) => t.id === binding.threadId)
+        ? binding.threadId
+        : gdThreads[0]?.id ?? binding.threadId);
+
+    const switchedThread = Boolean(nextThreadId && nextThreadId !== binding.threadId);
+    if (nextThreadId) {
+      binding.threadId = nextThreadId;
+    }
+
+    // 2. 分页拉取持久化聊天消息并重建对话（与事件游标 lastSeq 独立保存 lastMessageServerSeq）
+    if (binding.threadId && (opts?.forceMessages || switchedThread || binding.messages.length === 0)) {
+      const allRawMsgs: Record<string, unknown>[] = [];
+      let cursor = 0;
+      for (let page = 0; page < 10; page += 1) {
+        const pageRes = await this.#cloudFetch(
+          `/api/projects/${encodeURIComponent(cloudProjectId)}/threads/${encodeURIComponent(binding.threadId)}/messages?after_seq=${String(cursor)}&limit=200`,
+        ).catch(() => null);
+        if (!pageRes) break;
+        const items = (Array.isArray(pageRes.items) ? pageRes.items : []).filter(
+          (m): m is Record<string, unknown> => Boolean(m && typeof m === "object"),
+        );
+        allRawMsgs.push(...items);
+        const nextAfter = Number(pageRes.nextAfterSeq);
+        if (!Number.isFinite(nextAfter) || nextAfter <= cursor || items.length < 200) {
+          if (items.length > 0) {
+            const maxSeq = Math.max(
+              cursor,
+              ...items.map((m) => Number(m.serverSeq ?? 0) || 0),
+            );
+            cursor = maxSeq;
+          }
+          break;
+        }
+        cursor = nextAfter;
+      }
+
+      if (allRawMsgs.length > 0) {
+        binding.messages = reconstructGameDesignerMessagesFromChatHistory(allRawMsgs);
+        binding.lastMessageServerSeq = cursor;
+      } else if (switchedThread) {
+        binding.messages = [];
+        binding.lastMessageServerSeq = 0;
+      }
+    }
+
+    // 3. 探测网页端是否正在运行活跃策划任务（GET /api/v2/game-designer/active-run?project_id=...）并无缝接力
+    if (!binding.activeJobId) {
+      const activeRes = await this.#cloudFetch(
+        `/api/v2/game-designer/active-run?project_id=${encodeURIComponent(cloudProjectId)}`,
+      ).catch(() => null);
+      if (activeRes) {
+        const jobObj =
+          activeRes.job && typeof activeRes.job === "object"
+            ? (activeRes.job as Record<string, unknown>)
+            : activeRes.run && typeof activeRes.run === "object"
+              ? (activeRes.run as Record<string, unknown>)
+              : null;
+        const activeProjId =
+          readString(activeRes, "project_id") ??
+          readString(activeRes, "projectId") ??
+          (jobObj ? (readString(jobObj, "project_id") ?? readString(jobObj, "projectId")) : undefined);
+        const activeThread =
+          readString(activeRes, "thread_id") ??
+          readString(activeRes, "threadId") ??
+          (jobObj ? (readString(jobObj, "thread_id") ?? readString(jobObj, "threadId")) : undefined);
+        const activeJobId =
+          (jobObj ? (readString(jobObj, "job_id") ?? readString(jobObj, "jobId") ?? readString(jobObj, "id")) : undefined) ??
+          readString(activeRes, "job_id");
+        const activeStatus = String(jobObj?.status ?? "").toLowerCase();
+        if (
+          activeJobId &&
+          (!activeProjId || activeProjId === cloudProjectId) &&
+          !TERMINAL_JOB_STATUSES.has(activeStatus)
+        ) {
+          binding.activeJobId = activeJobId;
+          if (activeThread) binding.threadId = activeThread;
+          binding.lastSeq = 0;
+          await this.#catchUpActiveJobEventsDeduplicated(binding, activeJobId).catch(
+            () => undefined,
+          );
+        }
+      }
+    }
+
+    // 4. 镜像同步设计文档树到 design/kickoff/（保留双向哈希冲突检测，零云端写入）
+    await this.#syncDocs(project, binding).catch(() => undefined);
+  }
+
+  /** 接力网页端发起的运行中任务时，从 after_seq=0 读取事件并按已水合消息 ID / 投影键去重 */
+  async #catchUpActiveJobEventsDeduplicated(
+    binding: GameDesignerBinding,
+    jobId: string,
+  ): Promise<void> {
+    const existingIds = new Set(binding.messages.map((m) => m.id));
+    const existingSourceIds = new Set(
+      binding.messages
+        .filter((m): m is Extract<GameDesignerMessage, { role: "ask" }> => m.role === "ask")
+        .map((m) => m.sourceMessageId),
+    );
+
+    const raw = await this.#cloudFetch(
+      `/api/v2/game-designer/runs/${encodeURIComponent(jobId)}/events?after_seq=0&limit=${EVENTS_PAGE_LIMIT}`,
+    );
+    const items = Array.isArray(raw.items) ? raw.items : [];
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const ev = item as Record<string, unknown>;
+      const evId = String(ev.id ?? "");
+      if (evId && (existingIds.has(evId) || existingSourceIds.has(`${evId}:projection`))) {
+        continue;
+      }
+      applyEvent(binding, ev);
+    }
+    const nextSeq = Number(raw.next_after_seq);
+    if (Number.isFinite(nextSeq) && nextSeq > binding.lastSeq) {
+      binding.lastSeq = nextSeq;
+    }
+    const job = raw.job && typeof raw.job === "object" ? (raw.job as Record<string, unknown>) : null;
+    const status = String(job?.status ?? "").toLowerCase();
+    if (TERMINAL_JOB_STATUSES.has(status)) {
+      binding.activeJobId = undefined;
+      binding.activity = undefined;
+    }
+  }
+
+  /** 首次立项前为当前本地工程创建专属普通云项目（POST /api/projects），防多本地工程落入隐藏系统项目串线 */
+  async #ensureDedicatedCloudProject(project: ProjectState): Promise<string | undefined> {
+    try {
+      const created = await this.#cloudFetch("/api/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          title: (project.name?.trim() || "Meowa Game Project").slice(0, 120),
+        }),
+      });
+      const nested =
+        created.data && typeof created.data === "object"
+          ? (created.data as Record<string, unknown>)
+          : undefined;
+      return (
+        readString(created, "id") ??
+        readString(created, "project_id") ??
+        (nested ? (readString(nested, "id") ?? readString(nested, "project_id")) : undefined)
+      );
+    } catch (err) {
+      // 鉴权失败/余额或并发限制必须立即上抛；仅老旧桩未提供 POST /api/projects (404/405) 时容错回退
+      if (err instanceof GameDesignerError) throw err;
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("(404)") || msg.includes("(405)")) {
+        return undefined;
+      }
+      throw err;
+    }
+  }
+
+  /** 带账号凭证请求云端 v2 接口，统一处理未登录、额度耗尽、全账号单并发限制(429)等错误 */
   async #cloudFetch(
     endpoint: string,
     init?: { method?: string; headers?: Record<string, string>; body?: string },
@@ -356,7 +709,6 @@ export class GameDesignerService {
       method: init?.method ?? "GET",
       headers: {
         Authorization: `Bearer ${token}`,
-        "X-API-Key": token,
         ...(init?.body ? { "content-type": "application/json" } : {}),
         ...init?.headers,
       },
@@ -373,14 +725,26 @@ export class GameDesignerService {
       // 非 JSON 响应按原文本报错
     }
     if (!res.ok) {
+      const errorCode = readString(parsed, "error_code");
       const detail = describeCloudError(parsed) ?? text.slice(0, 300);
-      if (res.status === 401) {
+      if (res.status === 401 || errorCode === "authentication_required") {
         throw new GameDesignerError(GAME_DESIGNER_ERROR_CODES.cloudNotConnected, detail, 401);
       }
-      if (res.status === 402 || detail.includes("credits_exhausted")) {
+      if (
+        res.status === 402 ||
+        errorCode === "game_designer_credits_exhausted" ||
+        errorCode === "insufficient_credits" ||
+        errorCode === "credit_type_mismatch" ||
+        detail.includes("credits_exhausted") ||
+        detail.includes("insufficient_credits")
+      ) {
         throw new GameDesignerError(GAME_DESIGNER_ERROR_CODES.creditsExhausted, detail, 402);
       }
-      if (detail.includes("ask_user_expired")) {
+      // 线上单账号全局（网页+桌面）同一时刻仅允许 1 个活跃策划运行，超出返 429 game_designer_run_already_active（detail 为 dict）
+      if (res.status === 429 || errorCode === "game_designer_run_already_active") {
+        throw new GameDesignerError(GAME_DESIGNER_ERROR_CODES.alreadyRunning, detail, 429);
+      }
+      if (errorCode === "ask_user_expired" || detail.includes("ask_user_expired")) {
         throw new GameDesignerError(GAME_DESIGNER_ERROR_CODES.askExpired, detail);
       }
       throw new Error(`Cloud game designer request failed (${res.status}): ${detail}`);
@@ -400,8 +764,12 @@ export class GameDesignerService {
       return {
         ...(raw.cloudProjectId ? { cloudProjectId: raw.cloudProjectId } : {}),
         ...(raw.threadId ? { threadId: raw.threadId } : {}),
+        ...(Array.isArray(raw.threads) ? { threads: raw.threads } : {}),
         ...(raw.activeJobId ? { activeJobId: raw.activeJobId } : {}),
         lastSeq: Number(raw.lastSeq ?? 0) || 0,
+        ...(typeof raw.lastMessageServerSeq === "number"
+          ? { lastMessageServerSeq: raw.lastMessageServerSeq }
+          : {}),
         ...(raw.activity ? { activity: raw.activity } : {}),
         messages: Array.isArray(raw.messages) ? raw.messages : [],
         docs: Array.isArray(raw.docs) ? raw.docs : [],
@@ -500,6 +868,7 @@ function applyEvent(binding: GameDesignerBinding, event: Record<string, unknown>
       return;
     }
     default:
+      // 线上还会推送 run_started / model_call / tool_result 等内部运行事件，客户端安全忽略不报错
       return;
   }
 }
@@ -546,27 +915,164 @@ function readString(record: Record<string, unknown>, key: string): string | unde
   return typeof value === "string" && value ? value : undefined;
 }
 
-/** 从 v2 错误体（{error:{code,message}} 或 {detail}）提取可读描述 */
+/** 从后端统一扁平错误信封（{error_code, detail, error_id}）或历史嵌套体中提取可读描述 */
 function describeCloudError(body: Record<string, unknown>): string | undefined {
+  const errorCode = readString(body, "error_code");
+  const detail = body.detail;
+  const detailText =
+    typeof detail === "string" && detail.trim()
+      ? detail.trim()
+      : detail && typeof detail === "object"
+        ? JSON.stringify(detail).slice(0, 300)
+        : undefined;
+  if (errorCode || detailText) {
+    return [errorCode, detailText].filter(Boolean).join(": ");
+  }
   const error = body.error;
   if (error && typeof error === "object") {
     const e = error as Record<string, unknown>;
     return [e.code, e.message].filter((v) => typeof v === "string").join(": ") || undefined;
   }
   if (typeof error === "string") return error;
-  const detail = body.detail;
-  if (typeof detail === "string") return detail;
-  if (detail && typeof detail === "object") return JSON.stringify(detail).slice(0, 300);
   return undefined;
 }
 
 function toState(binding: GameDesignerBinding): GameDesignerState {
   return {
     bound: Boolean(binding.cloudProjectId),
+    ...(binding.cloudProjectId ? { cloudProjectId: binding.cloudProjectId } : {}),
+    ...(binding.threadId ? { threadId: binding.threadId } : {}),
+    ...(binding.threads && binding.threads.length > 0 ? { threads: binding.threads } : {}),
     running: Boolean(binding.activeJobId),
     ...(binding.activity ? { activity: binding.activity } : {}),
     messages: binding.messages,
     docs: binding.docs,
     syncConflicts: binding.syncConflicts,
   };
+}
+
+/**
+ * 从云端持久化的 ChatMessage[] 重建策划 Agent 对话记录：
+ * - 准确识别选择题（ask_user），保留服务端权威消息 ID / clientId 作为 sourceMessageId；
+ * - 仅当选择题之后没有任何用户回复消息时才标记为 `answered: false`（防止网页端已作答的问题在桌面端重复可点）。
+ */
+export function reconstructGameDesignerMessagesFromChatHistory(
+  rawMessages: readonly Record<string, unknown>[],
+): GameDesignerMessage[] {
+  const out: GameDesignerMessage[] = [];
+  for (let idx = 0; idx < rawMessages.length; idx += 1) {
+    const msg = rawMessages[idx]!;
+    const msgId = readString(msg, "id") ?? `msg_${String(idx)}`;
+    const clientId = readString(msg, "clientId") ?? msgId;
+    const role = String(msg.role ?? "").toLowerCase();
+    const createdAt = Number(msg.createdAt ?? Date.now()) || Date.now();
+    const parts = (Array.isArray(msg.parts) ? msg.parts : []).filter(
+      (p): p is Record<string, unknown> => Boolean(p && typeof p === "object"),
+    );
+
+    const hasSubsequentUserReply = rawMessages
+      .slice(idx + 1)
+      .some((later) => String(later.role ?? "").toLowerCase() === "user");
+
+    if (role === "user") {
+      const texts = parts
+        .filter((p) => p.type === "text")
+        .map((p) =>
+          typeof p.content === "string"
+            ? p.content.trim()
+            : typeof p.text === "string"
+              ? p.text.trim()
+              : "",
+        )
+        .filter(Boolean);
+      if (texts.length > 0) {
+        out.push({
+          id: msgId,
+          role: "user",
+          text: texts.join("\n"),
+          createdAt,
+        });
+      }
+      continue;
+    }
+
+    // 检查是否包含 ask_user 选择题载荷（兼容 hidden/ui JSON part 与文本并存）
+    let parsedAsk: {
+      prompt: string;
+      options: GameDesignerAskOption[];
+      allowFreeText: boolean;
+    } | null = null;
+    const textChunks: string[] = [];
+
+    for (const part of parts) {
+      const pType = String(part.type ?? "");
+      const content = part.content;
+      if (
+        (pType === "ui" || pType === "hidden" || pType === "ask_user") &&
+        content &&
+        typeof content === "object"
+      ) {
+        const rec = content as Record<string, unknown>;
+        const nestedAsk =
+          rec.askUser && typeof rec.askUser === "object"
+            ? (rec.askUser as Record<string, unknown>)
+            : rec.kind === "ask_user" && rec.payload && typeof rec.payload === "object"
+              ? (rec.payload as Record<string, unknown>)
+              : Array.isArray(rec.options)
+                ? rec
+                : null;
+        if (nestedAsk) {
+          parsedAsk = {
+            prompt: typeof nestedAsk.prompt === "string" ? nestedAsk.prompt : "",
+            options: normalizeOptions(nestedAsk.options),
+            allowFreeText: nestedAsk.allowFreeText !== false,
+          };
+          continue;
+        }
+      }
+      const rawPartText =
+        typeof content === "string"
+          ? content
+          : typeof part.text === "string"
+            ? part.text
+            : "";
+      if (pType === "text" && rawPartText.trim()) {
+        textChunks.push(rawPartText.trim());
+      }
+    }
+
+    if (parsedAsk && (parsedAsk.options.length > 0 || parsedAsk.prompt)) {
+      if (textChunks.length > 0 && textChunks.join("\n") !== parsedAsk.prompt) {
+        out.push({
+          id: `${msgId}_intro`,
+          role: "assistant",
+          text: textChunks.join("\n"),
+          createdAt,
+        });
+      }
+      // 后端 submit ask_user_submission 接受服务端消息 id 或投影 client_id
+      const authoritativeSourceId = clientId.endsWith(":projection") ? clientId : msgId;
+      out.push({
+        id: msgId,
+        role: "ask",
+        prompt: parsedAsk.prompt || textChunks.join("\n"),
+        options: parsedAsk.options,
+        allowFreeText: parsedAsk.allowFreeText,
+        sourceMessageId: authoritativeSourceId,
+        answered: hasSubsequentUserReply,
+        createdAt,
+      });
+      continue;
+    }
+
+    if (textChunks.length > 0) {
+      out.push({
+        id: msgId,
+        role: "assistant",
+        text: textChunks.join("\n"),
+        createdAt,
+      });
+    }
+  }
+  return out;
 }

@@ -12,6 +12,7 @@ import path from "node:path";
 import {
   checkPixelArtPngBytes,
   compileSplitSourceToGodotResFiles,
+  decodePngBytesToRgba,
   fixPixelArtPngBytes,
   type CompiledGodotOutputFile,
   type MeowaSplitSourceManifest,
@@ -28,11 +29,14 @@ import {
 } from "../../shared/canvas-contract.js";
 import {
   isProjectTrustedToRun,
+  resolveProjectCloudId,
   type ProjectState,
   type UndoDirtyHazard,
 } from "../../shared/contracts.js";
 import type { ClientDirtySuspendAck } from "../../shared/harness-contracts.js";
 import { PROJECT_PATHS } from "../../shared/project-layout.js";
+import { normalizeWebCanvasToCanonical } from "../meowa-cloud/cloud-canvas-normalizer.js";
+import type { LocalFirstCloudSyncEngine } from "../meowa-cloud/local-first-sync.js";
 import type { MeowaCloudV2Client } from "../meowa-cloud/v2-client.js";
 import {
   assertRealPathInsideWorkspace,
@@ -136,6 +140,43 @@ export function parseDelimitedTextToTable(
   };
 }
 
+/**
+ * 清洗并校验画布与云项目的基数隔离契约（1 Project : 1 Cloud ProjectCanvas 仅限 main 主画布）：
+ * 非 `main` 子画布强制剥离任何历史遗留的 `cloudProjectId` 与 `cloudRevision` 并锁定为 `local-only`，
+ * 彻底杜绝子画布保存时误覆写云端主画布的 P0 隐患。
+ */
+export function sanitizeBoardForProjectScope(
+  board: CanonicalCanvasBoard,
+): { readonly board: CanonicalCanvasBoard; readonly scrubbedLegacyCloudFields: boolean } {
+  const safeId = board.id.replace(/[^a-zA-Z0-9_-]/gu, "") || DEFAULT_BOARD_ID;
+  if (safeId === DEFAULT_BOARD_ID) {
+    return { board, scrubbedLegacyCloudFields: false };
+  }
+  const hadCloudFields =
+    board.cloudProjectId !== undefined ||
+    board.cloudRevision !== undefined ||
+    (board.cloudSyncState !== undefined && board.cloudSyncState !== "local-only");
+  if (!hadCloudFields) {
+    return {
+      board: board.cloudSyncState === "local-only" ? board : { ...board, cloudSyncState: "local-only" },
+      scrubbedLegacyCloudFields: false,
+    };
+  }
+  const {
+    cloudProjectId: _droppedId,
+    cloudRevision: _droppedRev,
+    ...rest
+  } = board;
+  return {
+    board: {
+      ...rest,
+      id: safeId,
+      cloudSyncState: "local-only",
+    },
+    scrubbedLegacyCloudFields: true,
+  };
+}
+
 /** Fail-Closed 校验整张画布的所有顶层节点类型合法性 */
 export function assertValidCanonicalBoard(board: CanonicalCanvasBoard): CanonicalCanvasBoard {
   if (board.format !== "meowa-canonical-canvas" || board.schemaVersion !== 1) {
@@ -154,6 +195,7 @@ export function assertValidCanonicalBoard(board: CanonicalCanvasBoard): Canonica
 export class CanvasWorkspaceService {
   /** projectId -> Map<draftId, ActiveDraftRegistration> */
   readonly #activeDrafts = new Map<string, Map<string, ActiveDraftRegistration>>();
+  #localFirstSync: LocalFirstCloudSyncEngine | null = null;
 
   constructor(
     private readonly coordinator: WorkspaceWriteCoordinator,
@@ -164,6 +206,11 @@ export class CanvasWorkspaceService {
       workspacePath: string,
     ) => Promise<void> | void,
   ) {}
+
+  /** 注入 Local-First 全局 CAS 与 Write-Behind 后台云同步引擎 */
+  setLocalFirstSync(sync: LocalFirstCloudSyncEngine): void {
+    this.#localFirstSync = sync;
+  }
 
   /** 登记或清除前端正在编辑的未保存草稿状态 */
   setDraftStatus(
@@ -181,6 +228,12 @@ export class CanvasWorkspaceService {
       this.#activeDrafts.set(projectId, projectDrafts);
     }
     projectDrafts.set(draftId, { draftId, ...registration });
+  }
+
+  /** 列出指定项目当前所有未保存的画布或子工坊草稿（供项目删除与关闭前脏状态检查使用） */
+  listActiveDrafts(projectId: string): readonly ActiveDraftRegistration[] {
+    const drafts = this.#activeDrafts.get(projectId);
+    return drafts ? [...drafts.values()] : [];
   }
 
   /** 供 WorkspaceCheckpointStore 调用的画布与工坊未保存草稿检查探针 */
@@ -265,9 +318,19 @@ export class CanvasWorkspaceService {
     const boards: CanonicalCanvasBoard[] = [];
     for (const file of jsonFiles) {
       try {
-        const raw = await readFile(path.join(boardsDir, file), "utf8");
+        const fullFile = path.join(boardsDir, file);
+        const raw = await readFile(fullFile, "utf8");
         const parsed = assertValidCanonicalBoard(JSON.parse(raw) as CanonicalCanvasBoard);
-        boards.push(parsed);
+        const sanitized = sanitizeBoardForProjectScope(parsed);
+        if (sanitized.scrubbedLegacyCloudFields && isProjectTrustedToRun(project)) {
+          const relPath = `${PROJECT_PATHS.canvasBoardsDir}/${file}`;
+          await this.coordinator
+            .writeBatchAtomically(project.workspacePath, [
+              { relativePath: relPath, content: `${JSON.stringify(sanitized.board, null, 2)}\n` },
+            ])
+            .catch(() => undefined);
+        }
+        boards.push(sanitized.board);
       } catch {
         // 忽略损坏单文件，避免阻塞其余画布
       }
@@ -296,7 +359,20 @@ export class CanvasWorkspaceService {
       throw new Error(`Canvas board not found: ${safeId}`);
     }
     const raw = await readFile(fullPath, "utf8");
-    return assertValidCanonicalBoard(JSON.parse(raw) as CanonicalCanvasBoard);
+    const parsed = assertValidCanonicalBoard(JSON.parse(raw) as CanonicalCanvasBoard);
+    const sanitized = sanitizeBoardForProjectScope(parsed);
+    if (
+      sanitized.scrubbedLegacyCloudFields &&
+      !options?.readOnly &&
+      isProjectTrustedToRun(project)
+    ) {
+      await this.coordinator
+        .writeBatchAtomically(project.workspacePath, [
+          { relativePath: relPath, content: `${JSON.stringify(sanitized.board, null, 2)}\n` },
+        ])
+        .catch(() => undefined);
+    }
+    return sanitized.board;
   }
 
   async saveBoard(
@@ -304,22 +380,124 @@ export class CanvasWorkspaceService {
     board: CanonicalCanvasBoard,
     expectedSha256?: string,
   ): Promise<{ readonly board: CanonicalCanvasBoard; readonly sha256: string }> {
+    const safeId = board.id.replace(/[^a-zA-Z0-9_-]/gu, "") || DEFAULT_BOARD_ID;
+    const isMainBoard = safeId === DEFAULT_BOARD_ID;
+    const projectCloudId = resolveProjectCloudId(project);
+    const sanitizedInput = sanitizeBoardForProjectScope({ ...board, id: safeId }).board;
+
+    // 严格仅允许 main 主画布继承项目的云绑定并触发 Write-Behind 同步；子画布一律锁定为 local-only
+    const effectiveCloudId = isMainBoard
+      ? (sanitizedInput.cloudProjectId ?? projectCloudId)
+      : undefined;
+    const canScheduleCloudSync =
+      isMainBoard &&
+      Boolean(effectiveCloudId) &&
+      projectCloudId === effectiveCloudId &&
+      (!project.cloudBinding || project.cloudBinding.syncState === "active");
+
     const validated = assertValidCanonicalBoard({
-      ...board,
-      revision: (board.revision || 0) + 1,
+      ...sanitizedInput,
+      id: safeId,
+      ...(effectiveCloudId ? { cloudProjectId: effectiveCloudId } : {}),
+      cloudSyncState: !isMainBoard
+        ? "local-only"
+        : effectiveCloudId
+          ? sanitizedInput.cloudSyncState === "synced" && expectedSha256 === "__internal_sync__"
+            ? "synced"
+            : "dirty"
+          : "local-only",
+      revision: (sanitizedInput.revision || 0) + 1,
     });
-    const safeId = validated.id.replace(/[^a-zA-Z0-9_-]/gu, "") || DEFAULT_BOARD_ID;
     const relPath = `${PROJECT_PATHS.canvasBoardsDir}/${safeId}.json`;
     const serialized = `${JSON.stringify(validated, null, 2)}\n`;
     const res = await this.coordinator.writeBatchAtomically(project.workspacePath, [
       {
         relativePath: relPath,
         content: serialized,
-        ...(expectedSha256 ? { expectedSha256 } : {}),
+        ...(expectedSha256 && expectedSha256 !== "__internal_sync__" ? { expectedSha256 } : {}),
       },
     ]);
     await this.onWorkspaceMutated?.(project.id, res.writtenPaths, project.workspacePath);
+
+    // 仅 main 主画布且处于活跃绑定状态时非阻塞触发 Write-Behind 后台静默同步上云
+    if (canScheduleCloudSync && expectedSha256 !== "__internal_sync__") {
+      this.#localFirstSync?.scheduleWriteBehindBoardSync(project, DEFAULT_BOARD_ID);
+    }
     return { board: validated, sha256: res.sha256ByPath[relPath]! };
+  }
+
+  /**
+   * 仅当用户在立项视图显式点击「基于此策划案启动游戏开发」时调用：
+   * 按 workspacePath 幂等去重，将已落盘于 design/kickoff/*.md 的核心立项文档作为 document 卡片挂载到 main 画布。
+   */
+  async mountKickoffDocsToMainBoard(
+    project: ProjectState,
+    docs: ReadonlyArray<{
+      readonly label: string;
+      readonly workspacePath?: string;
+    }>,
+  ): Promise<CanonicalCanvasBoard> {
+    const board = await this.getBoard(project, DEFAULT_BOARD_ID);
+    const existingBoundPaths = new Set(
+      board.elements
+        .filter((e): e is Extract<CanonicalCanvasElement, { type: "document" }> => e.type === "document")
+        .map((e) => e.workspaceBinding.relativePath.replace(/\\/gu, "/")),
+    );
+
+    const addedNodes: CanonicalCanvasElement[] = [];
+    let slotIdx = 0;
+    for (const doc of docs) {
+      const relPath = doc.workspacePath?.replace(/\\/gu, "/").trim();
+      if (!relPath || existingBoundPaths.has(relPath)) continue;
+      const fullPath = path.join(project.workspacePath, relPath);
+      if (!existsSync(fullPath)) continue;
+      const content = await readFile(fullPath, "utf8").catch(() => "");
+      if (!content.trim()) continue;
+      existingBoundPaths.add(relPath);
+      const col = slotIdx % 3;
+      const row = Math.floor(slotIdx / 3);
+      const safeSlug = relPath.replace(/[^a-zA-Z0-9_-]+/gu, "_").slice(-36);
+      addedNodes.push({
+        id: `node_kickoff_${safeSlug}`,
+        type: "document",
+        title: doc.label || path.basename(relPath),
+        x: 60 + col * 370,
+        y: 520 + row * 290,
+        width: 340,
+        height: 260,
+        document: {
+          schemaVersion: 1,
+          readonlyPreviewExcerpt: content.slice(0, 240),
+          wordCount: content.trim().split(/\s+/u).length,
+        },
+        workspaceBinding: {
+          schemaVersion: 1,
+          relativePath: relPath,
+          syncedSha256: computeSha256Hex(content),
+        },
+      });
+      slotIdx += 1;
+    }
+
+    if (addedNodes.length === 0) return board;
+    const saved = await this.saveBoard(project, {
+      ...board,
+      elements: [...board.elements, ...addedNodes],
+    });
+    return saved.board;
+  }
+
+  /** 供后台云同步引擎在完成上云后直接写回最新 cloudRevision，不重复触发同步队列 */
+  async saveBoardFromCloudSync(
+    project: ProjectState,
+    board: CanonicalCanvasBoard,
+  ): Promise<CanonicalCanvasBoard> {
+    const res = await this.saveBoard(
+      project,
+      { ...board, cloudSyncState: "synced" },
+      "__internal_sync__",
+    );
+    return res.board;
   }
 
   /** 读取双向绑定的 Markdown GDD 文档内容及当前 SHA-256 */
@@ -575,6 +753,19 @@ export class CanvasWorkspaceService {
       companionBytes[cleanName] = Buffer.from(b64, "base64");
     }
 
+    // 合规与运行安全红线：Spine 第三方专用节点仅允许在已检测到 addons/godot-spine 插件的工程中输出
+    if (
+      params.manifest.format === "spine-split" &&
+      params.manifest.targetRuntime === "godot-spine-extension"
+    ) {
+      const spineAddonDir = path.join(params.project.workspacePath, "addons", "godot-spine");
+      if (!existsSync(spineAddonDir)) {
+        throw new Error(
+          "当前工程未安装 addons/godot-spine 第三方插件，已禁止输出 SpineSprite 专有节点；请改用原版 Godot 4.6 兼容的 SpriteFrames 导出模式。",
+        );
+      }
+    }
+
     // 阶段 1：先在内存完成完整无头烘焙与格式校验
     const compiledOutputs: readonly CompiledGodotOutputFile[] =
       await compileSplitSourceToGodotResFiles(safeId, params.manifest, companionBytes);
@@ -605,9 +796,27 @@ export class CanvasWorkspaceService {
       params.project.workspacePath,
     );
 
+    // 将主二进制编译产物同步封存入全局 Local-First CAS，确保画布卡片 0ms 直读并可后台秒传回云端
+    let primaryCasSha256: string | undefined;
+    if (this.#localFirstSync) {
+      const primaryOut = compiledOutputs.find(
+        (o) =>
+          o.content instanceof Uint8Array &&
+          (o.relativeResPath.endsWith(".png") || o.relativeResPath.endsWith(".wav")),
+      );
+      if (primaryOut && primaryOut.content instanceof Uint8Array) {
+        const mime = primaryOut.relativeResPath.endsWith(".wav") ? "audio/wav" : "image/png";
+        const ingested = await this.#localFirstSync
+          .ingestBytesToCas({ bytes: primaryOut.content, mimeType: mime })
+          .catch(() => null);
+        if (ingested) primaryCasSha256 = ingested.sha256;
+      }
+    }
+
     return {
       assetId: safeId,
       compiledFiles: compiledOutputs.map((o) => o.relativeResPath),
+      ...(primaryCasSha256 ? { primaryCasSha256 } : {}),
     };
   }
 
@@ -643,90 +852,188 @@ export class CanvasWorkspaceService {
   }
 
   /**
-   * 从 meowart-server 导入老用户的云端画布工程（GET /api/projects/:id），
-   * 1:1 保留全部 13 种网页 Canonical 节点类型并写入 .meowa/canvas/boards/。
+   * 从 meowart-server 导入老用户的云端画布工程（GET /api/projects/:id + /canvas），
+   * 1:1 无损保留全部 16 种网页 Canonical 节点类型并触发后台批量媒体预热入本地 CAS。
    */
   async importCloudProjectToBoard(
     project: ProjectState,
     cloudProjectId: string,
   ): Promise<CanonicalCanvasBoard> {
-    const rawDetail = await this.cloudClient.getCloudCanvasProjectDetail(cloudProjectId);
-    const dataObj =
-      rawDetail.data && typeof rawDetail.data === "object"
-        ? (rawDetail.data as Record<string, unknown>)
-        : rawDetail;
-    const title = String(dataObj.name ?? dataObj.title ?? `Cloud Board ${cloudProjectId}`);
-    const rawElements = Array.isArray(dataObj.elements)
-      ? dataObj.elements
-      : Array.isArray((dataObj.canvas_data as { elements?: unknown })?.elements)
-        ? ((dataObj.canvas_data as { elements: unknown[] }).elements)
-        : [];
-
-    const normalizedElements: CanonicalCanvasElement[] = [];
-    for (let idx = 0; idx < rawElements.length; idx += 1) {
-      const item = rawElements[idx];
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const rawType = rec.type;
-      if (!isRegisteredCanvasNodeType(rawType)) {
-        throw new Error(`Fail-Closed: Cloud project contains unknown node type "${String(rawType)}"`);
-      }
-
-      const base = {
-        id: String(rec.id ?? `cloud_node_${idx}`),
-        title: typeof rec.title === "string" ? rec.title : undefined,
-        x: typeof rec.x === "number" ? rec.x : idx * 260,
-        y: typeof rec.y === "number" ? rec.y : 80,
-        width: typeof rec.width === "number" ? rec.width : 220,
-        height: typeof rec.height === "number" ? rec.height : 220,
-        ...(typeof rec.zIndex === "number" ? { zIndex: rec.zIndex } : {}),
-        ...(typeof rec.parentGroupId === "string" ? { parentGroupId: rec.parentGroupId } : {}),
-      };
-
-      if (rawType === "image") {
-        const mediaObj = (rec.media as Record<string, unknown> | undefined) ?? {};
-        const presObj = (rec.presentation as Record<string, unknown> | undefined) ?? {};
-        normalizedElements.push({
-          ...base,
-          type: "image",
-          media: {
-            kind: mediaObj.kind === "animated-image" ? "animated-image" : "static-image",
-            ...(typeof (mediaObj.cloudAssetId ?? rec.assetId ?? rec.asset_id) === "string"
-              ? { cloudAssetId: String(mediaObj.cloudAssetId ?? rec.assetId ?? rec.asset_id) }
-              : {}),
-            revision: typeof mediaObj.revision === "number" ? mediaObj.revision : 1,
-            naturalWidth: typeof mediaObj.naturalWidth === "number" ? mediaObj.naturalWidth : 64,
-            naturalHeight:
-              typeof mediaObj.naturalHeight === "number" ? mediaObj.naturalHeight : 64,
-          },
-          presentation: {
-            sampling: presObj.sampling === "linear" ? "linear" : "nearest",
-          },
-        });
-      } else if (rawType !== "document" && rawType !== "table" && rawType !== "scene-entry") {
-        normalizedElements.push({
-          ...base,
-          type: rawType,
-          payload:
-            rec.payload && typeof rec.payload === "object"
-              ? (rec.payload as Record<string, unknown>)
-              : rec,
-        });
-      }
+    if (this.#localFirstSync) {
+      const snap = await this.#localFirstSync.fetchOrLoadNormalizedCloudBoard(cloudProjectId, {
+        forceRemote: true,
+        warmAllMedia: true,
+      });
+      const saved = await this.saveBoardFromCloudSync(project, snap.board);
+      return saved;
     }
 
-    const boardId = `cloud_${cloudProjectId.replace(/[^a-zA-Z0-9_-]/gu, "").slice(0, 24) || "board"}`;
-    const board: CanonicalCanvasBoard = {
-      format: "meowa-canonical-canvas",
-      schemaVersion: 1,
-      id: boardId,
-      title,
-      revision: 1,
+    const detail = await this.cloudClient.getCloudCanvasProjectDetail(cloudProjectId);
+    const normalized = normalizeWebCanvasToCanonical({
       cloudProjectId,
-      elements: normalizedElements,
-    };
-    const saved = await this.saveBoard(project, board);
-    return saved.board;
+      title: detail.title,
+      cloudRevision: detail.revision,
+      rawElements: detail.canvasElements,
+      rawDesktopElements: detail.desktopElements,
+    });
+    const saved = await this.saveBoardFromCloudSync(project, normalized.board);
+    return saved;
+  }
+
+  /**
+   * 当用户在客户端双击来自网页版的云端节点打开像素/逐帧/音频子工坊时，按需将本地 CAS 或云端原始媒体水合进 `.meowa/sources/<elementId>/`
+   */
+  async hydrateSplitSourceFromCloudNode(
+    project: ProjectState,
+    boardId: string,
+    elementId: string,
+  ): Promise<{ readonly hydrated: boolean; readonly localCasSha256?: string }> {
+    const existing = await this.readSplitSource(project, elementId);
+    if (existing) {
+      return { hydrated: true };
+    }
+    if (!this.#localFirstSync) {
+      return { hydrated: false };
+    }
+
+    const board = await this.getBoard(project, boardId);
+    const targetNode = board.elements.find((e) => e.id === elementId);
+    if (!targetNode) return { hydrated: false };
+
+    const mediaKey =
+      targetNode.localCasSha256 ??
+      targetNode.cloudMediaUrl ??
+      (targetNode.type === "image" ? targetNode.media.cloudAssetId : undefined);
+    if (!mediaKey) return { hydrated: false };
+
+    const resolved = await this.#localFirstSync.resolveOrFetchCloudMedia(mediaKey);
+    const safeId = elementId.replace(/[^a-zA-Z0-9_-]/gu, "") || "cloud_asset";
+    const sourceDirRel = `${PROJECT_PATHS.sourcesDir}/${safeId}`;
+
+    if (targetNode.type === "image" && resolved.mimeType === "image/png") {
+      const decoded = await decodePngBytesToRgba(resolved.bytes);
+      const grid = targetNode.media.frameGrid;
+      if (grid && grid.frameCount > 1 && (grid.columns > 1 || grid.rows > 1)) {
+        // 自动将精灵帧表切分为多帧分层源，打开逐帧/特效工坊即可直接逐帧编辑！
+        const frameW = Math.max(1, Math.floor(decoded.width / grid.columns));
+        const frameH = Math.max(1, Math.floor(decoded.height / grid.rows));
+        const { encodeRgbaToPngBytes } = await import("@meowa/godot-exporters");
+        const writes: AtomicFileWriteSpec[] = [];
+        const framesMeta = [];
+        const total = Math.min(grid.frameCount, grid.rows * grid.columns, 64);
+
+        for (let f = 0; f < total; f += 1) {
+          const col = f % grid.columns;
+          const row = Math.floor(f / grid.columns);
+          const subRgba = new Uint8Array(frameW * frameH * 4);
+          for (let y = 0; y < frameH; y += 1) {
+            const srcRowStart = ((row * frameH + y) * decoded.width + col * frameW) * 4;
+            const dstRowStart = y * frameW * 4;
+            subRgba.set(
+              decoded.rgba.subarray(srcRowStart, srcRowStart + frameW * 4),
+              dstRowStart,
+            );
+          }
+          const framePng = await encodeRgbaToPngBytes(subRgba, frameW, frameH);
+          const fileName = `frame${f}_layer0.png`;
+          writes.push({ relativePath: `${sourceDirRel}/${fileName}`, content: framePng });
+          framesMeta.push({
+            durationMs: Math.round(1000 / Math.max(1, grid.fps ?? 10)),
+            layers: [
+              { id: "layer_0", name: "Cloud Layer", visible: true, opacity: 1, pngFile: fileName },
+            ],
+          });
+        }
+
+        const manifest: MeowaSplitSourceManifest = {
+          format: "pixel-forge-split",
+          schemaVersion: 1,
+          width: frameW,
+          height: frameH,
+          frames: framesMeta,
+          godotOptions: {
+            fps: grid.fps ?? 10,
+            sampling: targetNode.presentation.sampling,
+          },
+        };
+        writes.unshift({
+          relativePath: `${sourceDirRel}/manifest.json`,
+          content: `${JSON.stringify(manifest, null, 2)}\n`,
+        });
+        await this.coordinator.writeBatchAtomically(project.workspacePath, writes);
+        return { hydrated: true, localCasSha256: resolved.sha256 };
+      }
+
+      const manifest: MeowaSplitSourceManifest = {
+        format: "pixel-forge-split",
+        schemaVersion: 1,
+        width: decoded.width,
+        height: decoded.height,
+        frames: [
+          {
+            durationMs: 100,
+            layers: [
+              {
+                id: "layer_0",
+                name: "Base Layer",
+                visible: true,
+                opacity: 1,
+                pngFile: "frame0_layer0.png",
+              },
+            ],
+          },
+        ],
+        godotOptions: {
+          sampling: targetNode.presentation.sampling,
+        },
+      };
+      await this.coordinator.writeBatchAtomically(project.workspacePath, [
+        {
+          relativePath: `${sourceDirRel}/manifest.json`,
+          content: `${JSON.stringify(manifest, null, 2)}\n`,
+        },
+        {
+          relativePath: `${sourceDirRel}/frame0_layer0.png`,
+          content: resolved.bytes,
+        },
+      ]);
+      return { hydrated: true, localCasSha256: resolved.sha256 };
+    }
+
+    if (targetNode.type === "audio") {
+      const ext =
+        resolved.mimeType === "audio/ogg"
+          ? "ogg"
+          : resolved.mimeType === "audio/mpeg"
+            ? "mp3"
+            : "wav";
+      const audioFile = `cloud_source.${ext}`;
+      const manifest: MeowaSplitSourceManifest = {
+        format: "audio-split",
+        schemaVersion: 1,
+        audioFile,
+        audioDoc: {
+          format: "meowa-audio",
+          version: 1,
+          kind: "sfx",
+          sourceMode: "synth",
+          synth: { preset: "coin", durationMs: 320 },
+        },
+      };
+      await this.coordinator.writeBatchAtomically(project.workspacePath, [
+        {
+          relativePath: `${sourceDirRel}/manifest.json`,
+          content: `${JSON.stringify(manifest, null, 2)}\n`,
+        },
+        {
+          relativePath: `${sourceDirRel}/${audioFile}`,
+          content: resolved.bytes,
+        },
+      ]);
+      return { hydrated: true, localCasSha256: resolved.sha256 };
+    }
+
+    return { hydrated: false, localCasSha256: resolved.sha256 };
   }
 
   async #initializeStarterBoard(project: ProjectState): Promise<CanonicalCanvasBoard> {

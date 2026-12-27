@@ -1,18 +1,27 @@
 // 本地游戏工程注册表、目录结构初始化与安全文件树读取服务
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type {
-  ProjectEngineKind,
-  ProjectOrigin,
-  ProjectState,
-  WorkspaceFileNode,
+import {
+  resolveProjectCloudId,
+  type ProjectCloudBinding,
+  type ProjectEngineKind,
+  type ProjectOrigin,
+  type ProjectPreferredView,
+  type ProjectState,
+  type WorkspaceFileNode,
 } from "../../shared/contracts.js";
 import {
   PROJECT_PATHS,
   SNAPSHOT_EXCLUDED_ANYWHERE,
   toPosixRelativePath,
 } from "../../shared/project-layout.js";
+import {
+  readStoredAsync,
+  refuseUnreadable,
+  writeStoredAsync,
+  type Stored,
+} from "../infra/stored.js";
 import { assertRealPathInsideWorkspace } from "./write-coordinator.js";
 
 /** 导入外部工程路径校验失败错误（由路由层映射为 HTTP 400） */
@@ -33,6 +42,7 @@ export class ProjectRegistry {
   readonly #projectsRootDir: string;
   readonly #defaultWorkspacesDir: string;
   #projects = new Map<string, ProjectState>();
+  #storedRegistry: Stored<StoredProjectsRegistry> = { value: { version: 1, projects: [] } };
 
   constructor(dataDirectory: string) {
     this.#registryFile = path.join(dataDirectory, "projects.json");
@@ -43,32 +53,46 @@ export class ProjectRegistry {
   async load(): Promise<void> {
     await mkdir(this.#projectsRootDir, { recursive: true });
     await mkdir(this.#defaultWorkspacesDir, { recursive: true });
-    try {
-      const raw = await readFile(this.#registryFile, "utf8");
-      const parsed = JSON.parse(raw) as StoredProjectsRegistry;
-      if (parsed.version === 1 && Array.isArray(parsed.projects)) {
-        // 安全升级迁移：仅 origin="created" 自动补齐 trustedAt；外部打开或导入的旧工程若仅有历史 engagedAt 而无独立 trustedAt，一律迁回未信任受限态
-        const migrated = parsed.projects.map((p): ProjectState => {
-          if (p.origin === "created" && !p.trustedAt) {
-            return { ...p, trustedAt: p.createdAt };
-          }
-          if (p.origin !== "created" && !p.trustedAt && p.engagedAt) {
-            const { engagedAt: _legacyEngaged, ...rest } = p;
-            return rest;
-          }
-          return p;
-        });
-        this.#projects = new Map(migrated.map((p) => [p.id, p]));
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
-      }
+    // 通过统一 stored.ts 读取：兼容 BOM，遇损坏或更高版本 schema 时标记 unreadable 且拒绝回写覆盖
+    const stored = await readStoredAsync<StoredProjectsRegistry>(
+      this.#registryFile,
+      { version: 1, projects: [] },
+      (value) =>
+        value.version === 1 && Array.isArray(value.projects)
+          ? { version: 1, projects: value.projects as ProjectState[] }
+          : undefined,
+    );
+    this.#storedRegistry = stored;
+    if (stored.unreadable) {
+      this.#projects = new Map();
+      return;
     }
+    // 安全升级迁移：仅 origin="created" 自动补齐 trustedAt；外部打开或导入的旧工程若仅有历史 engagedAt 而无独立 trustedAt，一律迁回未信任受限态
+    const migrated = stored.value.projects.map((p): ProjectState => {
+      if (p.origin === "created" && !p.trustedAt) {
+        return { ...p, trustedAt: p.createdAt };
+      }
+      if (p.origin !== "created" && !p.trustedAt && p.engagedAt) {
+        const { engagedAt: _legacyEngaged, ...rest } = p;
+        return rest;
+      }
+      return p;
+    });
+    this.#projects = new Map(migrated.map((p) => [p.id, p]));
   }
 
   list(): readonly ProjectState[] {
-    return [...this.#projects.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return [...this.#projects.values()].sort((a, b) => {
+      const pinA = typeof a.pinnedAt === "number" ? a.pinnedAt : 0;
+      const pinB = typeof b.pinnedAt === "number" ? b.pinnedAt : 0;
+      if (pinA !== pinB) return pinB - pinA;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+  }
+
+  /** 当前 projects.json 是否因损坏或来自更高版本而处于不可读只读保护态 */
+  isRegistryUnreadable(): boolean {
+    return Boolean(this.#storedRegistry.unreadable);
   }
 
   get(projectId: string): ProjectState | undefined {
@@ -83,6 +107,21 @@ export class ProjectRegistry {
     return found;
   }
 
+  /** 查找已绑定指定网页版云画布 ID 的本地工作区（可选校验云端 Origin 一致性） */
+  findByBoundCloudProjectId(cloudProjectId: string, cloudOrigin?: string): ProjectState | undefined {
+    const clean = cloudProjectId.trim();
+    if (!clean) return undefined;
+    const normOrigin = cloudOrigin?.trim().replace(/\/+$/u, "");
+    return [...this.#projects.values()].find((p) => {
+      const pid = resolveProjectCloudId(p);
+      if (pid !== clean) return false;
+      if (normOrigin && p.cloudBinding?.cloudOrigin) {
+        return p.cloudBinding.cloudOrigin.replace(/\/+$/u, "") === normOrigin;
+      }
+      return true;
+    });
+  }
+
   /**
    * 新建受信任项目或导入/打开本机已有工程目录：
    * 自动创建 .meowa/.gdignore 与 .meowa/.gitignore（隔离 local/ 与 raw/），并探测 Godot / Web 引擎特征。
@@ -93,6 +132,11 @@ export class ProjectRegistry {
     readonly engineKind?: ProjectEngineKind;
     readonly origin?: ProjectOrigin;
     readonly templateId?: string;
+    readonly cloudBinding?: ProjectCloudBinding;
+    readonly boundCloudProjectId?: string;
+    readonly pinnedAt?: number | null;
+    readonly coverRenderingMode?: "pixelated" | "smooth";
+    readonly preferredView?: ProjectPreferredView;
     readonly mustExist?: boolean;
   }): Promise<ProjectState> {
     const id = randomUUID();
@@ -142,6 +186,7 @@ export class ProjectRegistry {
     const storagePath = path.join(this.#projectsRootDir, id);
     await mkdir(storagePath, { recursive: true });
 
+    const resolvedCloudId = input.cloudBinding?.cloudProjectId ?? input.boundCloudProjectId;
     const project: ProjectState = {
       id,
       name: input.name?.trim() || path.basename(realWorkspace) || "Untitled Game",
@@ -151,6 +196,11 @@ export class ProjectRegistry {
       origin,
       ...(origin === "created" ? { trustedAt: now, engagedAt: now } : {}),
       ...(input.templateId ? { templateId: input.templateId } : {}),
+      ...(input.cloudBinding ? { cloudBinding: input.cloudBinding } : {}),
+      ...(resolvedCloudId ? { boundCloudProjectId: resolvedCloudId } : {}),
+      ...(input.pinnedAt !== undefined ? { pinnedAt: input.pinnedAt } : {}),
+      ...(input.coverRenderingMode ? { coverRenderingMode: input.coverRenderingMode } : {}),
+      ...(input.preferredView ? { preferredView: input.preferredView } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -205,6 +255,133 @@ export class ProjectRegistry {
     await this.#persist();
   }
 
+  /**
+   * 原子更新项目元数据（名称、置顶、云绑定状态、引擎类型、封面采样模式与用户视图偏好）
+   */
+  async updateProject(
+    projectId: string,
+    patch: {
+      readonly name?: string;
+      readonly pinnedAt?: number | null;
+      readonly cloudBinding?: ProjectCloudBinding | null;
+      readonly coverRenderingMode?: "pixelated" | "smooth";
+      readonly preferredView?: ProjectPreferredView;
+      readonly engineKind?: ProjectEngineKind;
+      /** 后台静默同步云端状态（如 unavailable/pinnedAt）时不推进本地 updatedAt 排序 */
+      readonly silentTimestamp?: boolean;
+    },
+  ): Promise<ProjectState> {
+    const existing = this.require(projectId);
+    const nextName = patch.name !== undefined ? patch.name.trim() || existing.name : existing.name;
+    let nextCloudBinding = existing.cloudBinding;
+    let nextBoundCloudId = existing.boundCloudProjectId;
+    if (patch.cloudBinding === null) {
+      nextCloudBinding = undefined;
+      nextBoundCloudId = undefined;
+    } else if (patch.cloudBinding !== undefined) {
+      nextCloudBinding = patch.cloudBinding;
+      nextBoundCloudId = patch.cloudBinding.cloudProjectId;
+    }
+
+    const {
+      cloudBinding: _oldBinding,
+      boundCloudProjectId: _oldBoundId,
+      pinnedAt: _oldPinned,
+      coverRenderingMode: _oldCoverMode,
+      preferredView: _oldPrefView,
+      ...rest
+    } = existing;
+
+    const nextPinned =
+      patch.pinnedAt !== undefined ? patch.pinnedAt : existing.pinnedAt;
+    const nextCoverMode =
+      patch.coverRenderingMode ?? existing.coverRenderingMode;
+    const nextPrefView =
+      patch.preferredView ?? existing.preferredView;
+
+    const updated: ProjectState = {
+      ...rest,
+      name: nextName,
+      engineKind: patch.engineKind ?? existing.engineKind,
+      ...(nextCloudBinding ? { cloudBinding: nextCloudBinding } : {}),
+      ...(nextBoundCloudId ? { boundCloudProjectId: nextBoundCloudId } : {}),
+      ...(nextPinned !== undefined ? { pinnedAt: nextPinned } : {}),
+      ...(nextCoverMode ? { coverRenderingMode: nextCoverMode } : {}),
+      ...(nextPrefView ? { preferredView: nextPrefView } : {}),
+      updatedAt: patch.silentTimestamp ? existing.updatedAt : new Date().toISOString(),
+    };
+    this.#projects.set(projectId, updated);
+    await this.#persist();
+    return updated;
+  }
+
+  /** 云项目确认删除后，解除本机所有指向该云项目的本地工程绑定 */
+  async unbindCloudProjectFromAll(cloudProjectId: string, cloudOrigin?: string): Promise<void> {
+    const clean = cloudProjectId.trim();
+    if (!clean) return;
+    const normOrigin = cloudOrigin?.trim().replace(/\/+$/u, "");
+    let changed = false;
+    for (const [id, proj] of this.#projects.entries()) {
+      const boundId = resolveProjectCloudId(proj);
+      if (boundId !== clean) continue;
+      if (
+        normOrigin &&
+        proj.cloudBinding?.cloudOrigin &&
+        proj.cloudBinding.cloudOrigin.replace(/\/+$/u, "") !== normOrigin
+      ) {
+        continue;
+      }
+      const { cloudBinding: _b, boundCloudProjectId: _legacy, ...rest } = proj;
+      this.#projects.set(id, rest);
+      changed = true;
+    }
+    if (changed) {
+      await this.#persist();
+    }
+  }
+
+  /** 从注册表移除本地项目条目（不删除磁盘工作区文件） */
+  async removeProjectRecord(projectId: string): Promise<ProjectState | undefined> {
+    const existing = this.#projects.get(projectId);
+    if (!existing) return undefined;
+    this.#projects.delete(projectId);
+    await this.#persist();
+    return existing;
+  }
+
+  /**
+   * 严格使用 realpath 校验目标工作区目录是否为 Daemon 受管 workspaces/ 根目录下的直接子目录：
+   * 防止软链接/目录联接（Junction）越界，确保外部导入目录（origin="opened"）绝不会被移入回收站。
+   */
+  async isManagedWorkspacePath(workspacePath: string): Promise<boolean> {
+    try {
+      const [managedRootReal, targetReal] = await Promise.all([
+        realpath(this.#defaultWorkspacesDir),
+        realpath(workspacePath),
+      ]);
+      if (targetReal === managedRootReal) return false;
+      const rel = path.relative(managedRootReal, targetReal);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+        return false;
+      }
+      const segments = rel.split(path.sep).filter(Boolean);
+      return segments.length === 1;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 检测工作区内是否已包含实际初始化的 Godot 或 Web 游戏引擎入口文件（用于三优先级智能打开路由） */
+  async hasInitializedEngineFiles(projectId: string): Promise<boolean> {
+    const project = this.#projects.get(projectId);
+    if (!project) return false;
+    const markers = ["project.godot", "index.html", "package.json"];
+    const checks = await Promise.all(
+      markers.map((name) => stat(path.join(project.workspacePath, name)).catch(() => null)),
+    );
+    return checks.some((s) => Boolean(s?.isFile()));
+  }
+
   /** 读取工作区安全文件目录树（供右侧「代码与文件树」面板展示） */
   async readWorkspaceTree(projectId: string, maxDepth = 4): Promise<readonly WorkspaceFileNode[]> {
     const project = this.require(projectId);
@@ -232,13 +409,12 @@ export class ProjectRegistry {
   }
 
   async #persist(): Promise<void> {
+    refuseUnreadable(this.#storedRegistry, "projects.json");
     const payload: StoredProjectsRegistry = {
       version: 1,
       projects: this.list(),
     };
-    const tempFile = `${this.#registryFile}.${randomUUID()}.tmp`;
-    await writeFile(tempFile, JSON.stringify(payload, null, 2), "utf8");
-    await rename(tempFile, this.#registryFile);
+    await writeStoredAsync(this.#registryFile, payload);
   }
 }
 

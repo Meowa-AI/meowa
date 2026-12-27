@@ -1,4 +1,5 @@
 // 模块化本地 Fastify 守护进程应用组装器（集成 BYOK、四大 BYOS CLI、本地 MCP 中心与 Godot 4.6 + Web 双引擎预览试玩）
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -8,13 +9,16 @@ import {
   type UpdateAgentRuntimeRequest,
 } from "../shared/agent-runtimes.js";
 import { APP_SLUG, DEFAULT_RENDERER_PORT } from "../shared/brand.js";
-import type {
-  AgentModelRef,
-  AgentReasoningLevel,
-  ProjectEngineKind,
-  PromptMode,
-  SaveCustomProviderRequest,
-  UndoTurnRequest,
+import {
+  resolveProjectCloudId,
+  type AgentModelRef,
+  type AgentReasoningLevel,
+  type ProjectDeleteRequest,
+  type ProjectEngineKind,
+  type ProjectPreferredView,
+  type PromptMode,
+  type SaveCustomProviderRequest,
+  type UndoTurnRequest,
 } from "../shared/contracts.js";
 import type { CredentialVaultProvider } from "../shared/credential-vault.js";
 import { RuntimeEventBus } from "../shared/events.js";
@@ -35,8 +39,11 @@ import { registerCanvasRoutes } from "./canvas/canvas-routes.js";
 import { CanvasWorkspaceService } from "./canvas/canvas-service.js";
 import { createCanvasRegisteredTools } from "./canvas/canvas-tools.js";
 import { createGodotRegisteredTools } from "./godot/godot-agent-tools.js";
+import { findGodotBinary } from "./godot/find-godot-binary.js";
 import { registerGodotRoutes } from "./godot/godot-routes.js";
 import { GodotPreviewManager } from "./godot/godot-service.js";
+import { ModuleManager } from "./modules/module-manager.js";
+import { registerModuleRoutes } from "./modules/module-routes.js";
 import { CandidateWorkspaceManager } from "./harness/candidate-workspace.js";
 import { CommitAndUndoCoordinator } from "./harness/commit-and-undo-coordinator.js";
 import { GameContextGraphService } from "./harness/game-context-graph.js";
@@ -55,15 +62,23 @@ import {
   pickDirectoryNatively,
 } from "./infra/native-directory-picker.js";
 import { NetworkSettingsService } from "./infra/network-settings.js";
+import { redactSecrets } from "./infra/redact.js";
 import { ImmutableCasStore } from "./infra/safe-fs.js";
 import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
+import { UnreadableStoreError } from "./infra/stored.js";
+import { registerPersonalLibraryRoutes } from "./library/library-routes.js";
+import { PersonalLibraryService } from "./library/library-service.js";
+import { PersonalLibraryStore } from "./library/library-store.js";
+import { createPersonalLibraryRegisteredTools } from "./library/library-tools.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
 import { AssetMaterializer } from "./meowa-cloud/asset-materializer.js";
+import { CanvasV2TaskCoordinator } from "./meowa-cloud/canvas-v2-task-coordinator.js";
 import { registerMeowaCloudRoutes } from "./meowa-cloud/cloud-routes.js";
 import { registerGameDesignerRoutes } from "./meowa-cloud/game-designer-routes.js";
 import { GameDesignerService } from "./meowa-cloud/game-designer-service.js";
 import { createMeowaCloudRegisteredTools } from "./meowa-cloud/cloud-tools.js";
 import { MultiSourceImageRouter } from "./meowa-cloud/image-router.js";
+import { LocalFirstCloudSyncEngine } from "./meowa-cloud/local-first-sync.js";
 import { MeowaCloudAuthManager } from "./meowa-cloud/pkce-auth.js";
 import { MeowaCloudV2Client } from "./meowa-cloud/v2-client.js";
 import { GameExportPackager } from "./publish/exporter.js";
@@ -74,6 +89,10 @@ import { registerWebPreviewRoutes } from "./web-preview/web-preview-routes.js";
 import { WebPreviewManager } from "./web-preview/web-preview-service.js";
 import { createWebPreviewRegisteredTools } from "./web-preview/web-preview-tools.js";
 import { WorkspaceCheckpointStore } from "./workspace/checkpoints.js";
+import {
+  ProjectLifecycleError,
+  ProjectLifecycleService,
+} from "./workspace/project-lifecycle-service.js";
 import { ProjectRegistry, WorkspacePathValidationError } from "./workspace/projects.js";
 import { registerTemplateRoutes } from "./workspace/template-routes.js";
 import { StarterTemplateService } from "./workspace/templates.js";
@@ -91,6 +110,10 @@ export interface CreateMeowaDaemonOptions {
   readonly credentialVault?: CredentialVaultProvider;
   /** 可选注入的网络代理设置与系统代理自动刷新服务 */
   readonly networkSettings?: NetworkSettingsService;
+  /** Electron 宿主主进程注入的一次性项目删除确认签名密钥 */
+  readonly electronDeleteTicketSecret?: string;
+  /** 可选自定义回收站处理器（未传入且挂载了父子 IPC 时自动走 Electron 主进程 shell.trashItem） */
+  readonly moveDirectoryToOsTrash?: (realDirPath: string) => Promise<void>;
 }
 
 export interface MeowaDaemonApp {
@@ -105,9 +128,13 @@ export interface MeowaDaemonApp {
   readonly runtimes: AgentRuntimeManager;
   readonly mcpHub: MeowaMcpHub;
   readonly godotPreviews: GodotPreviewManager;
+  readonly modules: ModuleManager;
   readonly webPreviews: WebPreviewManager;
   readonly cloudAuth: MeowaCloudAuthManager;
   readonly cloudClient: MeowaCloudV2Client;
+  readonly localFirstSync: LocalFirstCloudSyncEngine;
+  readonly canvasV2Coordinator: CanvasV2TaskCoordinator;
+  readonly projectLifecycle: ProjectLifecycleService;
   readonly materializer: AssetMaterializer;
   readonly imageRouter: MultiSourceImageRouter;
   readonly canvasService: CanvasWorkspaceService;
@@ -126,6 +153,8 @@ export interface MeowaDaemonApp {
   readonly ptcRuntime: GamePtcRuntime;
   readonly skillCurator: ProjectSkillCurator;
   readonly rolePipeline: RolePipelineOrchestrator;
+  readonly libraryStore: PersonalLibraryStore;
+  readonly libraryService: PersonalLibraryService;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
 }
@@ -180,12 +209,37 @@ export async function createMeowaDaemonApp(
   const models = new ModelCatalogService(options.dataDirectory, piAgentDir, credentialVault);
   const runtimes = new AgentRuntimeManager(options.dataDirectory);
   const mcpHub = new MeowaMcpHub(options.dataDirectory, credentialVault);
+  let godotPreviewsRef: GodotPreviewManager | null = null;
+  const modules = new ModuleManager({
+    dataDirectory: options.dataDirectory,
+    resolveExternalPath: async (moduleId) => {
+      if (moduleId === "godot-engine") {
+        // 同时纳入用户在 godot-settings.json 配置的自定义路径与系统安装路径，但不传 managedDirs 防止自我误判
+        return findGodotBinary(godotPreviewsRef?.getConfiguredGodotPath() ?? undefined);
+      }
+      return undefined;
+    },
+    onModuleStatusChanged: (status) => {
+      events.publish({
+        type: "module.updated",
+        moduleId: status.id,
+        state: status.state,
+        progress: status.progress,
+        phase: status.phase,
+        error: status.error,
+        timestamp: Date.now(),
+      });
+    },
+  });
   const godotPreviews = new GodotPreviewManager({
     repositoryRoot,
     dataDirectory: options.dataDirectory,
     coordinator,
     getDaemonPort: () => boundLoopbackPort,
+    getManagedGodotDirs: () => modules.getManagedInstallDirs("godot-engine"),
+    waitForInstallingGodot: () => modules.waitIfInstalling("godot-engine", 45_000),
   });
+  godotPreviewsRef = godotPreviews;
   const webPreviews = new WebPreviewManager();
   const defaultOffscreenRunner = resolveDefaultOffscreenWebRunner();
   if (defaultOffscreenRunner) {
@@ -224,6 +278,19 @@ export async function createMeowaDaemonApp(
     dataDirectory: options.dataDirectory,
     cloudAuth,
     coordinator,
+    onCloudProjectBound: async (project, createdCloudProjectId) => {
+      const accountId = cloudAuth.getAccountIdentityKey() ?? "connected";
+      await projects.updateProject(project.id, {
+        cloudBinding: {
+          cloudOrigin: cloudAuth.getCloudBaseUrl(),
+          accountId,
+          cloudProjectId: createdCloudProjectId,
+          syncState: "active",
+          lastSyncedTitle: project.name,
+        },
+        silentTimestamp: true,
+      });
+    },
     onWorkspaceWritten: async (project, writtenPaths) => {
       await commitUndoCoordinator
         .recordDirectWorkspaceSaveRevision({
@@ -265,6 +332,101 @@ export async function createMeowaDaemonApp(
       });
     },
   );
+
+  // 初始化 Local-First 全局 CAS 资产池与 Write-Behind 后台异步云同步引擎
+  const localFirstSync = new LocalFirstCloudSyncEngine({
+    dataDirectory: options.dataDirectory,
+    cas,
+    auth: cloudAuth,
+    cloudClient,
+    projects,
+    events,
+    readLocalBoard: (proj, boardId) => canvasService.getBoard(proj, boardId, { readOnly: true }),
+    writeLocalBoardDirect: (proj, board) => canvasService.saveBoardFromCloudSync(proj, board),
+  });
+  canvasService.setLocalFirstSync(localFirstSync);
+  const libraryStore = new PersonalLibraryStore(options.dataDirectory);
+  const libraryService = new PersonalLibraryService({
+    store: libraryStore,
+    projects,
+    coordinator,
+    globalCas: cas,
+    canvasService,
+    localFirstSync,
+    dirtyInspectors: [
+      (projectId, affectedPaths) =>
+        godotPreviews.inspectUndoDirtyHazards(projectId, affectedPaths),
+      (projectId, affectedPaths) =>
+        canvasService.inspectUndoDirtyHazards(projectId, affectedPaths),
+    ],
+    onProjectWorkspaceMutated: async ({ project, writtenPaths, recordDirectRevision }) => {
+      if (recordDirectRevision) {
+        await commitUndoCoordinator
+          .recordDirectWorkspaceSaveRevision({
+            projectId: project.id,
+            workspaceRoot: project.workspacePath,
+            sourceKind: "library_materialize",
+          })
+          .catch(() => undefined);
+      }
+      events.publish({
+        type: "workspace.changed",
+        projectId: project.id,
+        reason: "coordinator-write",
+        paths: [...writtenPaths],
+        timestamp: Date.now(),
+      });
+    },
+  });
+  materializer.setCasIngestHook(async (params) => {
+    const res = await localFirstSync.ingestBytesToCas(params);
+    return res.sha256;
+  });
+  const canvasV2Coordinator = new CanvasV2TaskCoordinator({
+    dataDirectory: options.dataDirectory,
+    projects,
+    auth: cloudAuth,
+    cloudClient,
+    localFirstSync,
+    materializer,
+    canvasService,
+    coordinator,
+    events,
+    onWorkspaceMutated: async (projectId, writtenPaths) => {
+      const proj = projects.get(projectId);
+      if (proj) {
+        await commitUndoCoordinator
+          .recordDirectWorkspaceSaveRevision({
+            projectId,
+            workspaceRoot: proj.workspacePath,
+            sourceKind: "cloud_materialize",
+          })
+          .catch(() => undefined);
+      }
+      events.publish({
+        type: "workspace.changed",
+        projectId,
+        reason: "coordinator-write",
+        paths: [...writtenPaths],
+        timestamp: Date.now(),
+      });
+    },
+  });
+  cloudAuth.onStatusChanged((account) => {
+    void localFirstSync.handleAccountStatusChanged().catch(() => undefined);
+    if (account.connected) {
+      materializer.recoverPendingJobsInBackground();
+      canvasV2Coordinator.recoverInFlightOperationsInBackground();
+    }
+    events.publish({
+      type: "cloud.account.updated",
+      connected: account.connected,
+      ...(account.email ? { email: account.email } : {}),
+      ...(account.userId !== undefined ? { userId: account.userId } : {}),
+      ...(account.credits !== undefined ? { credits: account.credits } : {}),
+      timestamp: Date.now(),
+    });
+  });
   const turnOrchestrator = new GameTurnOrchestrator(
     cas,
     ledger,
@@ -341,6 +503,55 @@ export async function createMeowaDaemonApp(
     piAgentDir,
     repositoryRoot,
   );
+  const ipcTrashHandler =
+    options.moveDirectoryToOsTrash ??
+    (process.env.MEOWA_TRASH_IPC === "1" && process.connected && typeof process.send === "function"
+      ? (realDirPath: string) =>
+          new Promise<void>((resolve, reject) => {
+            const requestId = randomUUID();
+            const timer = setTimeout(() => {
+              process.off("message", onReply);
+              reject(new Error("主进程回收站操作响应超时"));
+            }, 15_000);
+            timer.unref?.();
+            const onReply = (msg: unknown) => {
+              if (
+                !msg ||
+                typeof msg !== "object" ||
+                (msg as { channel?: unknown }).channel !== "meowa:trash-dir-reply" ||
+                (msg as { requestId?: unknown }).requestId !== requestId
+              ) {
+                return;
+              }
+              clearTimeout(timer);
+              process.off("message", onReply);
+              if ((msg as { ok?: boolean }).ok) {
+                resolve();
+              } else {
+                reject(new Error(String((msg as { error?: unknown }).error ?? "移入系统回收站失败")));
+              }
+            };
+            process.on("message", onReply);
+            process.send!({ channel: "meowa:trash-dir", requestId, targetPath: realDirPath });
+          })
+      : undefined);
+
+  const projectLifecycle = new ProjectLifecycleService({
+    dataDirectory: options.dataDirectory,
+    projects,
+    auth: cloudAuth,
+    cloudClient,
+    localFirstSync,
+    canvasService,
+    conversations,
+    gameDesigner,
+    godotPreviews,
+    webPreviews,
+    ...(options.electronDeleteTicketSecret
+      ? { electronDeleteTicketSecret: options.electronDeleteTicketSecret }
+      : {}),
+    ...(ipcTrashHandler ? { moveDirectoryToOsTrash: ipcTrashHandler } : {}),
+  });
   conversations.setImageOffloader(imageOffloader);
   commitUndoCoordinator.setSessionRewindHandler((params) =>
     conversations.rewindConversationSessionToRevision(params),
@@ -367,8 +578,12 @@ export async function createMeowaDaemonApp(
       auth: cloudAuth,
       materializer,
       imageRouter,
+      localFirstSync,
+      canvasService,
+      coordinator,
     }),
-    ...createCanvasRegisteredTools(project, canvasService),
+    ...createCanvasRegisteredTools(project, canvasService, coordinator),
+    ...createPersonalLibraryRegisteredTools(project, libraryService),
     ...createPublishAndSdkRegisteredTools(project, {
       repositoryRoot,
       coordinator,
@@ -383,16 +598,22 @@ export async function createMeowaDaemonApp(
     models.initialize(),
     runtimes.load(),
     mcpHub.load(),
+    modules.initialize(),
     godotPreviews.load(),
     cloudAuth.load(),
+    localFirstSync.load(),
+    canvasV2Coordinator.load(),
+    libraryStore.load(),
     materializer.load(),
     gameData.load(),
   ]);
+  await localFirstSync.handleAccountStatusChanged();
   materializer.recoverPendingJobsInBackground();
+  canvasV2Coordinator.recoverInFlightOperationsInBackground();
 
   const fastify = Fastify({
     logger: options.logger ?? false,
-    bodyLimit: 16 * 1024 * 1024,
+    bodyLimit: 64 * 1024 * 1024,
   });
 
   // 1. 统一安全门禁：
@@ -447,7 +668,12 @@ export async function createMeowaDaemonApp(
       return reply.code(204).send();
     }
 
-    const allowQueryToken = urlPath === "/events" || urlPath.startsWith("/cloud-media/");
+    const allowQueryToken =
+      urlPath === "/events" ||
+      urlPath.startsWith("/cloud-media/") ||
+      urlPath.startsWith("/cas-media/") ||
+      urlPath.startsWith("/library/blobs/") ||
+      urlPath.startsWith("/workspace-media/");
     const check = verifyIncomingRequestAuth(request.raw, authPolicy, {
       allowQueryToken,
     });
@@ -731,6 +957,7 @@ export async function createMeowaDaemonApp(
   }
 
   // 6. 挂载 Godot 4.6、Web / WebGL 双引擎预览、Meowa Cloud V2 资产管线与同源无限画布路由族
+  registerModuleRoutes(fastify, { modules });
   registerGodotRoutes(fastify, { projects, godotPreviews });
   registerWebPreviewRoutes(fastify, { projects, webPreviews });
   registerMeowaCloudRoutes(fastify, {
@@ -739,9 +966,16 @@ export async function createMeowaDaemonApp(
     cloudClient,
     materializer,
     imageRouter,
+    localFirstSync,
+    canvasService,
+    conversations,
+    coordinator,
+    canvasV2Coordinator,
+    projectLifecycle,
   });
-  registerGameDesignerRoutes(fastify, { projects, gameDesigner });
-  registerCanvasRoutes(fastify, { projects, canvasService });
+  registerGameDesignerRoutes(fastify, { projects, gameDesigner, canvasService });
+  registerCanvasRoutes(fastify, { projects, canvasService, localFirstSync });
+  registerPersonalLibraryRoutes(fastify, { libraryService });
   registerTemplateRoutes(fastify, { templates, projects, conversations });
   registerPublishRoutes(fastify, {
     projects,
@@ -766,7 +1000,31 @@ export async function createMeowaDaemonApp(
   });
 
   // 7. 游戏工程、会话与安全 Undo 路由
-  fastify.get("/projects", async () => ({ projects: projects.list() }));
+  fastify.setErrorHandler((err, _request, reply) => {
+    if (err instanceof UnreadableStoreError) {
+      return reply.code(409).send({
+        error: redactSecrets(err.message),
+        code: "UNREADABLE_STORE",
+      });
+    }
+    const statusCode =
+      typeof (err as { statusCode?: unknown }).statusCode === "number" &&
+      (err as { statusCode: number }).statusCode >= 400
+        ? (err as { statusCode: number }).statusCode
+        : 500;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    return reply.code(statusCode).send({ error: redactSecrets(rawMsg) });
+  });
+
+  fastify.get("/projects", async () => ({
+    projects: projects.list(),
+    ...(projects.isRegistryUnreadable()
+      ? {
+          warning:
+            "projects.json 来自更高版本或已损坏，已进入只读保护模式以避免覆盖原有数据。",
+        }
+      : {}),
+  }));
 
   fastify.post<{
     Body: {
@@ -787,6 +1045,122 @@ export async function createMeowaDaemonApp(
       throw err;
     }
   });
+
+  // 项目生命周期治理：重命名（带 lastSyncedTitle 冲突保护）、置顶（pinnedAt 双向同步）与用户视图偏好
+  fastify.patch<{
+    Params: { projectId: string };
+    Body?: {
+      name?: string;
+      pinnedAt?: number | null;
+      preferredView?: ProjectPreferredView;
+      forceTitleOverwrite?: boolean;
+    };
+  }>("/projects/:projectId", async (request, reply) => {
+    if (!projects.get(request.params.projectId)) {
+      return reply.code(404).send({ error: "Project not found" });
+    }
+    try {
+      return await projectLifecycle.updateProjectMetadata(
+        request.params.projectId,
+        request.body ?? {},
+      );
+    } catch (err) {
+      if (err instanceof ProjectLifecycleError) {
+        return reply
+          .code(err.statusCode)
+          .send({ error: err.message, code: err.code, ...(err.extra ?? {}) });
+      }
+      throw err;
+    }
+  });
+
+  // 项目删除前五维脏状态预检与签发短效单次确认令牌（严禁暴露给任何 MCP / Agent 工具）
+  fastify.post<{ Params: { projectId: string } }>(
+    "/projects/:projectId/delete-check",
+    async (request, reply) => {
+      if (!projects.get(request.params.projectId)) {
+        return reply.code(404).send({ error: "Project not found" });
+      }
+      return projectLifecycle.prepareProjectDeleteCheck(request.params.projectId);
+    },
+  );
+
+  // 执行七步分级安全删除（先删云端保 409 可恢复性，受管目录进回收站，占用失败保留条目绝不 rm -rf）
+  fastify.post<{
+    Params: { projectId: string };
+    Body: ProjectDeleteRequest;
+  }>("/projects/:projectId/delete", async (request, reply) => {
+    if (!projects.get(request.params.projectId)) {
+      return reply.code(404).send({ error: "Project not found" });
+    }
+    try {
+      return await projectLifecycle.executeSafeProjectDelete(
+        request.params.projectId,
+        request.body,
+      );
+    } catch (err) {
+      if (err instanceof ProjectLifecycleError) {
+        return reply
+          .code(err.statusCode)
+          .send({ error: err.message, code: err.code, ...(err.extra ?? {}) });
+      }
+      throw err;
+    }
+  });
+
+  // 恢复处于 unavailable（远端 404 或无权限）的云绑定项目：显式转为纯本地项目或重新创建云项目
+  fastify.post<{
+    Params: { projectId: string };
+    Body?: { action?: "convert-to-local" | "recreate-cloud" };
+  }>("/projects/:projectId/cloud-binding/recover", async (request, reply) => {
+    if (!projects.get(request.params.projectId)) {
+      return reply.code(404).send({ error: "Project not found" });
+    }
+    const action = request.body?.action;
+    if (action !== "convert-to-local" && action !== "recreate-cloud") {
+      return reply.code(400).send({ error: "Invalid recovery action" });
+    }
+    const updated = await projectLifecycle.recoverUnavailableCloudBinding(
+      request.params.projectId,
+      action,
+    );
+    return { project: updated };
+  });
+
+  // 三优先级智能打开路由计算（兼容本地引擎工程 / 纯策划立项项目 / 既有画布又有策划的混合项目）
+  fastify.get<{ Params: { projectId: string } }>(
+    "/projects/:projectId/open-route-hint",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+
+      const hasEngineFiles = await projects.hasInitializedEngineFiles(project.id);
+      if (hasEngineFiles) {
+        return {
+          recommendedView: (project.preferredView ?? "workbench") as ProjectPreferredView,
+          hasEngineFiles: true,
+        };
+      }
+      if (project.preferredView) {
+        return {
+          recommendedView: project.preferredView,
+          hasEngineFiles: false,
+        };
+      }
+      const cloudId = resolveProjectCloudId(project);
+      if (cloudId) {
+        const summaries = await localFirstSync
+          .listCloudProjectsLocalFirst()
+          .catch(() => []);
+        const match = summaries.find((s) => s.id === cloudId);
+        if (match?.hasGameDesignerThread && match.previewKind === "game-designer") {
+          return { recommendedView: "planner" as const, hasEngineFiles: false };
+        }
+        return { recommendedView: "canvas" as const, hasEngineFiles: false };
+      }
+      return { recommendedView: "workbench" as const, hasEngineFiles: false };
+    },
+  );
 
   fastify.get<{ Params: { projectId: string } }>(
     "/projects/:projectId/files",
@@ -905,10 +1279,14 @@ export async function createMeowaDaemonApp(
     models,
     runtimes,
     mcpHub,
+    modules,
     godotPreviews,
     webPreviews,
     cloudAuth,
     cloudClient,
+    localFirstSync,
+    canvasV2Coordinator,
+    projectLifecycle,
     materializer,
     imageRouter,
     canvasService,
@@ -927,6 +1305,8 @@ export async function createMeowaDaemonApp(
     ptcRuntime,
     skillCurator,
     rolePipeline,
+    libraryStore,
+    libraryService,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
       const addr = fastify.server.address();
@@ -937,8 +1317,13 @@ export async function createMeowaDaemonApp(
     close: async () => {
       conversations.disposeAllWarmSessions();
       models.dispose();
+      localFirstSync.dispose();
       cloudAuth.dispose();
-      await Promise.allSettled([godotPreviews.dispose(), webPreviews.dispose()]);
+      await Promise.allSettled([
+        modules.dispose(),
+        godotPreviews.dispose(),
+        webPreviews.dispose(),
+      ]);
       await fastify.close();
       await ledger.close();
     },

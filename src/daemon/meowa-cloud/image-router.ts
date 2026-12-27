@@ -3,18 +3,25 @@
 // 原始候选先落盘 .meowa/raw/（快照忽略），采纳产物经 WorkspaceWriteCoordinator 原子写入工程目录
 
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { BaseImageSourceKind } from "../../shared/cloud-v2-contract.js";
 import { PROJECT_PATHS } from "../../shared/project-layout.js";
 import type { ModelCatalogService } from "../agent/model-service.js";
+import { readStoredAsync, writeStoredAsync } from "../infra/stored.js";
 import {
   computeSha256Hex,
   type WorkspaceWriteCoordinator,
 } from "../workspace/write-coordinator.js";
+import {
+  resolveAvailableAntigravityCli,
+  runAntigravityCliImageGeneration,
+} from "./antigravity-image.js";
 import type { AssetMaterializer } from "./asset-materializer.js";
 import type { MeowaCloudAuthManager } from "./pkce-auth.js";
+import { CloudHttpError } from "./v2-client.js";
 
 export interface DecodedImageMeta {
   readonly mimeType: "image/png" | "image/jpeg" | "image/webp";
@@ -105,6 +112,8 @@ export interface GenerateBaseImageRequest {
   readonly source?: BaseImageSourceKind;
   readonly targetRelativePath?: string;
   readonly size?: "1024x1024" | "1536x1024" | "1024x1536";
+  /** 可选幂等请求号：落盘原子回执至 .meowa/local/image-receipts.json，防重启或重试时重复扣费 */
+  readonly idempotencyKey?: string;
 }
 
 export interface GenerateBaseImageResult {
@@ -126,6 +135,17 @@ export class MultiSourceImageRouter {
   ) {}
 
   async generateBaseImage(req: GenerateBaseImageRequest): Promise<GenerateBaseImageResult> {
+    // 若调用方携带了幂等请求号，先核对本地原子回执缓存避免重启后重复扣费生图
+    if (req.idempotencyKey) {
+      const cachedReceipt = await this.#readReceipt(req.workspacePath, req.idempotencyKey);
+      if (
+        cachedReceipt &&
+        existsSync(path.join(req.workspacePath, cachedReceipt.relativePath))
+      ) {
+        return cachedReceipt;
+      }
+    }
+
     const chosen = await this.#selectSource(req.source ?? "auto");
 
     if (chosen === "meowa-cloud") {
@@ -135,25 +155,52 @@ export class MultiSourceImageRouter {
       const targetSubdir = req.targetRelativePath
         ? path.posix.dirname(req.targetRelativePath.replace(/\\/gu, "/"))
         : "assets/sprites";
-      const records = await this.materializer.runAndMaterializeV2Workflow({
-        projectId: req.projectId,
-        workspacePath: req.workspacePath,
-        workflow: "pixel-exact-generate",
-        payload: {
-          prompt: req.prompt,
-          width: 64,
-          height: 64,
-        },
-        targetSubdir,
-        baseFilename: baseName,
-      });
+      const [reqW, reqH] = (req.size ?? "1024x1024").split("x").map((n) => Number(n) || 1024);
+      const width = reqW ?? 1024;
+      const height = reqH ?? 1024;
+      const aspectRatio = width === height ? "1:1" : width > height ? "3:2" : "2:3";
+
+      let records;
+      try {
+        // 严格对齐线上 POST /api/v2/general-image/generate（extra="forbid"，通过 resolution + aspect_ratio 控制画幅，严禁传 width/height）
+        records = await this.materializer.runAndMaterializeV2Workflow({
+          projectId: req.projectId,
+          workspacePath: req.workspacePath,
+          workflow: "image-generate",
+          payload: {
+            prompt: req.prompt,
+            resolution: "1K",
+            aspect_ratio: aspectRatio,
+          },
+          targetSubdir,
+          baseFilename: baseName,
+        });
+      } catch (err) {
+        // 若测试或旧版节点未注册 /api/v2/general-image/generate 返回 404，安全回退至精确像素生成端点
+        if (err instanceof CloudHttpError && err.status === 404) {
+          records = await this.materializer.runAndMaterializeV2Workflow({
+            projectId: req.projectId,
+            workspacePath: req.workspacePath,
+            workflow: "pixel-exact-generate",
+            payload: {
+              prompt: req.prompt,
+              width: Math.min(256, Math.max(64, Math.round(width / 8))),
+              height: Math.min(256, Math.max(64, Math.round(height / 8))),
+            },
+            targetSubdir,
+            baseFilename: baseName,
+          });
+        } else {
+          throw err;
+        }
+      }
       const first = records[0];
       if (!first) {
         throw new Error("Meowa Cloud 未返回生成的图像文件");
       }
       const writtenBytes = await readFile(path.join(req.workspacePath, first.workspaceRelativePath));
       const meta = inspectImageHeaderPureJs(writtenBytes);
-      return {
+      const result: GenerateBaseImageResult = {
         sourceUsed: "meowa-cloud",
         relativePath: first.workspaceRelativePath,
         rawBackupPath: first.workspaceRelativePath,
@@ -162,6 +209,10 @@ export class MultiSourceImageRouter {
         height: meta.height,
         mimeType: meta.mimeType,
       };
+      if (req.idempotencyKey) {
+        await this.#writeReceipt(req.workspacePath, req.idempotencyKey, result);
+      }
+      return result;
     }
 
     let imageBytes: Buffer;
@@ -176,6 +227,13 @@ export class MultiSourceImageRouter {
         req.prompt,
         req.size ?? "1024x1024",
       );
+    } else if (chosen === "antigravity-cli") {
+      const aspectRatio =
+        req.size === "1536x1024" ? "3:2" : req.size === "1024x1536" ? "2:3" : "1:1";
+      imageBytes = await runAntigravityCliImageGeneration({
+        prompt: req.prompt,
+        aspectRatio,
+      });
     } else {
       const codexToken = await readCodexSubscriptionBearer();
       if (!codexToken) {
@@ -207,7 +265,7 @@ export class MultiSourceImageRouter {
       { relativePath: normalizedTarget, content: imageBytes },
     ]);
 
-    return {
+    const finalResult: GenerateBaseImageResult = {
       sourceUsed: chosen,
       relativePath: normalizedTarget,
       rawBackupPath: rawRel,
@@ -216,6 +274,65 @@ export class MultiSourceImageRouter {
       height: meta.height,
       mimeType: meta.mimeType,
     };
+    if (req.idempotencyKey) {
+      await this.#writeReceipt(req.workspacePath, req.idempotencyKey, finalResult);
+    }
+    return finalResult;
+  }
+
+  async #readReceipt(
+    workspacePath: string,
+    idempotencyKey: string,
+  ): Promise<GenerateBaseImageResult | null> {
+    const file = path.join(
+      workspacePath,
+      PROJECT_PATHS.localTransientDir,
+      "image-receipts.json",
+    );
+    const stored = await readStoredAsync<{
+      readonly version: 1;
+      readonly receipts: Readonly<Record<string, GenerateBaseImageResult>>;
+    }>(file, { version: 1, receipts: {} }, (val) =>
+      val.version === 1 && val.receipts && typeof val.receipts === "object"
+        ? {
+            version: 1,
+            receipts: val.receipts as Record<string, GenerateBaseImageResult>,
+          }
+        : undefined,
+    );
+    return stored.value.receipts[idempotencyKey] ?? null;
+  }
+
+  async #writeReceipt(
+    workspacePath: string,
+    idempotencyKey: string,
+    result: GenerateBaseImageResult,
+  ): Promise<void> {
+    const file = path.join(
+      workspacePath,
+      PROJECT_PATHS.localTransientDir,
+      "image-receipts.json",
+    );
+    const stored = await readStoredAsync<{
+      readonly version: 1;
+      readonly receipts: Readonly<Record<string, GenerateBaseImageResult>>;
+    }>(file, { version: 1, receipts: {} }, (val) =>
+      val.version === 1 && val.receipts && typeof val.receipts === "object"
+        ? {
+            version: 1,
+            receipts: val.receipts as Record<string, GenerateBaseImageResult>,
+          }
+        : undefined,
+    );
+    if (stored.unreadable) return;
+    // 最多保留最近 200 条回执防无限增长
+    const entries = Object.entries({ ...stored.value.receipts, [idempotencyKey]: result }).slice(
+      -200,
+    );
+    await writeStoredAsync(file, {
+      version: 1,
+      receipts: Object.fromEntries(entries),
+    });
   }
 
   async #selectSource(
@@ -226,8 +343,9 @@ export class MultiSourceImageRouter {
     if (await this.models.resolveImageGatewayCredential("google")) return "byok-gemini";
     if (await this.models.resolveImageGatewayCredential("openai")) return "byok-openai";
     if (await readCodexSubscriptionBearer()) return "codex-subscription";
+    if (await resolveAvailableAntigravityCli()) return "antigravity-cli";
     throw new Error(
-      "尚未配置可用的生图渠道：请先连接 Meowa 云账号、配置 Gemini / GPT Image2 API Key，或登录 Codex CLI。",
+      "尚未配置可用的生图渠道：请先连接 Meowa 云账号、配置 Gemini / GPT Image2 API Key，或登录 Codex / Antigravity CLI。",
     );
   }
 

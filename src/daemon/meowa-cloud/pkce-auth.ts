@@ -87,6 +87,7 @@ export class MeowaCloudAuthManager {
   #lastCheckedAt: string | undefined;
   #lastError: string | undefined;
   #pendingPkce: PendingPkceSession | null = null;
+  readonly #statusListeners = new Set<(status: MeowaCloudAccountStatus) => void>();
 
   constructor(
     private readonly dataDirectory: string,
@@ -97,6 +98,37 @@ export class MeowaCloudAuthManager {
     this.#cloudBaseUrl = (
       process.env[ENV_KEYS.cloudBaseUrl]?.trim() || DEFAULT_MEOWA_CLOUD_BASE_URL
     ).replace(/\/+$/u, "");
+  }
+
+  /** 注册账号连接状态变更回调（供 Daemon 通过 SSE 实时广播并刷新本地云索引缓存） */
+  onStatusChanged(listener: (status: MeowaCloudAccountStatus) => void): () => void {
+    this.#statusListeners.add(listener);
+    return () => {
+      this.#statusListeners.delete(listener);
+    };
+  }
+
+  #emitStatusSnapshot(): void {
+    const snap: MeowaCloudAccountStatus = {
+      connected: Boolean(this.#accessToken),
+      authMode: this.#authMode,
+      cloudBaseUrl: this.#cloudBaseUrl,
+      ...(this.#userId !== undefined ? { userId: this.#userId } : {}),
+      ...(this.#email ? { email: this.#email } : {}),
+      ...(this.#keyPrefix ? { keyPrefix: this.#keyPrefix } : {}),
+      ...(this.#cachedCredits !== undefined ? { credits: this.#cachedCredits } : {}),
+      ...(this.#scopes ? { scopes: this.#scopes } : {}),
+      ...(this.#pendingPkce ? { pendingPkceAuthorizeUrl: this.#pendingPkce.authorizeUrl } : {}),
+      ...(this.#lastCheckedAt ? { lastCheckedAt: this.#lastCheckedAt } : {}),
+      ...(this.#lastError ? { lastError: this.#lastError } : {}),
+    };
+    for (const fn of this.#statusListeners) {
+      try {
+        fn(snap);
+      } catch {
+        // 忽略单个监听器异常，防止阻断认证主流程
+      }
+    }
   }
 
   async load(): Promise<void> {
@@ -155,6 +187,49 @@ export class MeowaCloudAuthManager {
     return this.#accessToken;
   }
 
+  /** 返回当前已连接账号的稳定身份标识（用于与 ProjectCloudBinding.accountId 比对，防切号误判 404 为已删除） */
+  getAccountIdentityKey(): string | undefined {
+    if (!this.#accessToken) return undefined;
+    if (this.#userId !== undefined) return `uid:${String(this.#userId)}`;
+    if (this.#email?.trim()) return `email:${this.#email.trim().toLowerCase()}`;
+    if (this.#keyPrefix?.trim()) return `key:${this.#keyPrefix.trim()}`;
+    return undefined;
+  }
+
+  /**
+   * 判断当前已登录账号是否与 ProjectCloudBinding.accountId 匹配：
+   * 同时兼容 `uid:<id>`、纯数字 `<id>` 与早期尚未拿到 userId 时写入的 `email:<email>`。
+   */
+  matchesAccountIdentity(expectedAccountId: string | undefined): boolean {
+    if (!this.#accessToken) return false;
+    const expected = expectedAccountId?.trim();
+    if (!expected) return false;
+    if (this.#userId !== undefined) {
+      if (expected === `uid:${String(this.#userId)}` || expected === String(this.#userId)) {
+        return true;
+      }
+    }
+    if (this.#email?.trim()) {
+      const lower = this.#email.trim().toLowerCase();
+      if (expected === `email:${lower}` || expected.toLowerCase() === lower) {
+        return true;
+      }
+    }
+    if (this.#keyPrefix?.trim() && expected === `key:${this.#keyPrefix.trim()}`) {
+      return true;
+    }
+    return false;
+  }
+
+  /** 检查当前凭证是否持有指定桌面 Scope（手动绑定的完整 API Key 若未下发受限 scopes 列表则默认放行） */
+  hasScope(scope: DesktopTokenScope): boolean {
+    if (!this.#accessToken) return false;
+    if (this.#scopes && this.#scopes.length > 0) {
+      return this.#scopes.includes(scope);
+    }
+    return this.#authMode === "api-key";
+  }
+
   async setCloudBaseUrl(nextBaseUrl: string): Promise<MeowaCloudAccountStatus> {
     const parsed = new URL(nextBaseUrl.trim());
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
@@ -171,6 +246,7 @@ export class MeowaCloudAuthManager {
     readonly redirectUri: string;
   }> {
     this.#closePendingPkce();
+    this.#lastError = undefined;
 
     const codeVerifier = toBase64Url(randomBytes(32));
     const codeChallenge = computePkceS256Challenge(codeVerifier);
@@ -299,6 +375,7 @@ export class MeowaCloudAuthManager {
     this.#lastError = undefined;
     await this.#persist();
     await this.refreshCredits().catch(() => undefined);
+    this.#emitStatusSnapshot();
   }
 
   /** 手动绑定用户从网页端复制的受限 API Key（如 ma_live_...），并立即向 /api/v2/account/credits 发起连通核验 */
@@ -327,47 +404,133 @@ export class MeowaCloudAuthManager {
 
     await this.refreshCredits();
     await this.#persist();
+    this.#emitStatusSnapshot();
     return this.getStatus(false);
   }
 
-  /** 查询 /api/v2/account/credits 实时刷新积分余额与账号信息 */
+  /** 查询 /api/v2/account/credits 实时刷新积分余额与账号信息；若服务端返回 401 立即清除失效登录态 */
   async refreshCredits(): Promise<number | undefined> {
     if (!this.#accessToken) return undefined;
     const res = await fetch(`${this.#cloudBaseUrl}${MEOWA_V2_ENDPOINTS.accountCredits}`, {
       method: "GET",
       headers: {
         Authorization: `Bearer ${this.#accessToken}`,
-        "X-API-Key": this.#accessToken,
       },
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
       this.#lastError = `Credits check failed (${res.status}): ${detail.slice(0, 200)}`;
+      if (res.status === 401) {
+        // 凭证已被吊销或过期：立即清理本地安全保险箱与在线状态，绝不继续假装已连接
+        this.#accessToken = null;
+        this.#authMode = null;
+        this.#cachedCredits = undefined;
+        await this.#vault.deleteSecret(CLOUD_ACCESS_TOKEN_VAULT_KEY).catch(() => undefined);
+        await rm(this.#storePath, { force: true }).catch(() => undefined);
+        this.#emitStatusSnapshot();
+      }
       throw new Error(this.#lastError);
     }
     const body = (await res.json()) as {
+      total_credits?: number;
       credits?: number;
+      trial_credits?: number;
       balance?: number;
-      data?: { credits?: number; balance?: number; email?: string; user_id?: number };
+      data?: {
+        total_credits?: number;
+        credits?: number;
+        trial_credits?: number;
+        balance?: number;
+        email?: string;
+        user_id?: number;
+      };
       email?: string;
       user_id?: number;
     };
+    // 优先读取线上真实可用总余额 total_credits（= credits + trial_credits），防止新注册试用积分用户误显为 0
+    const rawTotal = body.total_credits ?? body.data?.total_credits;
+    const rawBase = body.credits ?? body.balance ?? body.data?.credits ?? body.data?.balance;
+    const rawTrial = body.trial_credits ?? body.data?.trial_credits;
     const credits =
-      body.credits ?? body.balance ?? body.data?.credits ?? body.data?.balance ?? 0;
-    this.#cachedCredits = typeof credits === "number" ? credits : 0;
+      typeof rawTotal === "number"
+        ? rawTotal
+        : typeof rawBase === "number"
+          ? rawBase + (typeof rawTrial === "number" ? rawTrial : 0)
+          : 0;
+    this.#cachedCredits = credits;
     if (body.email ?? body.data?.email) {
       this.#email = body.email ?? body.data?.email;
     }
     if (body.user_id ?? body.data?.user_id) {
       this.#userId = body.user_id ?? body.data?.user_id;
     }
+    // 若积分接口未附带 user_id 或 email，通过桌面凭证已放行的 /api/v2/account/me 补齐权威账号身份
+    if (this.#accessToken && (this.#userId === undefined || !this.#email)) {
+      await this.#refreshAccountIdentity().catch(() => undefined);
+    }
     this.#lastCheckedAt = new Date().toISOString();
     this.#lastError = undefined;
+    await this.#persist().catch(() => undefined);
     return this.#cachedCredits;
+  }
+
+  /** 调用 GET /api/v2/account/me 读取账号权威 user_id 与 email（兼容扁平与 data 嵌套响应结构） */
+  async #refreshAccountIdentity(): Promise<void> {
+    if (!this.#accessToken) return;
+    const res = await fetch(`${this.#cloudBaseUrl}${MEOWA_V2_ENDPOINTS.accountMe}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${this.#accessToken}`,
+      },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.status === 401) {
+      this.#accessToken = null;
+      this.#authMode = null;
+      this.#cachedCredits = undefined;
+      await this.#vault.deleteSecret(CLOUD_ACCESS_TOKEN_VAULT_KEY).catch(() => undefined);
+      await rm(this.#storePath, { force: true }).catch(() => undefined);
+      this.#emitStatusSnapshot();
+      return;
+    }
+    if (!res.ok) return;
+    const body = (await res.json().catch(() => ({}))) as {
+      id?: number;
+      user_id?: number;
+      userId?: number;
+      email?: string;
+      data?: {
+        id?: number;
+        user_id?: number;
+        userId?: number;
+        email?: string;
+      };
+    };
+    const resolvedId =
+      body.user_id ?? body.userId ?? body.id ?? body.data?.user_id ?? body.data?.userId ?? body.data?.id;
+    const resolvedEmail = body.email ?? body.data?.email;
+    if (typeof resolvedId === "number" && Number.isFinite(resolvedId)) {
+      this.#userId = resolvedId;
+    }
+    if (typeof resolvedEmail === "string" && resolvedEmail.trim()) {
+      this.#email = resolvedEmail.trim();
+    }
   }
 
   async disconnect(): Promise<MeowaCloudAccountStatus> {
     this.#closePendingPkce();
+    const tokenToRevoke = this.#accessToken;
+    const revokeBaseUrl = this.#cloudBaseUrl;
+    if (tokenToRevoke && this.#authMode === "pkce") {
+      // 退出登录时尽力通知云端吊销本机桌面凭证（仅发送标准 Bearer 头，短超时不影响本地清理）
+      await fetch(`${revokeBaseUrl}${MEOWA_V2_ENDPOINTS.desktopRevoke}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokenToRevoke}`,
+        },
+        signal: AbortSignal.timeout(3_000),
+      }).catch(() => undefined);
+    }
     this.#accessToken = null;
     this.#authMode = null;
     this.#userId = undefined;
@@ -378,6 +541,7 @@ export class MeowaCloudAuthManager {
     this.#lastError = undefined;
     await this.#vault.deleteSecret(CLOUD_ACCESS_TOKEN_VAULT_KEY).catch(() => undefined);
     await rm(this.#storePath, { force: true }).catch(() => undefined);
+    this.#emitStatusSnapshot();
     return this.getStatus(false);
   }
 

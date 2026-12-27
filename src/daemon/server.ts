@@ -37,8 +37,10 @@ process.on("message", (msg: unknown) => {
 });
 
 try {
-  // 第一时间提取并从环境变量抹除主访问令牌
+  // 第一时间提取并从环境变量抹除主访问令牌与删除票据密钥（严防泄漏给任何第三方 CLI 子进程）
   const accessToken = await consumeStartupAccessToken(process.env, process.stdin, development);
+  const electronDeleteTicketSecret = process.env[ENV_KEYS.deleteTicketSecret]?.trim() || undefined;
+  delete process.env[ENV_KEYS.deleteTicketSecret];
   const host = process.env[ENV_KEYS.daemonHost] ?? DEFAULT_DAEMON_HOST;
   const port = Number(process.env[ENV_KEYS.daemonPort] ?? DEFAULT_DAEMON_PORT);
   const dataDirectory = process.env[ENV_KEYS.dataDir] ?? path.join(repoRoot, ".data");
@@ -74,6 +76,7 @@ try {
     allowedOrigins,
     logger: development,
     networkSettings,
+    ...(electronDeleteTicketSecret ? { electronDeleteTicketSecret } : {}),
   });
 
   const boundAddress = await daemonApp.listen({ host, port });
