@@ -24,22 +24,40 @@ afterEach(async () => {
 /** 启动模拟 meowart-server /api/v2/game-designer/* 协议的本地云端 */
 async function startMockCloud() {
   const runBodies: Record<string, unknown>[] = [];
+  const createdProjects: Record<string, unknown>[] = [];
   const authHeaders: string[] = [];
   let docRevision = 1;
   let docContent = "# 概念\n\n猫咪钓鱼";
   let jobStatus = "running";
+  let rejectWith429 = false;
   const cloud = Fastify();
   servers.push(cloud);
 
   cloud.addHook("onRequest", async (req) => {
     authHeaders.push(String(req.headers.authorization ?? ""));
   });
+  // 立项首次提交前桌面端先调用 POST /api/projects 为本地工程建独立云项目，防止多工程落入共享隐藏项目串线程
+  cloud.post("/api/projects", async (req, reply) => {
+    createdProjects.push(req.body as Record<string, unknown>);
+    return reply.code(201).send({
+      id: "cloud_proj",
+      title: String((req.body as { title?: string })?.title ?? "Untitled"),
+      canvasRevision: 0,
+    });
+  });
   cloud.post("/api/v2/game-designer/runs", async (req, reply) => {
+    if (rejectWith429) {
+      return reply.code(429).send({
+        error_code: "game_designer_run_already_active",
+        detail: { activeProjectId: "other_proj", activeJobId: "job_active_other" },
+        error_id: "err_429_active",
+      });
+    }
     runBodies.push(req.body as Record<string, unknown>);
     jobStatus = "running";
     return reply.code(202).send({
       job_id: `job_${runBodies.length}`,
-      project_id: "cloud_proj",
+      project_id: String((req.body as { project_id?: string })?.project_id ?? "cloud_proj"),
       thread_id: "thread_1",
       status: "queued",
     });
@@ -104,10 +122,14 @@ async function startMockCloud() {
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     runBodies,
+    createdProjects,
     authHeaders,
     bumpDoc(content: string) {
       docRevision += 1;
       docContent = content;
+    },
+    setReject429(flag: boolean) {
+      rejectWith429 = flag;
     },
   };
 }
@@ -145,13 +167,14 @@ describe("策划 Agent 云端代理服务", () => {
       language: "zh",
     });
     expect(afterSubmit.running).toBe(true);
+    expect(mock.createdProjects.length).toBe(1);
     expect(mock.runBodies[0]).toMatchObject({
       kind: "user_message",
       prompt: "做一个猫咪钓鱼游戏",
       language: "zh",
+      project_id: "cloud_proj",
       agent_settings: { agent_profile: "game_designer", auto_execute_tools: true },
     });
-    expect(mock.runBodies[0]).not.toHaveProperty("project_id");
     expect(mock.authHeaders.every((h) => h === "Bearer ma_live_test")).toBe(true);
 
     const afterPoll = await service.poll(project);
@@ -200,6 +223,17 @@ describe("策划 Agent 云端代理服务", () => {
     const state = await service.syncDocs(project);
     expect(state.syncConflicts).toEqual(["design/kickoff/00_concept/design.md"]);
     expect(await readFile(target, "utf8")).toBe("我自己改过的内容");
+  });
+
+  it("云端返回 429 game_designer_run_already_active（dict detail）时准确抛出 alreadyRunning 业务错误", async () => {
+    const { mock, service, project } = await setup();
+    mock.setReject429(true);
+    await expect(
+      service.submit(project, { kind: "user_message", prompt: "idea", language: "zh" }),
+    ).rejects.toMatchObject({
+      code: "GAME_DESIGNER_ALREADY_RUNNING",
+      httpStatus: 429,
+    });
   });
 
   it("云端文档路径映射拒绝穿越、绝对路径与非 Markdown", () => {

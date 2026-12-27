@@ -89,23 +89,41 @@ describe("M3: RFC 8252 PKCE 授权与真实 /api/v2/* 异步资产物化全链�
     });
 
     cloud.get("/api/v2/account/credits", async (req, reply) => {
+      // 仅发送标准 Authorization: Bearer，不再发送冗余 X-API-Key
       expect(req.headers.authorization).toBe("Bearer ma_live_desktop_scoped_token_999");
-      return reply.send({ credits: 1280, email: "creator@meowa.ai", user_id: 42 });
+      expect(req.headers["x-api-key"]).toBeUndefined();
+      // 验证优先读取 total_credits（含试用积分），确保新用户试用积分不误显为 0
+      return reply.send({
+        credits: 0,
+        trial_credits: 1280,
+        total_credits: 1280,
+        email: "creator@meowa.ai",
+        user_id: 42,
+      });
     });
 
-    cloud.post("/api/v2/assets/upload", async (_req, reply) => {
+    // 对齐线上既有 POST /api/v2/assets（非画布本地输入文件落 ProjectFileAsset 返回 pfile_*）
+    cloud.post("/api/v2/assets", async (_req, reply) => {
       uploadCallCount += 1;
-      return reply.send({ asset_id: "ast_input_hero_01" });
+      return reply.send({
+        asset_id: "pfile_input_hero_01",
+        mime_type: "image/png",
+      });
     });
 
     cloud.post<{
-      Body: { input_asset_id?: string; poisonTest?: boolean };
+      Body: Record<string, unknown>;
     }>("/api/v2/pixel/pixelate", async (req, reply) => {
       expect(req.headers["idempotency-key"]).toBeTruthy();
+      expect(req.headers["x-api-key"]).toBeUndefined();
       if (req.body.poisonTest) {
         return reply.code(202).send({ job_id: "job_poison_json", status: "queued" });
       }
-      expect(req.body.input_asset_id).toBe("ast_input_hero_01");
+      // 严格校验 extra="forbid" 契约：仅传 source_asset_id，绝不携带历史多别名字段
+      expect(req.body.source_asset_id).toBe("pfile_input_hero_01");
+      expect(req.body).not.toHaveProperty("input_asset_id");
+      expect(req.body).not.toHaveProperty("asset_id");
+      expect(req.body).not.toHaveProperty("image_asset_id");
       return reply.code(202).send({ job_id: "job_pixel_001", status: "queued" });
     });
 
@@ -113,7 +131,7 @@ describe("M3: RFC 8252 PKCE 授权与真实 /api/v2/* 异步资产物化全链�
       if (req.params.jobId === "job_poison_json") {
         return reply.send({
           job_id: "job_poison_json",
-          status: "succeeded",
+          status: "success",
           outputs: [
             {
               output_key: "primary",
@@ -121,18 +139,23 @@ describe("M3: RFC 8252 PKCE 授权与真实 /api/v2/* 异步资产物化全链�
               media_type: "image",
               mime_type: "image/png",
               asset_id: "ast_poison_01",
-              download_path: "/signed-dl/poison",
+              url: "/signed-dl/poison",
             },
           ],
         });
       }
       pollCount += 1;
       if (pollCount < 2) {
-        return reply.send({ job_id: "job_pixel_001", status: "running", progress_percent: 50 });
+        return reply.send({
+          job_id: "job_pixel_001",
+          status: "running",
+          progress: { label: "Pixelating", percent: 50 },
+        });
       }
       return reply.send({
         job_id: "job_pixel_001",
-        status: "succeeded",
+        status: "success",
+        progress: { label: "Done", percent: 100 },
         outputs: [
           {
             output_key: "primary",
@@ -141,17 +164,22 @@ describe("M3: RFC 8252 PKCE 授权与真实 /api/v2/* 异步资产物化全链�
             mime_type: "image/png",
             rendering_mode: "pixelated",
             asset_id: "ast_output_pixel_01",
-            download_path: "/signed-dl/ast_output_pixel_01",
+            url: "/api/project-assets/ast_output_pixel_01/download",
           },
         ],
       });
     });
 
-    cloud.post<{ Body: { asset_id?: string } }>("/api/v2/media/access", async (req, reply) => {
-      if (req.body.asset_id === "ast_poison_01") {
-        return reply.send({ signed_url: `${cloudOrigin}/signed-dl/poison` });
+    cloud.post<{ Body: { asset_id?: string; url?: string } }>("/api/v2/media/access", async (req, reply) => {
+      if (req.body.asset_id === "ast_poison_01" || req.body.url?.includes("poison")) {
+        return reply.send({ delivery: "oss", url: `${cloudOrigin}/signed-dl/poison` });
       }
-      return reply.send({ signed_url: `${cloudOrigin}/signed-dl/ast_output_pixel_01?sig=ok` });
+      expect(req.body.url).toBe("/api/project-assets/ast_output_pixel_01/download");
+      return reply.send({
+        delivery: "oss",
+        url: `${cloudOrigin}/signed-dl/ast_output_pixel_01?sig=ok`,
+        expires_at: Math.floor(Date.now() / 1000) + 300,
+      });
     });
 
     cloud.get("/signed-dl/ast_output_pixel_01", async (_req, reply) =>
