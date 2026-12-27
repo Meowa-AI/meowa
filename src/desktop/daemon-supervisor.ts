@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { signalProcessTree } from "../daemon/process-lifecycle.js";
+import { signElectronDeleteTicket } from "../daemon/workspace/project-lifecycle-service.js";
 import type {
   DaemonOffscreenPlaytestIpcRequest,
   DaemonOffscreenPlaytestIpcResponse,
@@ -21,6 +22,7 @@ import type {
   DaemonVaultIpcResponse,
 } from "../shared/credential-vault.js";
 import type { EffectiveNetworkProxy } from "../shared/network-settings.js";
+import type { DesktopRollingLogger } from "./desktop-logger.js";
 
 export interface SupervisedDaemonState {
   readonly status: "starting" | "ready" | "stopped" | "crashed";
@@ -34,6 +36,7 @@ export class DaemonSupervisor {
   #child?: ChildProcess;
   #generation = 0;
   #stopping = false;
+  #deleteTicketSecret = "";
   #state: SupervisedDaemonState = {
     status: "stopped",
     generation: 0,
@@ -59,8 +62,31 @@ export class DaemonSupervisor {
       readonly resolveSystemProxy?: () => Promise<string>;
       /** 守护进程热更新网络代理后同步通知桌面主进程更新窗口 Session */
       readonly onNetworkProxyApplied?: (proxy: EffectiveNetworkProxy) => Promise<void> | void;
+      /** 本地滚动日志记录器（将 Daemon stdout/stderr 脱敏写入磁盘，避免 Windows GUI 子系统丢失日志） */
+      readonly logger?: DesktopRollingLogger;
+      /** 是否将守护进程输出同步镜像到父进程控制台（默认仅非打包开发态开启） */
+      readonly mirrorConsole?: boolean;
+      /** 将受管工作区目录移入操作系统回收站的宿主回调（经 Electron shell.trashItem 执行） */
+      readonly trashDirectory?: (realDirPath: string) => Promise<void>;
     },
   ) {}
+
+  /** 由主进程在用户点击原生确认对话框后签发绑定单个项目的 60 秒一次性删除票据 */
+  mintProjectDeleteTicket(params: {
+    readonly projectId: string;
+    readonly deleteCloud: boolean;
+    readonly moveLocalToTrash: boolean;
+  }): string {
+    if (!this.#deleteTicketSecret) {
+      throw new Error("守护进程删除票据密钥尚未初始化");
+    }
+    return signElectronDeleteTicket({
+      secret: this.#deleteTicketSecret,
+      projectId: params.projectId,
+      deleteCloud: params.deleteCloud,
+      moveLocalToTrash: params.moveLocalToTrash,
+    });
+  }
 
   getState(): SupervisedDaemonState {
     return this.#state;
@@ -79,6 +105,8 @@ export class DaemonSupervisor {
     this.#stopping = false;
     const generation = ++this.#generation;
     const token = randomBytes(32).toString("hex");
+    const deleteTicketSecret = randomBytes(32).toString("hex");
+    this.#deleteTicketSecret = deleteTicketSecret;
 
     this.#updateState({
       status: "starting",
@@ -108,6 +136,8 @@ export class DaemonSupervisor {
       ...(this.options.vault ? { MEOWA_VAULT_IPC: "1" } : {}),
       ...(this.options.offscreenPlaytestRunner ? { MEOWA_OFFSCREEN_WEB_IPC: "1" } : {}),
       ...(this.options.resolveSystemProxy ? { [ENV_KEYS.systemProxyIpc]: "1" } : {}),
+      ...(this.options.trashDirectory ? { MEOWA_TRASH_IPC: "1" } : {}),
+      [ENV_KEYS.deleteTicketSecret]: deleteTicketSecret,
       [ENV_KEYS.daemonHost]: DEFAULT_DAEMON_HOST,
       [ENV_KEYS.daemonPort]: "0",
       [ENV_KEYS.daemonTokenStdin]: "1",
@@ -118,10 +148,23 @@ export class DaemonSupervisor {
 
     const child = spawn(process.execPath, [this.options.daemonEntryJs], {
       env,
-      stdio: ["pipe", "inherit", "inherit", "ipc"],
+      stdio: ["pipe", "pipe", "pipe", "ipc"],
       windowsHide: true,
     });
     this.#child = child;
+
+    // 将守护进程 stdout/stderr 脱敏落盘至本地滚动日志，开发态同步透传控制台
+    const mirrorConsole = this.options.mirrorConsole !== false;
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      this.options.logger?.writeRawChunk("INFO", chunk);
+      if (mirrorConsole) process.stdout.write(chunk);
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      this.options.logger?.writeRawChunk("ERROR", chunk);
+      if (mirrorConsole) process.stderr.write(chunk);
+    });
 
     // 通过一次性标准输入写入随机主访问令牌并立即关闭输入流
     child.stdin?.write(token, "utf8");
@@ -163,6 +206,15 @@ export class DaemonSupervisor {
       if (rec.channel === "meowa:network-proxy:apply" && rec.proxy && typeof rec.proxy === "object") {
         const notice = msg as DaemonNetworkProxyApplyIpcNotice;
         void Promise.resolve(this.options.onNetworkProxyApplied?.(notice.proxy)).catch(() => undefined);
+        return;
+      }
+
+      if (
+        rec.channel === "meowa:trash-dir" &&
+        typeof rec.requestId === "string" &&
+        typeof rec.targetPath === "string"
+      ) {
+        void this.#handleTrashDirectoryRequest(child, rec.requestId, rec.targetPath);
       }
     });
 
@@ -350,6 +402,33 @@ export class DaemonSupervisor {
       reply({ result });
     } catch {
       reply({ error: "无法探测操作系统代理配置，请检查系统网络设置" });
+    }
+  }
+
+  /** 处理来自本地守护进程的受管工作区移入操作系统回收站请求 */
+  async #handleTrashDirectoryRequest(
+    child: ChildProcess,
+    requestId: string,
+    targetPath: string,
+  ): Promise<void> {
+    const reply = (payload: { readonly ok: boolean; readonly error?: string }) => {
+      if (child.connected && child.send) {
+        child.send({
+          channel: "meowa:trash-dir-reply",
+          requestId,
+          ...payload,
+        });
+      }
+    };
+    if (!this.options.trashDirectory) {
+      reply({ ok: false, error: "桌面主进程未挂载回收站通道" });
+      return;
+    }
+    try {
+      await this.options.trashDirectory(targetPath);
+      reply({ ok: true });
+    } catch (err) {
+      reply({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 

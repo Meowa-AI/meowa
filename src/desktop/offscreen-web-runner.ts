@@ -15,6 +15,21 @@ export async function runElectronOffscreenWebPlaytest(params: {
   readonly width?: number;
   readonly height?: number;
 }): Promise<BridgePlaytestReply> {
+  // 安全校验：离屏试玩器仅允许访问本机回环预览代理地址，拒绝任意公网或 file:// URL
+  let parsedProxy: URL;
+  try {
+    parsedProxy = new URL(params.proxyUrl);
+  } catch {
+    throw new Error("安全阻断：离屏试玩目标地址格式无效");
+  }
+  if (
+    parsedProxy.protocol !== "http:" ||
+    (parsedProxy.hostname !== "127.0.0.1" && parsedProxy.hostname !== "[::1]")
+  ) {
+    throw new Error("安全阻断：离屏试玩仅允许加载本机回环预览代理地址");
+  }
+  const allowedOrigin = parsedProxy.origin;
+
   const width = params.width ?? 1280;
   const height = params.height ?? 720;
   const partition = `nopersist:meowa-verify-${randomUUID()}`;
@@ -35,8 +50,20 @@ export async function runElectronOffscreenWebPlaytest(params: {
   try {
     win.webContents.setBackgroundThrottling(false);
     win.webContents.setAudioMuted(true);
+    // 禁止离屏沙箱页面弹窗、越域跳转或申请设备权限
+    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    win.webContents.on("will-navigate", (event, targetUrl) => {
+      try {
+        if (new URL(targetUrl).origin !== allowedOrigin) {
+          event.preventDefault();
+        }
+      } catch {
+        event.preventDefault();
+      }
+    });
+    win.webContents.session.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
 
-    await win.loadURL(params.proxyUrl);
+    await win.loadURL(parsedProxy.toString());
 
     let executed = 0;
     let evaluationResult: unknown;

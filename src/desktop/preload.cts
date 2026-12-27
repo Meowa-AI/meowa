@@ -7,6 +7,7 @@ import {
 } from "../shared/brand.js";
 import type { DesktopGodotWindowBridge, GodotNativeWindowLayout } from "../shared/godot.js";
 import type { SupervisedDaemonState } from "./daemon-supervisor.js";
+import type { DesktopUpdateNotice } from "./update-checker.js";
 
 export interface MeowaDesktopBridge {
   readonly platform: NodeJS.Platform;
@@ -18,6 +19,7 @@ export interface MeowaDesktopBridge {
   getRuntimeState(): Promise<SupervisedDaemonState>;
   restartRuntime(): Promise<SupervisedDaemonState>;
   onRuntimeStateChanged(listener: (state: SupervisedDaemonState) => void): () => void;
+  onUpdateAvailable(listener: (notice: DesktopUpdateNotice) => void): () => void;
   pickDirectory(): Promise<string | null>;
   pickExecutable(): Promise<string | null>;
   openExternalPath(targetPath: string): Promise<void>;
@@ -28,6 +30,18 @@ export interface MeowaDesktopBridge {
     readonly cloudBaseUrl: string;
     readonly locale?: string;
   }): Promise<{ readonly apiKey: string; readonly email?: string } | null>;
+  /** 弹出系统原生项目删除确认框并签发绑定项目与选项的短效一次性授权票据 */
+  confirmProjectDeletion(options: {
+    readonly projectId: string;
+    readonly projectName: string;
+    readonly deleteCloud: boolean;
+    readonly moveLocalToTrash: boolean;
+    readonly title?: string;
+    readonly message?: string;
+    readonly detail?: string;
+    readonly confirmLabel?: string;
+    readonly cancelLabel?: string;
+  }): Promise<{ readonly confirmed: boolean; readonly electronTicket?: string }>;
   /** 自绘标签栏窗口控制 */
   readonly windowControls: {
     perform(action: DesktopWindowAction): Promise<void>;
@@ -51,6 +65,21 @@ if (process.isMainFrame) {
   if (!initialRuntime?.url || !initialRuntime?.token) {
     throw new Error("无法从桌面主进程获取受保护的本地守护进程连接信息");
   }
+
+  // 维护最新有效的守护进程连接信息，Daemon 崩溃重启分配新端口/新令牌时自动同步更新
+  const liveRuntime = {
+    daemonUrl: initialRuntime.url,
+    token: initialRuntime.token,
+  };
+  ipcRenderer.on(
+    DESKTOP_IPC_CHANNELS.runtimeStateChanged,
+    (_evt: Electron.IpcRendererEvent, state: SupervisedDaemonState) => {
+      if (state?.status === "ready" && state.url && state.token) {
+        liveRuntime.daemonUrl = state.url;
+        liveRuntime.token = state.token;
+      }
+    },
+  );
 
   const godotWindow: DesktopGodotWindowBridge = Object.freeze({
     supported: Boolean(initialRuntime.godotHwndSupported),
@@ -85,20 +114,40 @@ if (process.isMainFrame) {
   const bridge: MeowaDesktopBridge = Object.freeze({
     platform: process.platform,
     runtime: Object.freeze({
-      daemonUrl: initialRuntime.url,
-      token: initialRuntime.token,
+      get daemonUrl() {
+        return liveRuntime.daemonUrl;
+      },
+      get token() {
+        return liveRuntime.token;
+      },
     }),
     godotWindow,
     getRuntimeState: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.getRuntimeState) as Promise<SupervisedDaemonState>,
-    restartRuntime: () =>
-      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.restartRuntime) as Promise<SupervisedDaemonState>,
+    restartRuntime: async () => {
+      const next = (await ipcRenderer.invoke(
+        DESKTOP_IPC_CHANNELS.restartRuntime,
+      )) as SupervisedDaemonState;
+      if (next?.status === "ready" && next.url && next.token) {
+        liveRuntime.daemonUrl = next.url;
+        liveRuntime.token = next.token;
+      }
+      return next;
+    },
     onRuntimeStateChanged: (listener: (state: SupervisedDaemonState) => void) => {
       const handler = (_evt: Electron.IpcRendererEvent, state: SupervisedDaemonState) =>
         listener(state);
       ipcRenderer.on(DESKTOP_IPC_CHANNELS.runtimeStateChanged, handler);
       return () => {
         ipcRenderer.removeListener(DESKTOP_IPC_CHANNELS.runtimeStateChanged, handler);
+      };
+    },
+    onUpdateAvailable: (listener: (notice: DesktopUpdateNotice) => void) => {
+      const handler = (_evt: Electron.IpcRendererEvent, notice: DesktopUpdateNotice) =>
+        listener(notice);
+      ipcRenderer.on(DESKTOP_IPC_CHANNELS.updateAvailable, handler);
+      return () => {
+        ipcRenderer.removeListener(DESKTOP_IPC_CHANNELS.updateAvailable, handler);
       };
     },
     pickDirectory: () =>
@@ -116,6 +165,13 @@ if (process.isMainFrame) {
         readonly apiKey: string;
         readonly email?: string;
       } | null>,
+    confirmProjectDeletion: (
+      options: Parameters<MeowaDesktopBridge["confirmProjectDeletion"]>[0],
+    ) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.confirmProjectDeletion, options) as Promise<{
+        readonly confirmed: boolean;
+        readonly electronTicket?: string;
+      }>,
     windowControls: Object.freeze({
       perform: (action: DesktopWindowAction) =>
         ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.windowControl, action) as Promise<void>,

@@ -1,12 +1,15 @@
-// Electron 主进程入口：管理主窗口生命周期、顶层 Frame 权限校验、加密凭证库、Godot 原生 HWND 宿主与本地守护进程监督
+// Electron 主进程入口：管理主窗口生命周期、meowa-app 安全协议托管、顶层 Frame 权限校验、加密凭证库、Godot 原生 HWND 宿主与本地守护进程监督
+import { existsSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
   Menu,
+  net,
+  protocol,
   screen,
   session,
   shell,
@@ -28,24 +31,100 @@ import {
   type EffectiveNetworkProxy,
 } from "../shared/network-settings.js";
 import { DaemonSupervisor } from "./daemon-supervisor.js";
+import { DesktopRollingLogger } from "./desktop-logger.js";
 import { GodotNativeWindowHost } from "./godot-window-host.js";
 import { runMeowaAccountSignIn, type MeowaAccountSignInResult } from "./meowa-account-sign-in.js";
-import { handleStudioWindowOpen } from "./meowa-game-sign-in.js";
+import { handleStudioWindowOpen, resolveStudioUrlOrigin } from "./meowa-game-sign-in.js";
 import { electronProxyConfig, prepareDesktopNetwork, proxyCredentials } from "./network.js";
 import { runElectronOffscreenWebPlaytest } from "./offscreen-web-runner.js";
 import { DesktopSafeCredentialVault } from "./safe-credentials.js";
+import { checkForDesktopUpdate } from "./update-checker.js";
 
 const desktopDir = path.dirname(fileURLToPath(import.meta.url));
 const repoOrAppRoot = path.resolve(desktopDir, "../..");
+const builtRendererDir = path.join(repoOrAppRoot, "dist", "renderer");
 const useBuiltRenderer = app.isPackaged || process.argv.includes("--built-renderer");
 const devRendererOrigin = `http://127.0.0.1:${DEFAULT_RENDERER_PORT}`;
+/** 打包态前端专用受控安全协议源（彻底取代 file://，避免放行 Origin: null 绕过本地 Daemon CORS/Origin 校验） */
+const STUDIO_APP_SCHEME = "meowa-app";
+const STUDIO_APP_ORIGIN = `${STUDIO_APP_SCHEME}://studio`;
+const studioOrigin = useBuiltRenderer ? STUDIO_APP_ORIGIN : devRendererOrigin;
+const allowDevToolsInCurrentBuild = !app.isPackaged || process.env.MEOWA_ALLOW_DEVTOOLS === "1";
+
+// 必须在 app.whenReady() 前将自定义协议注册为标准安全特权源，支持 fetch/ESModule/localStorage
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: STUDIO_APP_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
+
+/** 解析桌面窗口图标路径（兼容打包态 extraResources 与本地开发态） */
+function resolveWindowIconPath(): string | undefined {
+  const electronRes = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const iconNames = process.platform === "win32" ? ["icon.ico", "icon.png"] : ["icon.png", "icon.icns"];
+  const roots = [electronRes, path.join(repoOrAppRoot, "resources")].filter(
+    (p): p is string => Boolean(p),
+  );
+  for (const root of roots) {
+    for (const name of iconNames) {
+      const candidate = path.join(root, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/** 注册 meowa-app://studio 只读静态托管协议，严格限制仅读取 dist/renderer 内文件 */
+function registerStudioAppProtocol(): void {
+  protocol.handle(STUDIO_APP_SCHEME, async (request) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(request.url);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
+    if (parsed.hostname !== "studio") {
+      return new Response("Forbidden", { status: 403 });
+    }
+    const rawRel = decodeURIComponent(parsed.pathname).replace(/^\/+/u, "") || "index.html";
+    const resolved = path.resolve(builtRendererDir, rawRel);
+    const relCheck = path.relative(builtRendererDir, resolved);
+    if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    return net.fetch(pathToFileURL(resolved).toString());
+  });
+}
 
 let mainWindow: BrowserWindow | null = null;
 const trustedStudioChildWindows = new Set<BrowserWindow>();
 let supervisor: DaemonSupervisor | null = null;
 let vault: DesktopSafeCredentialVault | null = null;
 let godotWindowHost: GodotNativeWindowHost | null = null;
+let desktopLogger: DesktopRollingLogger | null = null;
 let gameKeyboardLocked = false;
+
+/** 记录主进程致命错误日志，防止后台静默挂死 */
+function recordFatalDesktopError(stage: string, err: unknown): void {
+  const detail = err instanceof Error ? err.stack ?? err.message : String(err);
+  desktopLogger?.write("ERROR", `[${stage}] ${detail}`);
+  console.error(`[Meowa Desktop] ${stage}:`, err);
+}
+
+process.on("uncaughtException", (err) => {
+  recordFatalDesktopError("uncaughtException", err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  recordFatalDesktopError("unhandledRejection", reason);
+});
 /** 进行中的网页账号登录（同一时间只允许一个登录窗口，重复点击复用同一流程） */
 let pendingAccountSignIn: Promise<MeowaAccountSignInResult | null> | null = null;
 
@@ -119,7 +198,18 @@ function registerIpcHandlers(): void {
   ipcMain.handle(DESKTOP_IPC_CHANNELS.openExternalPath, async (event, targetPath: string) => {
     assertTrustedMainFrame(event);
     if (typeof targetPath === "string" && targetPath.trim()) {
-      await shell.openPath(path.resolve(targetPath));
+      const resolved = path.resolve(targetPath.trim());
+      try {
+        const info = statSync(resolved);
+        // 目录用系统文件管理器打开；普通文件仅高亮定位而不直接执行（防止 Windows 意外启动 .exe/.bat）
+        if (info.isDirectory()) {
+          await shell.openPath(resolved);
+        } else {
+          shell.showItemInFolder(resolved);
+        }
+      } catch {
+        // 路径不存在时静默忽略
+      }
     }
   });
 
@@ -213,6 +303,72 @@ function registerIpcHandlers(): void {
     return pendingAccountSignIn;
   });
 
+  // 系统原生项目删除二次确认弹窗：仅在用户点击确认后由主进程签发绑定参数的一次性票据
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.confirmProjectDeletion, async (event, rawOptions: unknown) => {
+    assertTrustedMainFrame(event);
+    if (!supervisor) throw new Error("守护进程监督器尚未初始化");
+    const opts = (rawOptions ?? {}) as {
+      projectId?: unknown;
+      projectName?: unknown;
+      deleteCloud?: unknown;
+      moveLocalToTrash?: unknown;
+      title?: unknown;
+      message?: unknown;
+      detail?: unknown;
+      confirmLabel?: unknown;
+      cancelLabel?: unknown;
+    };
+    const projectId = typeof opts.projectId === "string" ? opts.projectId.trim() : "";
+    if (!projectId) {
+      throw new Error("缺少有效的 projectId");
+    }
+    const deleteCloud = Boolean(opts.deleteCloud);
+    const moveLocalToTrash = Boolean(opts.moveLocalToTrash);
+    const ownerWin = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    const cancelLabel = typeof opts.cancelLabel === "string" && opts.cancelLabel ? opts.cancelLabel : "Cancel";
+    const confirmLabel = typeof opts.confirmLabel === "string" && opts.confirmLabel ? opts.confirmLabel : "Delete";
+    const title = typeof opts.title === "string" && opts.title ? opts.title : APP_DISPLAY_NAME;
+    const message =
+      typeof opts.message === "string" && opts.message
+        ? opts.message
+        : `Delete project "${typeof opts.projectName === "string" ? opts.projectName : projectId}"?`;
+    const detail = typeof opts.detail === "string" ? opts.detail : undefined;
+
+    const result = ownerWin
+      ? await dialog.showMessageBox(ownerWin, {
+          type: "warning",
+          buttons: [cancelLabel, confirmLabel],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+          title,
+          message,
+          ...(detail ? { detail } : {}),
+        })
+      : await dialog.showMessageBox({
+          type: "warning",
+          buttons: [cancelLabel, confirmLabel],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+          title,
+          message,
+          ...(detail ? { detail } : {}),
+        });
+
+    if (result.response !== 1) {
+      return { confirmed: false as const };
+    }
+    return {
+      confirmed: true as const,
+      electronTicket: supervisor.mintProjectDeleteTicket({
+        projectId,
+        deleteCloud,
+        moveLocalToTrash,
+      }),
+    };
+  });
+
   ipcMain.handle(DESKTOP_IPC_CHANNELS.saveSecret, async (event, key: string, secret: string) => {
     assertTrustedMainFrame(event);
     if (!vault) throw new Error("安全保险箱尚未初始化");
@@ -256,7 +412,9 @@ function applyWindowAction(win: BrowserWindow, action: DesktopWindowAction): voi
       contents.reload();
       break;
     case "toggleDevTools":
-      contents.toggleDevTools();
+      if (allowDevToolsInCurrentBuild) {
+        contents.toggleDevTools();
+      }
       break;
     case "zoomIn":
       contents.setZoomLevel(Math.min(contents.getZoomLevel() + 0.5, 3));
@@ -299,8 +457,9 @@ function installHiddenApplicationMenu(): void {
       label: "View",
       submenu: [
         { role: "reload" },
-        { role: "forceReload" },
-        { role: "toggleDevTools" },
+        ...(allowDevToolsInCurrentBuild
+          ? ([{ role: "forceReload" }, { role: "toggleDevTools" }] as Electron.MenuItemConstructorOptions[])
+          : []),
         { type: "separator" },
         { role: "resetZoom" },
         { role: "zoomIn" },
@@ -319,8 +478,10 @@ async function createStudioWindow(): Promise<BrowserWindow> {
   const width = Math.min(1360, Math.round(workArea.width * 0.9));
   const height = Math.min(860, Math.round(workArea.height * 0.88));
 
+  const windowIconPath = resolveWindowIconPath();
   const win = new BrowserWindow({
     title: APP_DISPLAY_NAME,
+    ...(windowIconPath ? { icon: windowIconPath } : {}),
     width,
     height,
     minWidth: 960,
@@ -338,6 +499,17 @@ async function createStudioWindow(): Promise<BrowserWindow> {
     },
   });
 
+  // 禁止主窗口导航跳出受控工作台源，防止外部页面获得主窗口上下文
+  win.webContents.on("will-navigate", (event, targetUrl) => {
+    try {
+      if (resolveStudioUrlOrigin(new URL(targetUrl)) !== studioOrigin) {
+        event.preventDefault();
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
+
   // 游戏视口独占键盘期间拦截 Electron 默认菜单快捷键（如 Ctrl+R / Ctrl+W 误杀工作台）
   win.webContents.on("before-input-event", (event, input) => {
     if (!gameKeyboardLocked) return;
@@ -352,7 +524,7 @@ async function createStudioWindow(): Promise<BrowserWindow> {
       url,
       frameName,
       preloadPath: path.join(desktopDir, "preload.cjs"),
-      allowedStudioOrigin: useBuiltRenderer ? undefined : devRendererOrigin,
+      allowedStudioOrigin: studioOrigin,
     }),
   );
 
@@ -394,7 +566,7 @@ async function createStudioWindow(): Promise<BrowserWindow> {
   mainWindow = win;
 
   if (useBuiltRenderer) {
-    await win.loadFile(path.join(repoOrAppRoot, "dist", "renderer", "index.html"));
+    await win.loadURL(`${STUDIO_APP_ORIGIN}/index.html`);
   } else {
     await win.loadURL(devRendererOrigin);
   }
@@ -435,6 +607,18 @@ app.on("before-quit", (event) => {
 void app.whenReady().then(async () => {
   const userDataDir = app.getPath("userData");
   const studioDataDir = path.join(userDataDir, "studio-data");
+  const logsDir = path.join(userDataDir, "logs");
+  desktopLogger = new DesktopRollingLogger(logsDir, "desktop.log");
+  const daemonLogger = new DesktopRollingLogger(logsDir, "daemon.log");
+  desktopLogger.write("INFO", `Meowa Desktop 启动 (packaged=${String(app.isPackaged)})`);
+
+  // 默认拒绝工作台主 Session 下未经授权的硬件/媒体权限请求（摄像头/麦克风/定位/通知）
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+    callback(false);
+  });
+  if (useBuiltRenderer) {
+    registerStudioAppProtocol();
+  }
 
   // 使用独立的 system-proxy Session 探测操作系统代理，确保不受应用手动代理设置污染，且支持随时 forceReloadProxyConfig 刷新
   const systemProxySession = session.fromPartition("meowa-system-proxy", { cache: false });
@@ -491,7 +675,7 @@ void app.whenReady().then(async () => {
   supervisor = new DaemonSupervisor({
     daemonEntryJs: path.join(desktopDir, "..", "daemon", "server.js"),
     dataDirectory: studioDataDir,
-    allowedOrigins: useBuiltRenderer ? ["file://", "null"] : [devRendererOrigin],
+    allowedOrigins: [studioOrigin],
     // 每次启动/重启守护进程时重新探测操作系统代理，避免用户开启代理后重启仍拿到旧快照
     resolveExtraEnv: async () => {
       const prepared = await prepareDesktopNetwork({
@@ -509,14 +693,55 @@ void app.whenReady().then(async () => {
     onNetworkProxyApplied: applyDesktopProxy,
     vault,
     offscreenPlaytestRunner: (params) => runElectronOffscreenWebPlaytest(params),
+    trashDirectory: async (realDirPath) => {
+      const managedRoot = realpathSync(path.join(studioDataDir, "workspaces"));
+      const targetReal = realpathSync(realDirPath);
+      const rel = path.relative(managedRoot, targetReal);
+      if (
+        !rel ||
+        rel.startsWith("..") ||
+        path.isAbsolute(rel) ||
+        rel.split(path.sep).filter(Boolean).length !== 1
+      ) {
+        throw new Error("安全拒绝：仅允许将受管 workspaces 根目录下的直接子目录移入系统回收站");
+      }
+      await shell.trashItem(targetReal);
+    },
+    logger: daemonLogger,
+    mirrorConsole: !app.isPackaged,
   });
 
   supervisor.onStateChanged((state) => {
+    if (state.status === "crashed") {
+      desktopLogger?.write("ERROR", `本地守护进程异常退出: ${state.error ?? "unknown"}`);
+    }
     mainWindow?.webContents.send(DESKTOP_IPC_CHANNELS.runtimeStateChanged, state);
   });
 
   registerIpcHandlers();
   installHiddenApplicationMenu();
   await supervisor.start();
-  await createStudioWindow();
+  const studioWin = await createStudioWindow();
+
+  // 打包态启动后延迟 8 秒静默检查远端 latest.yml 更新，不阻塞冷启动首帧
+  if (app.isPackaged || process.env.MEOWA_UPDATE_FEED_URL) {
+    const updateTimer = setTimeout(() => {
+      void checkForDesktopUpdate({ currentVersion: app.getVersion() })
+        .then((notice) => {
+          if (notice && !studioWin.isDestroyed()) {
+            desktopLogger?.write("INFO", `发现新版本: v${notice.latestVersion}`);
+            studioWin.webContents.send(DESKTOP_IPC_CHANNELS.updateAvailable, notice);
+          }
+        })
+        .catch(() => undefined);
+    }, 8_000);
+    updateTimer.unref?.();
+  }
+}).catch((err) => {
+  recordFatalDesktopError("startup", err);
+  dialog.showErrorBox(
+    `${APP_DISPLAY_NAME} 启动失败`,
+    `本地工作台服务启动异常，请查看日志目录后重试：\n\n${err instanceof Error ? err.message : String(err)}`,
+  );
+  app.exit(1);
 });
