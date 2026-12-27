@@ -38,9 +38,9 @@ export interface NetworkConnectionTest {
   readonly error?: string;
 }
 
-/** 系统代理探测与连通性验证的目标地址（覆盖 Codex / OpenAI Responses WebSocket 与通用外网出站） */
-export const SYSTEM_PROXY_TARGET = "https://api.openai.com";
-export const NETWORK_TEST_URL = `${SYSTEM_PROXY_TARGET}/v1/models`;
+/** 系统代理探测与连通性验证的目标地址（指向国内外均可直连的 Meowa 云端健康探针，避免国内直连误报不可达） */
+export const SYSTEM_PROXY_TARGET = "https://api.meowa.ai";
+export const NETWORK_TEST_URL = `${SYSTEM_PROXY_TARGET}/health`;
 
 /** Meowa 默认启用自动模式：优先继承环境变量，其次自动读取操作系统代理（Windows / macOS / Linux），无代理则直连 */
 export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {

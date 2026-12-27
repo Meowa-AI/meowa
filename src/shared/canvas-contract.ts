@@ -4,7 +4,7 @@
 // 2. 按规范 §12 准入规则正式扩展游戏研发专属顶层合同：document（GDD 策划案）、table（数值配表）与 scene-entry（场景/路由入口）；
 // 3. 坚持唯一内容源（Single Source of Truth）：document 与 table 在桌面端仅保存稳定 ID、布局与 workspaceBinding，权威正文唯一存磁盘。
 
-/** 网页端既有的 13 种标准顶层节点类型 */
+/** 网页端既有的 16 种标准顶层节点类型（已同步对齐 nano-banana-webapp 与 meowart-server 最新规范） */
 export const WEB_CANONICAL_NODE_TYPES = [
   "image",
   "audio",
@@ -17,7 +17,10 @@ export const WEB_CANONICAL_NODE_TYPES = [
   "parallax",
   "ui",
   "local-animation-node",
+  "layered-image-node",
   "workflow-node",
+  "character-reskin-node",
+  "paperdoll-node",
   "group",
 ] as const;
 
@@ -72,6 +75,14 @@ export interface CanvasNodeBase {
   readonly locked?: boolean;
   readonly parentGroupId?: string;
   readonly workspaceBinding?: WorkspaceFileBinding;
+  /** Local-First 本地内容寻址资产池 SHA-256（命中时 0ms 本机直读，无需任何云端下载） */
+  readonly localCasSha256?: string;
+  /** 网页端原始规范媒体路径或资产 URL（用于后台异步预热 CAS 与云同步回写） */
+  readonly cloudMediaUrl?: string;
+  /** 网页端缩略图路径或资产 URL */
+  readonly cloudThumbUrl?: string;
+  /** 原始生成提示词或语义摘要（供跨项目资产库检索与 Agent 语义理解） */
+  readonly promptExcerpt?: string;
 }
 
 /** 第 14 种顶层合同：GDD 策划案文档节点（正文唯一权威源为本地 design/*.md，云端同步仅携带只读快照预览） */
@@ -173,6 +184,10 @@ export interface CanonicalCanvasBoard {
   readonly revision: number;
   /** 若该画布与 meowart-server 云端项目关联，记录远端项目 ID 以支持老用户云同步 */
   readonly cloudProjectId?: string;
+  /** 最近一次与云端 ProjectCanvas 同步对齐的远端版本号（用于乐观锁 baseRevision） */
+  readonly cloudRevision?: number;
+  /** Local-First 后台异步云同步状态 */
+  readonly cloudSyncState?: "local-only" | "synced" | "dirty" | "syncing" | "conflict";
   readonly elements: readonly CanonicalCanvasElement[];
 }
 

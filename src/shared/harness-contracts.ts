@@ -80,6 +80,7 @@ export type CommitSourceKind =
   | "workshop_save"
   | "manual_sync"
   | "cloud_materialize"
+  | "library_materialize"
   | "engine_sync";
 
 /** 主工作区置换完成后的同步证明等级 */

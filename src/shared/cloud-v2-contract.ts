@@ -4,15 +4,19 @@
 /** 默认 Meowa 云端 API 服务地址（可通过环境变量 MEOWA_CLOUD_BASE_URL 或设置中心覆盖为本地开发 meowart-server） */
 export const DEFAULT_MEOWA_CLOUD_BASE_URL = "https://api.meowa.ai";
 
-/** 桌面端向 meowart-server 申请的受限凭证权限范围（禁止桌面凭证调用 /api/auth/api-keys 派生新全权限 Key） */
+/** 桌面端向 meowart-server 申请的最小权限受限凭证范围（含独立显式的 projects:delete，严禁调用 /api/auth/api-keys 派生新 Key） */
 export const DESKTOP_TOKEN_SCOPES = [
   "account:credits:read",
+  "projects:read",
   "projects:sync",
+  "projects:delete",
   "v2:assets:write",
   "v2:jobs:run",
   "v2:media:read",
-  "games:publish",
+  "game-designer:run",
 ] as const;
+
+export const DESKTOP_DELETE_PROJECT_SCOPE = "projects:delete" as const;
 
 export type DesktopTokenScope = (typeof DESKTOP_TOKEN_SCOPES)[number];
 
@@ -57,10 +61,12 @@ export type BaseImageSourceKind =
   | "meowa-cloud"
   | "byok-gemini"
   | "byok-openai"
-  | "codex-subscription";
+  | "codex-subscription"
+  | "antigravity-cli";
 
 /** V2 资产加工任务工序枚举 */
 export type MeowaV2WorkflowKind =
+  | "image-generate"
   | "pixelate"
   | "pixel-exact-generate"
   | "remove-background"
@@ -74,12 +80,36 @@ export type MeowaV2WorkflowKind =
 export const MEOWA_V2_ENDPOINTS = {
   desktopAuthorize: "/api/auth/desktop/authorize",
   desktopTokenExchange: "/api/auth/desktop/token",
-  accountMe: "/api/auth/me",
+  desktopRevoke: "/api/auth/desktop/revoke",
+  /** 对齐后端 deps.py 对桌面凭证真实放行的身份探针路由（/api/auth/me 仅供网页 Cookie Session 使用） */
+  accountMe: "/api/v2/account/me",
   accountCredits: "/api/v2/account/credits",
+  pricingEstimate: "/api/v2/pricing/estimate",
+  gameDesignerActiveRun: "/api/v2/game-designer/active-run",
   projectsList: "/api/projects",
+  projectsSyncManifest: "/api/projects/sync-manifest",
   projectDetail: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}`,
-  uploadInputAsset: "/api/v2/assets/upload",
+  projectCanvas: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/canvas`,
+  projectCanvasElements: (projectId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/canvas/elements`,
+  projectCanvasOutputsMaterialize: (projectId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/canvas/outputs/materialize`,
+  projectCanvasOutputsRestore: (projectId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/canvas/outputs/restore`,
+  projectThreads: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/threads`,
+  projectThreadMessages: (projectId: string, threadId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/messages`,
+  projectTasks: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/tasks`,
+  projectAssets: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/assets`,
+  /** 现有永久保留画布媒体上传接口（落 ProjectMediaAsset，返回 asset_* 与 /download /thumbnail） */
+  uploadProjectAsset: "/api/project-assets",
+  /** 画布媒体按 (user_id, project_id, sha256) 批量秒传去重接口 */
+  checkAssetSha256: "/api/project-assets/check-sha256",
+  /** 现有 V2 非画布输入文件上传接口（落 ProjectFileAsset，返回 pfile_* 供 /api/v2/* 异步工作流直接使用） */
+  uploadInputAsset: "/api/v2/assets",
+  createAssetFromOutput: "/api/v2/assets/from-output",
   queryInputAsset: (assetId: string) => `/api/v2/assets/${encodeURIComponent(assetId)}`,
+  generateImage: "/api/v2/general-image/generate",
   pixelate: "/api/v2/pixel/pixelate",
   pixelExactSize: "/api/v2/pixel/exact-size-generate",
   removeBackground: "/api/v2/tools/remove-background",
@@ -91,7 +121,154 @@ export const MEOWA_V2_ENDPOINTS = {
   jobDetail: (jobId: string) => `/api/v2/jobs/${encodeURIComponent(jobId)}`,
   jobWait: (jobId: string) => `/api/v2/jobs/${encodeURIComponent(jobId)}/wait`,
   mediaAccessSign: "/api/v2/media/access",
+  mediaAccessBatch: "/api/v2/media/access/batch",
 } as const;
+
+/** 网页版云画布项目的本地优先索引摘要（供首页「网页版画布」专区与 Agent 列表工具共用） */
+export interface CloudCanvasProjectSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly canvasRevision: number;
+  readonly lastModified: number;
+  readonly lastCanvasModifiedAt?: number | null;
+  readonly coverAssetId?: string | null;
+  readonly coverThumbUrl?: string | null;
+  /** 本地 CAS 已缓存的封面哈希（命中时 0ms 直读，无需网络请求） */
+  readonly localCoverCasSha256?: string;
+  readonly previewKind: "image" | "empty" | "game-designer" | "sound" | "error";
+  readonly hasGameDesignerThread: boolean;
+  readonly readOnly: boolean;
+  /** 用户在云项目中的角色（对齐 sync-manifest 补齐字段） */
+  readonly accessRole?: "owner" | "editor" | "viewer" | "developer";
+  /** 项目标题来源（default / manual / ai） */
+  readonly projectTitleSource?: "default" | "manual" | "ai";
+  /** 云端置顶时间戳（毫秒） */
+  readonly pinnedAt?: number | null;
+  /** 云端当前活跃会话线程 ID */
+  readonly activeThreadId?: string | null;
+  /** 云端最后一条消息时间戳（毫秒） */
+  readonly lastMessageAt?: number | null;
+  /** 封面缩略图采样模式（pixelated 时前端强制使用邻近采样） */
+  readonly coverRenderingMode?: "pixelated" | "smooth";
+  /** 若该网页画布已在本地拥有关联工作区，记录本地 projectId 以支持秒开 */
+  readonly boundLocalProjectId?: string;
+  /** 本地缓存的节点分类计数摘要（已同步过一次画布后自动填充） */
+  readonly elementCounts?: {
+    readonly total: number;
+    readonly images: number;
+    readonly animations: number;
+    readonly audio: number;
+    readonly spine: number;
+    readonly characters: number;
+    readonly uiAndMaps: number;
+  };
+}
+
+/** 云项目创作会话线程轻量摘要（供双轨会话「云画布记录」只读展示） */
+export interface CloudCreativeThreadSummary {
+  readonly id: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly kind: string;
+  readonly archived: boolean;
+  readonly lastMessageAt?: number | null;
+}
+
+/** 云项目创作记录消息中的单个媒体或文本片段 */
+export interface CloudCreativeMessagePartView {
+  readonly type: "text" | "image" | "audio" | "video" | "other";
+  readonly text?: string;
+  readonly mediaUrl?: string;
+  readonly thumbUrl?: string;
+  readonly assetId?: string;
+  readonly jobId?: string;
+  readonly jobOutputKey?: string;
+  readonly localCasSha256?: string;
+  readonly renderingMode?: "pixelated" | "smooth";
+  readonly mimeType?: string;
+}
+
+/** 云项目单条创作对话消息只读视图 */
+export interface CloudCreativeMessageView {
+  readonly id: string;
+  readonly threadId: string;
+  readonly role: "user" | "model";
+  readonly status: string;
+  readonly serverSeq: number;
+  readonly createdAt: number;
+  readonly jobId?: string | null;
+  readonly replyToMessageId?: string | null;
+  readonly parts: readonly CloudCreativeMessagePartView[];
+}
+
+/** 主画布 V2 生图写云端聊天与闭合账本的七步可恢复状态机阶段 */
+export type CanvasV2OperationStage =
+  | "planned"
+  | "inputs_ready"
+  | "message_posted"
+  | "submitted"
+  | "terminal"
+  | "cached"
+  | "materialized"
+  | "deleted"
+  | "failed";
+
+/** 持久化在本地以支持崩溃/强杀重启后断点续跑的主画布 V2 任务状态记录 */
+export interface CanvasV2OperationRecord {
+  readonly operationId: string;
+  readonly localProjectId: string;
+  readonly boardId: string;
+  readonly cloudOrigin: string;
+  readonly accountId: string;
+  readonly cloudProjectId: string;
+  readonly threadId: string;
+  readonly workflow: MeowaV2WorkflowKind;
+  readonly promptText: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly localInputPath?: string;
+  readonly inputAssetId?: string;
+  readonly requestMessageId?: string;
+  readonly jobId?: string;
+  readonly targetElementId: string;
+  readonly stage: CanvasV2OperationStage;
+  readonly outputs?: ReadonlyArray<{
+    readonly outputKey: string;
+    readonly mediaType: MeowaV2JobOutputProjection["mediaType"];
+    readonly mimeType: string;
+    readonly renderingMode: "pixelated" | "smooth";
+    readonly assetId?: string;
+    readonly downloadPath: string;
+    readonly localCasSha256?: string;
+    readonly workspaceRelativePath?: string;
+    readonly elementId: string;
+  }>;
+  readonly errorMessage?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+/** 跨项目云资产库单条资产聚合视图（供左侧栏「资产库」页面与 Agent 搜索共用） */
+export interface CloudAssetLibraryItem {
+  readonly id: string;
+  readonly cloudProjectId: string;
+  readonly cloudProjectTitle: string;
+  readonly elementId: string;
+  readonly category: "image" | "animation" | "audio" | "spine" | "character" | "ui-map";
+  readonly nodeType: string;
+  readonly title: string;
+  readonly mimeType: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly frameCount?: number;
+  readonly durationSeconds?: number;
+  readonly sampling?: "nearest" | "linear";
+  readonly promptExcerpt?: string;
+  readonly groupTitle?: string;
+  readonly localCasSha256?: string;
+  readonly cloudMediaUrl?: string;
+  readonly cloudThumbUrl?: string;
+  readonly updatedAtMs: number;
+}
 
 /** V2 异步任务状态枚举 */
 export type MeowaV2JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
@@ -117,7 +294,7 @@ export interface MeowaV2JobView {
   readonly outputs: readonly MeowaV2JobOutputProjection[];
 }
 
-/** 连接云端 V2 资产与本地游戏工程文件的双向内容寻址记录 */
+/** 连接云端 V2 资产、个人素材库与本地游戏工程文件的双向内容寻址记录 */
 export interface AssetLinkRecord {
   readonly sha256: string;
   readonly cloudAssetId?: string;
@@ -125,6 +302,9 @@ export interface AssetLinkRecord {
   readonly mimeType: string;
   readonly renderingMode: "pixelated" | "smooth";
   readonly jobId?: string;
+  /** 若由个人素材库投放，记录来源条目 ID 与投放时的版本号以支持去重和显式更新检测 */
+  readonly libraryItemId?: string;
+  readonly libraryRevision?: number;
 }
 
 /** 持久化在本地以支持重启后自动恢复轮询的 V2 异步任务记录 */

@@ -57,10 +57,20 @@ export interface GameDesignerDocSummary {
   readonly workspacePath?: string;
 }
 
+/** 云端策划会话线程摘要（支持同一项目下多策划续接线程切换） */
+export interface GameDesignerThreadInfo {
+  readonly id: string;
+  readonly title: string;
+  readonly lastMessageAt?: number | null;
+}
+
 /** 策划 Agent 当前状态快照 */
 export interface GameDesignerState {
-  /** 是否已绑定云端策划项目（首次提交后才会建立） */
+  /** 是否已绑定云端策划项目（首次提交或水合既有云策划项目后建立） */
   readonly bound: boolean;
+  readonly cloudProjectId?: string;
+  readonly threadId?: string;
+  readonly threads?: readonly GameDesignerThreadInfo[];
   readonly running: boolean;
   /** 运行中时最近一次工具调用名称，用于展示进度 */
   readonly activity?: string;
