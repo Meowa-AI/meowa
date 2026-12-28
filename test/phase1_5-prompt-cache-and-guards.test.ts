@@ -44,7 +44,7 @@ describe("Phase 1.5 Prompt Cache 保卫战、多模态滞回预算与流式防�
     const opened = await activeApp.projects.createOrOpenProject({
       name: "PlanGuardGame",
       workspacePath: wsDir,
-      engineKind: "web",
+      engineKind: "godot",
     });
     const project = await activeApp.projects.grantWorkspaceTrust(opened.id);
 

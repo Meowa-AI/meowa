@@ -514,9 +514,15 @@ describe("Phase 0 Game Harness Security, Consistency & Anti-False-Positive Gate"
     expect(evilCorsRes.status).toBe(403);
     expect(evilCorsRes.headers.get("access-control-allow-origin")).toBeNull();
 
-    // 校验 resources/skills 下全部 SKILL.md 引用的 MCP 工具名 100% 存在于真实注册表
+    // 纯 Web 工程不应暴露无关的 Godot 工具，减少模型上下文负担
+    const webProject = daemon.projects.require(projId);
+    const webOnlyTools = await daemon.mcpHub.collectProjectTools(webProject, "default");
+    expect(webOnlyTools.some((t) => t.name.startsWith("godot_"))).toBe(false);
+    expect(webOnlyTools.some((t) => t.name.startsWith("web_preview_"))).toBe(true);
+
+    // 校验 resources/skills 下全部 SKILL.md 引用的 MCP 工具名 100% 存在于完整（hybrid）注册表
     const registeredTools = await daemon.mcpHub.collectProjectTools(
-      daemon.projects.require(projId),
+      { ...webProject, engineKind: "hybrid" },
       "default",
     );
     const registeredNameSet = new Set(registeredTools.map((t) => t.name));
