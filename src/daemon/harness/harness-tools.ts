@@ -193,43 +193,6 @@ export function createHarnessRegisteredTools(
               },
             }),
           },
-          {
-            readOnlySafe: true,
-            definition: defineTool({
-              name: "recall_image",
-              label: "Recall Offloaded Playtest Image",
-              description:
-                "Recall a historical playtest screenshot that was batch-offloaded by the hysteresis image budget manager.",
-              parameters: Type.Object({
-                conversationId: Type.String({ description: "Active conversation ID." }),
-                imageId: Type.String({ description: "Image ID from the offloaded placeholder." }),
-                branchEpoch: Type.Optional(Type.Number({ minimum: 1 })),
-              }),
-              execute: async (_callId, input, signal) => {
-                signal?.throwIfAborted();
-                const recalled = await contextServices.imageOffloader.recallAuthorizedImage({
-                  projectStoragePath: project.storagePath,
-                  conversationId: input.conversationId,
-                  branchEpoch: input.branchEpoch,
-                  imageId: input.imageId,
-                });
-                return {
-                  content: [
-                    {
-                      type: "text" as const,
-                      text: `Recalled image ${input.imageId} (${String(recalled.byteLength)} bytes, ${recalled.mimeType}).`,
-                    },
-                    {
-                      type: "image" as const,
-                      data: recalled.base64Data,
-                      mimeType: recalled.mimeType,
-                    },
-                  ],
-                  details: { imageId: input.imageId, byteLength: recalled.byteLength },
-                };
-              },
-            }),
-          },
         ]
       : []),
     ...(contextServices?.contextGraph

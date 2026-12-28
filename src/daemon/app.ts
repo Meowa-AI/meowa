@@ -43,6 +43,8 @@ import { resolveDefaultDaemonCredentialVault } from "./infra/credential-broker-c
 import { registerCanvasRoutes } from "./canvas/canvas-routes.js";
 import { CanvasWorkspaceService } from "./canvas/canvas-service.js";
 import { createCanvasRegisteredTools } from "./canvas/canvas-tools.js";
+import { registerGitRoutes } from "./git/git-routes.js";
+import { GitWorkspaceService } from "./git/git-service.js";
 import { createGodotRegisteredTools } from "./godot/godot-agent-tools.js";
 import { findGodotBinary, invalidateGodotBinaryCache } from "./godot/find-godot-binary.js";
 import { registerGodotRoutes } from "./godot/godot-routes.js";
@@ -92,6 +94,8 @@ import { GameDataAndPublishService } from "./publish/game-data-service.js";
 import { registerPublishRoutes } from "./publish/publish-routes.js";
 import { createPublishAndSdkRegisteredTools } from "./publish/publish-tools.js";
 import { registerWebPreviewRoutes } from "./web-preview/web-preview-routes.js";
+import { registerTerminalRoutes } from "./terminal/terminal-routes.js";
+import { TerminalSessionManager } from "./terminal/terminal-service.js";
 import { WebPreviewManager } from "./web-preview/web-preview-service.js";
 import { createWebPreviewRegisteredTools } from "./web-preview/web-preview-tools.js";
 import { WorkspaceCheckpointStore } from "./workspace/checkpoints.js";
@@ -102,6 +106,7 @@ import {
 import { ProjectRegistry, WorkspacePathValidationError } from "./workspace/projects.js";
 import { registerTemplateRoutes } from "./workspace/template-routes.js";
 import { StarterTemplateService } from "./workspace/templates.js";
+import { WorkspaceFileWatcherManager } from "./workspace/workspace-watcher.js";
 import { WorkspaceWriteCoordinator } from "./workspace/write-coordinator.js";
 
 export interface CreateMeowaDaemonOptions {
@@ -136,6 +141,9 @@ export interface MeowaDaemonApp {
   readonly godotPreviews: GodotPreviewManager;
   readonly modules: ModuleManager;
   readonly webPreviews: WebPreviewManager;
+  readonly terminals: TerminalSessionManager;
+  readonly git: GitWorkspaceService;
+  readonly fileWatcher: WorkspaceFileWatcherManager;
   readonly cloudAuth: MeowaCloudAuthManager;
   readonly cloudClient: MeowaCloudV2Client;
   readonly localFirstSync: LocalFirstCloudSyncEngine;
@@ -257,6 +265,9 @@ export async function createMeowaDaemonApp(
   });
   godotPreviewsRef = godotPreviews;
   const webPreviews = new WebPreviewManager();
+  const terminals = new TerminalSessionManager(events);
+  const git = new GitWorkspaceService();
+  const fileWatcher = new WorkspaceFileWatcherManager(events);
   const defaultOffscreenRunner = resolveDefaultOffscreenWebRunner();
   if (defaultOffscreenRunner) {
     webPreviews.setHeadlessPlaytestRunner(defaultOffscreenRunner);
@@ -995,6 +1006,8 @@ export async function createMeowaDaemonApp(
   registerModuleRoutes(fastify, { modules });
   registerGodotRoutes(fastify, { projects, godotPreviews });
   registerWebPreviewRoutes(fastify, { projects, webPreviews });
+  registerTerminalRoutes(fastify, { projects, terminals });
+  registerGitRoutes(fastify, { projects, git, events });
   registerMeowaCloudRoutes(fastify, {
     projects,
     cloudAuth,
@@ -1132,6 +1145,9 @@ export async function createMeowaDaemonApp(
     if (!projects.get(request.params.projectId)) {
       return reply.code(404).send({ error: "Project not found" });
     }
+    // 删除前先关闭该项目下的内嵌终端与文件监听，避免 Windows 句柄占用阻碍回收站移动
+    fileWatcher.unwatchProject(request.params.projectId);
+    await terminals.closeProjectSessions(request.params.projectId).catch(() => undefined);
     try {
       return await projectLifecycle.executeSafeProjectDelete(
         request.params.projectId,
@@ -1203,9 +1219,16 @@ export async function createMeowaDaemonApp(
 
   fastify.get<{ Params: { projectId: string } }>(
     "/projects/:projectId/files",
-    async (request) => ({
-      tree: await projects.readWorkspaceTree(request.params.projectId),
-    }),
+    async (request) => {
+      const proj = projects.get(request.params.projectId);
+      if (proj) {
+        // 打开工作区读取文件树时自动开启轻量防抖文件监听，实时感知外部 IDE/终端改动
+        fileWatcher.ensureWatching(proj);
+      }
+      return {
+        tree: await projects.readWorkspaceTree(request.params.projectId),
+      };
+    },
   );
 
   fastify.get<{ Params: { projectId: string }; Querystring: { path: string } }>(
@@ -1249,6 +1272,7 @@ export async function createMeowaDaemonApp(
   fastify.patch<{
     Params: { projectId: string; conversationId: string };
     Body: {
+      title?: string;
       model?: AgentModelRef;
       reasoningLevel?: AgentReasoningLevel;
       accessMode?: AgentAccessMode;
@@ -1274,6 +1298,32 @@ export async function createMeowaDaemonApp(
       ),
     };
   });
+
+  fastify.delete<{ Params: { projectId: string; conversationId: string } }>(
+    "/projects/:projectId/conversations/:conversationId",
+    async (request) => ({
+      deleted: await conversations.deleteConversation(
+        request.params.projectId,
+        request.params.conversationId,
+      ),
+    }),
+  );
+
+  fastify.post<{ Params: { projectId: string; conversationId: string } }>(
+    "/projects/:projectId/conversations/:conversationId/compact",
+    async (request, reply) => {
+      try {
+        return await conversations.compactConversation(
+          request.params.projectId,
+          request.params.conversationId,
+        );
+      } catch (err) {
+        return reply
+          .code(409)
+          .send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
 
   fastify.post<{
     Params: { projectId: string; conversationId: string };
@@ -1380,6 +1430,9 @@ export async function createMeowaDaemonApp(
     modules,
     godotPreviews,
     webPreviews,
+    terminals,
+    git,
+    fileWatcher,
     cloudAuth,
     cloudClient,
     localFirstSync,
@@ -1414,6 +1467,7 @@ export async function createMeowaDaemonApp(
     },
     close: async () => {
       conversations.disposeAllWarmSessions();
+      fileWatcher.dispose();
       models.dispose();
       localFirstSync.dispose();
       cloudAuth.dispose();
@@ -1421,6 +1475,7 @@ export async function createMeowaDaemonApp(
         modules.dispose(),
         godotPreviews.dispose(),
         webPreviews.dispose(),
+        terminals.dispose(),
       ]);
       await fastify.close();
       await ledger.close();

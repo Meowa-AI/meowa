@@ -3,7 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   createAgentSession,
@@ -95,6 +95,8 @@ interface StoredConversationRecord {
   lastMode?: PromptMode;
   /** Undo 触发后待在下一轮用户消息单次注入的回滚版本号（提醒模型重读磁盘，不抹除对话上下文） */
   pendingRestoreNoticeCommitSeq?: number;
+  /** /compact 压缩后待在下一轮注入新上下文窗口的结构化交接摘要 */
+  pendingCompactionSummary?: string;
   /** 分支纪元号（每次 Undo 递增，绑定图像卸载账本防跨分支串图） */
   branchEpoch?: number;
   readonly createdAt: string;
@@ -440,10 +442,11 @@ export class ConversationService {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  /** 获取单个会话的完整消息、挂起审批与快照时间线 */
+  /** 获取单个会话的完整消息、挂起审批、排队消息与模型上下文窗口信息 */
   async getConversation(projectId: string, conversationId: string): Promise<ConversationDetail> {
     const rec = await this.#requireRecord(projectId, conversationId);
     const queued = this.#queuedPromptsByConversation.get(rec.id) ?? [];
+    const contextWindow = this.#estimateModelContextWindow(rec.model);
     return {
       ...this.#toSummary(rec),
       items: rec.items,
@@ -457,7 +460,27 @@ export class ConversationService {
             })),
           }
         : {}),
+      ...(contextWindow ? { contextWindow } : {}),
     };
+  }
+
+  /** 根据模型目录或主流模型家族估算上下文窗口上限（用于前端上下文进度条） */
+  #estimateModelContextWindow(model?: AgentModelRef): number | undefined {
+    if (!model) return undefined;
+    const id = model.id.toLowerCase();
+    if (model.provider === "codex-cli" || id.includes("gpt-5") || id.includes("gpt-6") || id.includes("codex")) {
+      return 272_000;
+    }
+    if (model.provider === "claude-code-cli" || id.includes("claude")) {
+      return 200_000;
+    }
+    if (model.provider === "antigravity-cli" || id.includes("gemini")) {
+      return 1_000_000;
+    }
+    if (id.includes("o3") || id.includes("o4") || id.includes("deepseek") || id.includes("qwen")) {
+      return 128_000;
+    }
+    return 128_000;
   }
 
   /** 在项目下创建新对话会话 */
@@ -494,25 +517,31 @@ export class ConversationService {
     return this.getConversation(projectId, id);
   }
 
-  /** 更新会话绑定的模型、思考强度或访问权限模式（若当前回合正在运行，禁止中途切换模型以免破坏上下文一致性） */
+  /** 更新会话标题、绑定的模型、思考强度或访问权限模式（纯重命名在运行中也允许，其余配置运行中禁止切换） */
   async updateConversationSettings(
     projectId: string,
     conversationId: string,
     patch: {
+      readonly title?: string;
       readonly model?: AgentModelRef;
       readonly reasoningLevel?: AgentReasoningLevel;
       readonly accessMode?: AgentAccessMode;
     },
   ): Promise<ConversationDetail> {
-    if (this.#isRunning(conversationId)) {
+    const hasRuntimePatch = Boolean(patch.model || patch.reasoningLevel || patch.accessMode);
+    if (hasRuntimePatch && this.#isRunning(conversationId)) {
       throw new Error("当前会话正在运行中，禁止中途切换模型或会话配置");
     }
     const rec = await this.#requireRecord(projectId, conversationId);
+    if (typeof patch.title === "string" && patch.title.trim()) {
+      rec.title = patch.title.trim().slice(0, 120);
+    }
     if (patch.model) {
       const prevKey = rec.model ? `${rec.model.provider}/${rec.model.id}` : "";
       const nextKey = `${patch.model.provider}/${patch.model.id}`;
       if (prevKey !== nextKey) {
         this.disposeWarmPiSession(conversationId);
+        void disposeWarmCodexSession(conversationId).catch(() => undefined);
       }
       rec.model = patch.model;
       await this.models.setDefaultModel(patch.model);
@@ -526,6 +555,109 @@ export class ConversationService {
     rec.updatedAt = new Date().toISOString();
     await this.#persistRecord(projectId, rec);
     return this.getConversation(projectId, conversationId);
+  }
+
+  /** 删除指定对话会话（自动中止运行中回合、回收热会话并移除磁盘记录） */
+  async deleteConversation(projectId: string, conversationId: string): Promise<boolean> {
+    const project = this.projects.require(projectId);
+    const projectMap = await this.#ensureProjectLoaded(projectId);
+    if (!projectMap.has(conversationId)) return false;
+
+    this.cancelTurn(conversationId);
+    this.#approvals.clearConversationPending(conversationId);
+    this.disposeWarmPiSession(conversationId);
+    await disposeWarmCodexSession(conversationId).catch(() => undefined);
+
+    projectMap.delete(conversationId);
+    const filePath = path.join(project.storagePath, "conversations", `${conversationId}.json`);
+    await rm(filePath, { force: true }).catch(() => undefined);
+    return true;
+  }
+
+  /**
+   * 压缩当前对话上下文（/compact）：
+   * 提炼历史目标、关键结论与已修改文件列表，重置底层 Pi/CLI 外部会话以释放上下文窗口，
+   * 并在下一轮自动注入精简交接摘要，保证长对话不失忆且显著降低 Token 消耗。
+   */
+  async compactConversation(
+    projectId: string,
+    conversationId: string,
+  ): Promise<{
+    readonly conversation: ConversationDetail;
+    readonly summary: string;
+    readonly compactedMessages: number;
+  }> {
+    if (this.#isRunning(conversationId)) {
+      throw new Error("当前会话正在运行中，请等待本轮结束或停止后再执行上下文压缩");
+    }
+    const rec = await this.#requireRecord(projectId, conversationId);
+
+    const userLines: string[] = [];
+    const assistantLines: string[] = [];
+    const changedFiles = new Set<string>();
+    let messageCount = 0;
+
+    for (const item of rec.items) {
+      if (item.type === "userMessage") {
+        messageCount += 1;
+        const text = item.text.trim().replace(/\s+/gu, " ");
+        if (text) userLines.push(text.slice(0, 200));
+      } else if (item.type === "assistantMessage") {
+        messageCount += 1;
+        const text = item.text.trim().replace(/\s+/gu, " ");
+        if (text) assistantLines.push(text.slice(0, 240));
+        if (item.checkpoint?.files) {
+          for (const f of item.checkpoint.files) {
+            changedFiles.add(f.path);
+          }
+        }
+      }
+    }
+
+    const recentUsers = userLines.slice(-6);
+    const recentAssistants = assistantLines.slice(-4);
+    const recentFiles = [...changedFiles].slice(-20);
+
+    const summarySections = [
+      "### Compacted Conversation Context",
+      recentUsers.length > 0
+        ? `**Recent User Goals:**\n${recentUsers.map((l) => `- ${l}`).join("\n")}`
+        : "",
+      recentAssistants.length > 0
+        ? `**Recent Key Progress:**\n${recentAssistants.map((l) => `- ${l}`).join("\n")}`
+        : "",
+      recentFiles.length > 0
+        ? `**Files Modified Earlier:**\n${recentFiles.map((p) => `- \`${p}\``).join("\n")}`
+        : "",
+    ].filter(Boolean);
+
+    const summary = summarySections.join("\n\n");
+
+    // 释放底层常驻热会话与全部外部 CLI 续接 ID，使下一轮携带精简交接摘要从干净上下文起步
+    this.disposeWarmPiSession(conversationId);
+    await disposeWarmCodexSession(conversationId).catch(() => undefined);
+    delete rec.cliResumeIds;
+    delete rec.lastExecutedProvider;
+    rec.branchEpoch = (rec.branchEpoch ?? 1) + 1;
+    rec.pendingCompactionSummary = summary;
+
+    rec.items.push({
+      id: randomUUID(),
+      type: "assistantMessage",
+      text: `> **Context Compacted** (${String(messageCount)} messages summarized; next turn starts with a fresh context window.)\n\n${summary}`,
+      modelLabel: "meowa/compact",
+      status: "completed",
+      timestamp: Date.now(),
+      completedAt: Date.now(),
+    });
+    rec.updatedAt = new Date().toISOString();
+    await this.#persistRecord(projectId, rec);
+
+    return {
+      conversation: await this.getConversation(projectId, conversationId),
+      summary,
+      compactedMessages: messageCount,
+    };
   }
 
   /** 中止正在运行中的会话回合（同时清空待发队列） */
@@ -734,15 +866,23 @@ export class ConversationService {
       const cloudAssetMentions = [
         ...effectiveUserText.matchAll(/@cloud-asset:([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)/gu),
       ];
+      // 若此前执行过 /compact 上下文压缩，在下一轮首条用户提示词前一次性注入精简交接摘要
+      const compactionPrefix = rec.pendingCompactionSummary
+        ? `<conversation-compaction>\n${rec.pendingCompactionSummary}\n</conversation-compaction>\n\n`
+        : "";
+      if (rec.pendingCompactionSummary) {
+        delete rec.pendingCompactionSummary;
+      }
+
       const promptWithCloudAssetHints =
         cloudAssetMentions.length > 0
-          ? `${effectiveUserText}\n\n<referenced-cloud-assets>\n${cloudAssetMentions
+          ? `${compactionPrefix}${effectiveUserText}\n\n<referenced-cloud-assets>\n${cloudAssetMentions
               .map(
                 (m) =>
                   `- cloudProjectId="${m[1]}", elementId="${m[2]}" (call meowa_import_cloud_assets_to_game to materialize directly into workspace assets/)`,
               )
               .join("\n")}\n</referenced-cloud-assets>`
-          : effectiveUserText;
+          : `${compactionPrefix}${effectiveUserText}`;
 
       const snapshotBeforeStart = await this.getConversation(project.id, rec.id);
 
