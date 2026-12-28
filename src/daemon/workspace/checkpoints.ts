@@ -63,8 +63,36 @@ export type DirtyStateInspector = (
   affectedPaths: readonly string[],
 ) => Promise<readonly UndoDirtyHazard[]>;
 
+/** 创建快照时的可选控制项（支持实时中止） */
+export interface CreateSnapshotOptions {
+  /** 可选取消信号：目录遍历与流式哈希阶段实时响应停止按钮 */
+  readonly signal?: AbortSignal;
+}
+
+/** 交互式对话轻量快照预算控制项（超阈值时快速跳过全盘深拷贝，对齐 Codex / Claude Code 直连体验） */
+export interface TurnSnapshotBudgetOptions extends CreateSnapshotOptions {
+  /** 单次交互式回合允许纳入自动快照的最大跟踪文件数（默认 1500） */
+  readonly maxFiles?: number;
+  /** 单次交互式回合允许纳入自动快照的最大累计体积（默认 128 MiB） */
+  readonly maxTotalBytes?: number;
+}
+
+/** 交互式对话默认自动快照上限：超限的大型本地仓库跳过全盘拷贝，毫秒级直达 Agent */
+export const DEFAULT_TURN_SNAPSHOT_MAX_FILES = 1500;
+export const DEFAULT_TURN_SNAPSHOT_MAX_BYTES = 128 * 1024 * 1024;
+
+interface CheckpointStatHashCacheEntry {
+  readonly mtimeMs: number;
+  readonly ctimeMs: number;
+  readonly size: number;
+  readonly mode: number;
+  readonly sha256: string;
+}
+
 export class WorkspaceCheckpointStore {
   readonly #dirtyInspectors = new Set<DirtyStateInspector>();
+  /** 进程级增量 (mtimeMs, ctimeMs, size) -> SHA-256 缓存，避免未改动文件重复读盘哈希与 fsync */
+  readonly #statHashCache = new Map<string, CheckpointStatHashCacheEntry>();
 
   constructor(private readonly coordinator: WorkspaceWriteCoordinator) {}
 
@@ -76,9 +104,48 @@ export class WorkspaceCheckpointStore {
     };
   }
 
+  /**
+   * 面向交互式对话回合的预算感知轻量快照：
+   * 1. 先执行纯元数据预检（仅 readdir + stat，零文件读写，全程响应 AbortSignal）；
+   * 2. 一旦超出文件数或累计体积阈值（如大型外部 Git 仓库），毫秒级返回 null，不阻塞对话启动；
+   * 3. 中小型工程命中预算时复用增量哈希缓存快速生成可 Undo 快照。
+   */
+  async createTurnSnapshotIfWithinBudget(
+    projectStorageDir: string,
+    workspaceRoot: string,
+    options?: TurnSnapshotBudgetOptions,
+  ): Promise<string | null> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const maxFiles = options?.maxFiles ?? DEFAULT_TURN_SNAPSHOT_MAX_FILES;
+    const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_TURN_SNAPSHOT_MAX_BYTES;
+    const gitignoreMatcher = await loadRootGitignore(workspaceRoot);
+    signal?.throwIfAborted();
+
+    const withinBudget = await this.#checkSnapshotBudget(
+      workspaceRoot,
+      gitignoreMatcher,
+      maxFiles,
+      maxTotalBytes,
+      signal,
+    );
+    if (!withinBudget) {
+      return null;
+    }
+
+    return this.createSnapshot(projectStorageDir, workspaceRoot, { signal });
+  }
+
   /** 为项目当前磁盘状态创建一份分块流式去重内容寻址快照，返回 commitId */
-  async createSnapshot(projectStorageDir: string, workspaceRoot: string): Promise<string> {
+  async createSnapshot(
+    projectStorageDir: string,
+    workspaceRoot: string,
+    options?: CreateSnapshotOptions,
+  ): Promise<string> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     return this.coordinator.runExclusive(workspaceRoot, async () => {
+      signal?.throwIfAborted();
       const blobsDir = path.join(projectStorageDir, "checkpoints", "blobs");
       const commitsDir = path.join(projectStorageDir, "checkpoints", "commits");
       await mkdir(blobsDir, { recursive: true });
@@ -87,7 +154,8 @@ export class WorkspaceCheckpointStore {
       const gitignoreMatcher = await loadRootGitignore(workspaceRoot);
       const filesMap: Record<string, { sha256: string; size: number; mode?: number }> = {};
 
-      await this.#walkAndStore(workspaceRoot, "", gitignoreMatcher, blobsDir, filesMap);
+      await this.#walkAndStore(workspaceRoot, "", gitignoreMatcher, blobsDir, filesMap, signal);
+      signal?.throwIfAborted();
 
       const commitId = `${Date.now().toString(36)}-${randomUUID().slice(0, 12)}`;
       const manifest: SnapshotCommitManifest = {
@@ -102,6 +170,73 @@ export class WorkspaceCheckpointStore {
       await rename(tempPath, commitPath);
       return commitId;
     });
+  }
+
+  /**
+   * 按保留上限异步回收旧快照提交清单与孤儿 CAS 对象（默认保留最近 20 个提交），防止项目长期使用无限膨胀占满磁盘。
+   */
+  async pruneOldSnapshots(projectStorageDir: string, keepLatestCommits = 20): Promise<number> {
+    const commitsDir = path.join(projectStorageDir, "checkpoints", "commits");
+    const blobsDir = path.join(projectStorageDir, "checkpoints", "blobs");
+    const commitFiles = await readdir(commitsDir).catch(() => []);
+    const jsonCommits = commitFiles.filter((f) => f.endsWith(".json"));
+    if (jsonCommits.length <= keepLatestCommits) {
+      // 顺带清理残留的 _staging 临时文件
+      const stagingDir = path.join(blobsDir, "_staging");
+      const staged = await readdir(stagingDir).catch(() => []);
+      for (const name of staged) {
+        await rm(path.join(stagingDir, name), { force: true }).catch(() => undefined);
+      }
+      return 0;
+    }
+
+    const withTimes: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+    for (const name of jsonCommits) {
+      const fullPath = path.join(commitsDir, name);
+      const st = await stat(fullPath).catch(() => null);
+      if (st) withTimes.push({ name, fullPath, mtimeMs: st.mtimeMs });
+    }
+    withTimes.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const toKeep = withTimes.slice(0, keepLatestCommits);
+    const toDelete = withTimes.slice(keepLatestCommits);
+
+    const referencedShas = new Set<string>();
+    for (const item of toKeep) {
+      try {
+        const parsed = JSON.parse(await readFile(item.fullPath, "utf8")) as SnapshotCommitManifest;
+        for (const entry of Object.values(parsed.files ?? {})) {
+          if (entry?.sha256) referencedShas.add(entry.sha256);
+        }
+      } catch {
+        // 忽略损坏清单
+      }
+    }
+
+    for (const item of toDelete) {
+      await rm(item.fullPath, { force: true }).catch(() => undefined);
+    }
+
+    let removedBlobs = 0;
+    const buckets = await readdir(blobsDir, { withFileTypes: true }).catch(() => []);
+    for (const bucket of buckets) {
+      if (bucket.name === "_staging") {
+        const staged = await readdir(path.join(blobsDir, "_staging")).catch(() => []);
+        for (const name of staged) {
+          await rm(path.join(blobsDir, "_staging", name), { force: true }).catch(() => undefined);
+        }
+        continue;
+      }
+      if (!bucket.isDirectory()) continue;
+      const bucketPath = path.join(blobsDir, bucket.name);
+      const blobs = await readdir(bucketPath).catch(() => []);
+      for (const sha of blobs) {
+        if (!referencedShas.has(sha)) {
+          await rm(path.join(bucketPath, sha), { force: true }).catch(() => undefined);
+          removedBlobs += 1;
+        }
+      }
+    }
+    return removedBlobs;
   }
 
   /** 解析指定路径在某个快照清单中的三态（absent | present | legacy_uncaptured） */
@@ -316,17 +451,82 @@ export class WorkspaceCheckpointStore {
     return JSON.parse(raw) as SnapshotCommitManifest;
   }
 
+  /** 仅通过 readdir + stat 快速预估快照规模，超预算立即短路返回 false（零文件读写） */
+  async #checkSnapshotBudget(
+    workspaceRoot: string,
+    gitignoreMatcher: Ignore | null,
+    maxFiles: number,
+    maxTotalBytes: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    let fileCount = 0;
+    let totalBytes = 0;
+
+    const walk = async (currentRelDir: string): Promise<boolean> => {
+      signal?.throwIfAborted();
+      const dirFullPath = currentRelDir ? path.join(workspaceRoot, currentRelDir) : workspaceRoot;
+      const entries = await readdir(dirFullPath, { withFileTypes: true }).catch(() => []);
+
+      for (const entry of entries) {
+        signal?.throwIfAborted();
+        if (SNAPSHOT_EXCLUDED_ANYWHERE.has(entry.name) || entry.isSymbolicLink()) {
+          continue;
+        }
+        const relPosix = currentRelDir
+          ? `${toPosixRelativePath(currentRelDir)}/${entry.name}`
+          : entry.name;
+        if (isSnapshotExcludedPath(relPosix)) {
+          continue;
+        }
+        if (gitignoreMatcher) {
+          const checkTarget = entry.isDirectory() ? `${relPosix}/` : relPosix;
+          if (
+            gitignoreMatcher.ignores(checkTarget) &&
+            !isForceKeptInSnapshot(relPosix, entry.isDirectory())
+          ) {
+            continue;
+          }
+        }
+
+        if (entry.isDirectory()) {
+          if (!(await walk(relPosix))) {
+            return false;
+          }
+        } else if (entry.isFile()) {
+          fileCount += 1;
+          if (fileCount > maxFiles) {
+            return false;
+          }
+          const fullPath = path.join(workspaceRoot, relPosix);
+          const st = await stat(fullPath).catch(() => null);
+          if (st?.isFile()) {
+            totalBytes += st.size;
+            if (totalBytes > maxTotalBytes) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
+
+    return walk("");
+  }
+
   async #walkAndStore(
     workspaceRoot: string,
     currentRelDir: string,
     gitignoreMatcher: Ignore | null,
     blobsDir: string,
     outFiles: Record<string, { sha256: string; size: number; mode?: number }>,
+    signal?: AbortSignal,
   ): Promise<void> {
+    signal?.throwIfAborted();
     const dirFullPath = currentRelDir ? path.join(workspaceRoot, currentRelDir) : workspaceRoot;
     const entries = await readdir(dirFullPath, { withFileTypes: true });
 
     for (const entry of entries) {
+      signal?.throwIfAborted();
       if (SNAPSHOT_EXCLUDED_ANYWHERE.has(entry.name)) {
         continue;
       }
@@ -354,10 +554,15 @@ export class WorkspaceCheckpointStore {
       }
 
       if (entry.isDirectory()) {
-        await this.#walkAndStore(workspaceRoot, relPosix, gitignoreMatcher, blobsDir, outFiles);
+        await this.#walkAndStore(workspaceRoot, relPosix, gitignoreMatcher, blobsDir, outFiles, signal);
       } else if (entry.isFile()) {
         const fullPath = path.join(workspaceRoot, relPosix);
-        const stored = await storeFileIntoCasStream(fullPath, blobsDir);
+        const stored = await storeFileIntoCasStream(
+          fullPath,
+          blobsDir,
+          signal,
+          this.#statHashCache,
+        );
         outFiles[relPosix] = stored;
       }
     }
@@ -381,13 +586,88 @@ export class WorkspaceCheckpointStore {
 }
 
 /**
- * 分块流式计算文件 SHA-256 并同步写入不可变 CAS 存储桶（无 32MiB 上限，禁止静默吞掉落盘失败异常）
+ * 分块流式计算文件 SHA-256 并按需写入不可变 CAS 存储桶（无 32MiB 上限）：
+ * 1. 先查进程内 (mtimeMs, ctimeMs, size) 缓存并确认对象存在，命中即零读盘零写入；
+ * 2. 未命中缓存时先单遍流式求哈希，若 CAS 中已有同内容对象直接复用，彻底消除重复落盘与 fsync 放大；
+ * 3. 全程支持 AbortSignal，取消时立即中止流并清理临时文件。
  */
 async function storeFileIntoCasStream(
   sourceFullPath: string,
   blobsDir: string,
+  signal?: AbortSignal,
+  statHashCache?: Map<string, CheckpointStatHashCacheEntry>,
 ): Promise<{ readonly sha256: string; readonly size: number; readonly mode: number }> {
+  signal?.throwIfAborted();
   const fileStat = await stat(sourceFullPath);
+  const cacheKey = `${blobsDir}::${sourceFullPath}`;
+  const cached = statHashCache?.get(cacheKey);
+  if (
+    cached &&
+    cached.mtimeMs === fileStat.mtimeMs &&
+    cached.ctimeMs === fileStat.ctimeMs &&
+    cached.size === fileStat.size
+  ) {
+    const cachedBlobPath = path.join(blobsDir, cached.sha256.slice(0, 2), cached.sha256);
+    const cachedBlobStat = await stat(cachedBlobPath).catch(() => null);
+    if (cachedBlobStat && cachedBlobStat.isFile() && cachedBlobStat.size === cached.size) {
+      return { sha256: cached.sha256, size: cached.size, mode: fileStat.mode };
+    }
+  }
+
+  // 常规中小型文件（<= 4 MiB）单遍读入内存计算哈希并直接落盘，消除双遍读盘与逐文件 fsync 风暴
+  if (fileStat.size <= 4 * 1024 * 1024) {
+    const bytes = await readFile(sourceFullPath);
+    signal?.throwIfAborted();
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const bucketDir = path.join(blobsDir, sha256.slice(0, 2));
+    const blobPath = path.join(bucketDir, sha256);
+    const existingFast = await stat(blobPath).catch(() => null);
+    if (!existingFast || !existingFast.isFile() || existingFast.size !== bytes.byteLength) {
+      const stagingDir = path.join(blobsDir, "_staging");
+      await mkdir(stagingDir, { recursive: true });
+      const tempBlob = path.join(stagingDir, `${randomUUID()}.tmp`);
+      try {
+        await writeFile(tempBlob, bytes, { flag: "wx" });
+        await mkdir(bucketDir, { recursive: true });
+        try {
+          await rename(tempBlob, blobPath);
+        } catch (renameErr) {
+          const raced = await stat(blobPath).catch(() => null);
+          if (!raced || !raced.isFile() || raced.size !== bytes.byteLength) {
+            throw renameErr;
+          }
+        }
+      } finally {
+        await rm(tempBlob, { force: true }).catch(() => undefined);
+      }
+    }
+    statHashCache?.set(cacheKey, {
+      mtimeMs: fileStat.mtimeMs,
+      ctimeMs: fileStat.ctimeMs,
+      size: bytes.byteLength,
+      mode: fileStat.mode,
+      sha256,
+    });
+    return { sha256, size: bytes.byteLength, mode: fileStat.mode };
+  }
+
+  // > 4 MiB 大文件走流式分块计算 SHA-256 检查是否已命中既有 CAS 对象，命中则零磁盘写入直接返回
+  const preSha256 = await computeFileSha256StreamAbortable(sourceFullPath, signal);
+  const preBucketDir = path.join(blobsDir, preSha256.slice(0, 2));
+  const preBlobPath = path.join(preBucketDir, preSha256);
+  const existingFast = await stat(preBlobPath).catch(() => null);
+  if (existingFast && existingFast.isFile() && existingFast.size === fileStat.size) {
+    statHashCache?.set(cacheKey, {
+      mtimeMs: fileStat.mtimeMs,
+      ctimeMs: fileStat.ctimeMs,
+      size: fileStat.size,
+      mode: fileStat.mode,
+      sha256: preSha256,
+    });
+    return { sha256: preSha256, size: fileStat.size, mode: fileStat.mode };
+  }
+
+  signal?.throwIfAborted();
   const stagingDir = path.join(blobsDir, "_staging");
   await mkdir(stagingDir, { recursive: true });
   const tempBlob = path.join(stagingDir, `${randomUUID()}.tmp`);
@@ -405,8 +685,8 @@ async function storeFileIntoCasStream(
   });
 
   try {
-    await pipeline(reader, writer);
-    await fsyncFilePath(tempBlob);
+    await pipeline(reader, writer, ...(signal ? [{ signal }] : []));
+    signal?.throwIfAborted();
 
     const sha256 = hash.digest("hex");
     const bucketDir = path.join(blobsDir, sha256.slice(0, 2));
@@ -415,6 +695,13 @@ async function storeFileIntoCasStream(
     const existing = await stat(blobPath).catch(() => null);
     if (existing && existing.isFile() && existing.size === byteCount) {
       await rm(tempBlob, { force: true }).catch(() => undefined);
+      statHashCache?.set(cacheKey, {
+        mtimeMs: fileStat.mtimeMs,
+        ctimeMs: fileStat.ctimeMs,
+        size: byteCount,
+        mode: fileStat.mode,
+        sha256,
+      });
       return { sha256, size: byteCount, mode: fileStat.mode };
     }
 
@@ -428,10 +715,44 @@ async function storeFileIntoCasStream(
         throw renameErr;
       }
     }
+    statHashCache?.set(cacheKey, {
+      mtimeMs: fileStat.mtimeMs,
+      ctimeMs: fileStat.ctimeMs,
+      size: byteCount,
+      mode: fileStat.mode,
+      sha256,
+    });
     return { sha256, size: byteCount, mode: fileStat.mode };
   } finally {
     await rm(tempBlob, { force: true }).catch(() => undefined);
   }
+}
+
+/** 支持 AbortSignal 的流式 SHA-256 计算 */
+async function computeFileSha256StreamAbortable(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  return new Promise<string>((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    const onAbort = () => {
+      stream.destroy(
+        signal?.reason instanceof Error ? signal.reason : new Error("Snapshot aborted"),
+      );
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.once("error", (err) => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    stream.once("end", () => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(hash.digest("hex"));
+    });
+  });
 }
 
 /** 流式计算单个磁盘文件的 SHA-256，文件不存在时返回 null */

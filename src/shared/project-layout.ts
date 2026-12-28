@@ -60,6 +60,7 @@ export const SNAPSHOT_EXCLUDED_ROOT_PREFIXES = [
   ".meowa/local",
   ".meowa/raw",
   "dist",
+  "out",
   "build",
   ".next",
   ".turbo",

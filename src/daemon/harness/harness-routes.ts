@@ -6,7 +6,6 @@ import type { SqliteHarnessLedger } from "../infra/sqlite-ledger.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
 import type { CommitAndUndoCoordinator } from "./commit-and-undo-coordinator.js";
 import type { GameContextGraphService } from "./game-context-graph.js";
-import { runStandardGameHarnessEvalSuite } from "./game-eval-suite.js";
 import type { GameTuningService } from "./game-tuning-service.js";
 import type { GameTurnOrchestrator } from "./game-turn-orchestrator.js";
 import type { RolePipelineOrchestrator, PipelineBudgetSpec } from "./role-pipeline-orchestrator.js";
@@ -30,12 +29,11 @@ export function registerHarnessRoutes(
     readonly getApp: () => MeowaDaemonApp;
   },
 ): void {
-  // 查询工程当前全局单调 projectCommitSeq 与后继修订历史
+  // 查询工程当前全局单调 projectCommitSeq 与后继修订历史（纯只读查询，严禁在 GET 中触发全仓基线扫描与 node_modules 复制）
   fastify.get<{ Params: { projectId: string } }>(
     "/projects/:projectId/harness/revisions",
     async (request) => {
       const project = deps.projects.require(request.params.projectId);
-      await deps.commitUndo.ensureProjectBaselineInitialized(project.id, project.workspacePath);
       const latest = await deps.ledger.getLatestProjectRevision(project.id);
       const history = await deps.ledger.listProjectRevisionsAfter(project.id, 0);
       return {
@@ -159,10 +157,7 @@ export function registerHarnessRoutes(
     },
   );
 
-  // 运行 20 任务确定性游戏研发基准评测套件
-  fastify.post("/harness/eval-suite", async () => {
-    return runStandardGameHarnessEvalSuite(deps.getApp());
-  });
+  // 注：20 任务基准评测套件（runStandardGameHarnessEvalSuite）仅限测试套件离线调用，严禁挂在生产 HTTP 路由上污染用户真实 projects.json
 
   // 查询项目累计多轮对话的 Prompt Cache 命中率遥测指标
   fastify.get<{ Params: { projectId: string } }>(

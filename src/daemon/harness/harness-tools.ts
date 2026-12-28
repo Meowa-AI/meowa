@@ -33,10 +33,13 @@ export function createHarnessRegisteredTools(
   },
 ): RegisteredMeowaTool[] {
   return [
-    {
-      readOnlySafe: false,
-      definition: defineTool({
-        name: "godot_scene_txn",
+    // 纯 Web 工程不注入 Godot 场景事务与资产导入扫描工具，精简模型工具上下文
+    ...(project.engineKind !== "web"
+      ? [
+          {
+            readOnlySafe: false,
+            definition: defineTool({
+              name: "godot_scene_txn",
         label: "Godot Authoritative Scene Transaction",
         description:
           "Execute an atomic, CST-verified batch of Godot 4.6 scene operations (13 operations including add_node, create_inherited_scene, instance_scene, set_property, attach_script, connect_signal, delete_scene_file, rename_or_move_resource) without str_to_var or arbitrary @tool execution.",
@@ -162,6 +165,8 @@ export function createHarnessRegisteredTools(
         },
       }),
     },
+        ]
+      : []),
     ...(contextServices
       ? [
           {

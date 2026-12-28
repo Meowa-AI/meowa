@@ -81,6 +81,9 @@ export class SqliteHarnessLedger {
     });
 
     worker.on("error", (err) => {
+      if (this.#worker === worker) {
+        this.#worker = null;
+      }
       for (const waiter of this.#pending.values()) {
         waiter.reject(err);
       }
@@ -88,6 +91,9 @@ export class SqliteHarnessLedger {
     });
 
     worker.on("exit", (code) => {
+      if (this.#worker === worker) {
+        this.#worker = null;
+      }
       if (!this.#closed && code !== 0) {
         const err = new Error(`SQLite ledger worker exited unexpectedly (code=${String(code)})`);
         for (const waiter of this.#pending.values()) {
@@ -431,6 +437,13 @@ export class SqliteHarnessLedger {
     action: SqliteWorkerRequest["action"],
     payload?: Record<string, unknown>,
   ): Promise<T> {
+    if (this.#closed) {
+      throw new Error("SqliteHarnessLedger has been closed.");
+    }
+    // 若 Worker 因异常退出被清空，按需自动重启恢复而不是永久挂死
+    if (!this.#worker) {
+      await this.initialize();
+    }
     if (!this.#worker) {
       throw new Error("SqliteHarnessLedger has not been initialized.");
     }
@@ -444,9 +457,21 @@ export class SqliteHarnessLedger {
   ): Promise<T> {
     const requestId = randomUUID();
     return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.#pending.delete(requestId)) {
+          reject(new Error(`SQLite ledger worker call "${action}" timed out after 15000ms`));
+        }
+      }, 15_000);
+      timer.unref?.();
       this.#pending.set(requestId, {
-        resolve: resolve as (val: unknown) => void,
-        reject,
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val as T);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       worker.postMessage({
         requestId,

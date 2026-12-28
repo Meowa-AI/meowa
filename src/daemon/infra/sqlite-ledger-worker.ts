@@ -229,31 +229,21 @@ db.exec(`
 `);
 
 /**
- * 执行带掉电持久屏障的即时独占事务：
- * 严格在 BEGIN IMMEDIATE 开启前（事务外）将 synchronous 提升为 FULL，提交完成后恢复为 NORMAL。
+ * 执行即时独占事务（依赖 WAL + synchronous=NORMAL 保障进程崩溃一致性，避免高频操作反复切换 PRAGMA FULL 引发磁盘刷盘风暴）。
  */
 function runDurableImmediateTransaction<T>(fn: () => T): T {
-  db.exec("PRAGMA synchronous = FULL;");
+  db.exec("BEGIN IMMEDIATE;");
   try {
-    db.exec("BEGIN IMMEDIATE;");
+    const out = fn();
+    db.exec("COMMIT;");
+    return out;
+  } catch (err) {
     try {
-      const out = fn();
-      db.exec("COMMIT;");
-      return out;
-    } catch (err) {
-      try {
-        db.exec("ROLLBACK;");
-      } catch {
-        // 忽略已自动回滚状态
-      }
-      throw err;
-    }
-  } finally {
-    try {
-      db.exec("PRAGMA synchronous = NORMAL;");
+      db.exec("ROLLBACK;");
     } catch {
-      // 关闭期忽略
+      // 忽略已自动回滚状态
     }
+    throw err;
   }
 }
 

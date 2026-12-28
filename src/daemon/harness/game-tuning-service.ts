@@ -330,6 +330,8 @@ export class GameTuningService {
           projectId: params.project.id,
           workspaceRoot: params.project.workspacePath,
           sourceKind: "workshop_save",
+          onlyIfInitialized: true,
+          changedPaths: [relPath],
         });
 
         return {

@@ -55,17 +55,58 @@ export class ImmutableCasStore {
   }
 
   /**
-   * 将磁盘文件流式封存入不可变 CAS（含文件 fsync 与父目录持久屏障）：
-   * 先单遍流式计算 SHA-256 探测是否已命中现有 CAS 对象（命中则零磁盘写放大直接返回），未命中时才写同卷临时文件落盘！
+   * 将磁盘文件封存入不可变 CAS：
+   * - <= 4 MiB 常规文件单遍读入内存计算 SHA-256，命中直接零写盘返回，未命中单次落盘，消除双遍读盘放大；
+   * - > 4 MiB 大文件继续走流式分块哈希与流式拷贝，避免撑爆堆内存；
+   * - 默认仅在 durable=true 时执行逐文件 fsync（避免批量扫描时在 Windows NTFS 上触发数千次同步刷盘阻塞）。
    */
   async storeFile(
     sourcePath: string,
-    options?: { readonly outOfBand?: boolean },
+    options?: { readonly outOfBand?: boolean; readonly durable?: boolean },
   ): Promise<{ readonly sha256: string; readonly size: number; readonly mode: number }> {
     await this.initialize();
     const lst = await lstat(sourcePath);
     if (!lst.isFile() || lst.isSymbolicLink()) {
       throw new Error(`CAS refuses non-regular or symlink file: ${sourcePath}`);
+    }
+
+    const rootDir = options?.outOfBand ? this.#oobDir : this.#blobsDir;
+    const durable = options?.durable === true;
+
+    // 常规中小型文件（<= 4 MiB）单次读取，消除读两遍的 I/O 放大
+    if (lst.size <= 4 * 1024 * 1024) {
+      const bytes = await readFile(sourcePath);
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const targetBucket = path.join(rootDir, sha256.slice(0, 2));
+      const targetFinal = path.join(targetBucket, sha256);
+
+      const existingFast = await stat(targetFinal).catch(() => null);
+      if (existingFast && existingFast.isFile() && existingFast.size === bytes.byteLength) {
+        return { sha256, size: bytes.byteLength, mode: lst.mode };
+      }
+
+      const tempFile = path.join(this.#stagingDir, `${randomUUID()}.tmp`);
+      try {
+        const fh = await open(tempFile, "wx");
+        try {
+          await fh.writeFile(bytes);
+          if (durable) await fh.sync();
+        } finally {
+          await fh.close();
+        }
+        await mkdir(targetBucket, { recursive: true });
+        try {
+          await rename(tempFile, targetFinal);
+        } catch (err) {
+          const raced = await stat(targetFinal).catch(() => null);
+          if (!raced || !raced.isFile() || raced.size !== bytes.byteLength) {
+            throw err;
+          }
+        }
+        return { sha256, size: bytes.byteLength, mode: lst.mode };
+      } finally {
+        await rm(tempFile, { force: true }).catch(() => undefined);
+      }
     }
 
     const preHash = createHash("sha256");
@@ -82,7 +123,6 @@ export class ImmutableCasStore {
     });
 
     const preSha256 = preHash.digest("hex");
-    const rootDir = options?.outOfBand ? this.#oobDir : this.#blobsDir;
     const bucketDir = path.join(rootDir, preSha256.slice(0, 2));
     const finalPath = path.join(bucketDir, preSha256);
 
@@ -105,7 +145,9 @@ export class ImmutableCasStore {
 
     try {
       await pipeline(reader, writer);
-      await fsyncRegularFile(tempFile);
+      if (durable) {
+        await fsyncRegularFile(tempFile);
+      }
 
       const sha256 = hash.digest("hex");
       const targetBucket = path.join(rootDir, sha256.slice(0, 2));
@@ -125,7 +167,9 @@ export class ImmutableCasStore {
           throw err;
         }
       }
-      await fsyncDirectoryBestEffort(targetBucket);
+      if (durable) {
+        await fsyncDirectoryBestEffort(targetBucket);
+      }
       return { sha256, size, mode: lst.mode };
     } finally {
       await rm(tempFile, { force: true }).catch(() => undefined);
@@ -226,22 +270,43 @@ export class ImmutableCasStore {
   }
 
   /**
-   * 将不可变 CAS 对象物化至目标路径（优先尝试内核 CoW 块克隆，不支持时独立字节拷贝 + fsync）：
-   * 严禁使用 fs.link 硬链接或符号链接暴露 CAS 对象！
+   * 将不可变 CAS 对象物化至目标路径（优先尝试内核 CoW 块克隆，不支持时独立字节拷贝）：
+   * - 严禁使用 fs.link 硬链接或符号链接暴露 CAS 对象；
+   * - 仅在 durable=true（主工作区置换暂存）时执行逐文件 fsync，临时候选区物化跳过冗余刷盘屏障。
    */
-  async materializeBlobToFile(sha256: string, destFilePath: string): Promise<{ readonly usedReflink: boolean }> {
+  async materializeBlobToFile(
+    sha256: string,
+    destFilePath: string,
+    options?: { readonly durable?: boolean },
+  ): Promise<{ readonly usedReflink: boolean }> {
     const srcPath = this.resolveBlobPath(sha256);
     await mkdir(path.dirname(destFilePath), { recursive: true });
     const cloned = await copyFilePreferReflink(srcPath, destFilePath, this.#reflinkSupported, (ok) => {
       this.#reflinkSupported = ok;
     });
-    await fsyncRegularFile(destFilePath);
+    if (options?.durable === true) {
+      await fsyncRegularFile(destFilePath);
+    }
     const verifyStat = await lstat(destFilePath);
     if (verifyStat.isSymbolicLink() || verifyStat.nlink !== 1) {
       await rm(destFilePath, { force: true }).catch(() => undefined);
       throw new Error(`Materialized file violated nlink == 1 invariant: ${destFilePath}`);
     }
     return { usedReflink: cloned };
+  }
+
+  /** 清理上次异常中断残留在 _staging 目录中的半截临时文件 */
+  async sweepStaging(): Promise<number> {
+    if (!existsSync(this.#stagingDir)) return 0;
+    const entries = await readdir(this.#stagingDir, { withFileTypes: true }).catch(() => []);
+    let removed = 0;
+    for (const entry of entries) {
+      await rm(path.join(this.#stagingDir, entry.name), { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+      removed += 1;
+    }
+    return removed;
   }
 
   /** 列举当前 CAS blobs 根目录下的全部常规对象及其字节大小（供独立库容量统计与引用计数 GC 使用） */

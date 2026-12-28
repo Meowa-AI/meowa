@@ -11,6 +11,7 @@ import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import ignore, { type Ignore } from "ignore";
 import {
   isProtectedGodotAssetPath,
   isUnifiedHarnessExcluded,
@@ -21,7 +22,11 @@ import {
   type UndoSagaStage,
   type VerificationReceipt,
 } from "../../shared/harness-contracts.js";
-import { PROJECT_PATHS, toPosixRelativePath } from "../../shared/project-layout.js";
+import {
+  isForceKeptInSnapshot,
+  PROJECT_PATHS,
+  toPosixRelativePath,
+} from "../../shared/project-layout.js";
 import {
   capturePosixDirectoryChain,
   computeFileSha256,
@@ -182,26 +187,64 @@ export class CommitAndUndoCoordinator {
 
   /**
    * 登记非 AI 对话来源的直接工作台保存（如画布/子工坊保存 workshop_save、云端资产落盘 cloud_materialize），
-   * 推进全局单调 projectCommitSeq，保证后续单会话 Undo 能准确拦截跨来源后继修订！
+   * 推进全局单调 projectCommitSeq，保证后续单会话 Undo 能准确拦截跨来源后继修订：
+   * - 当 onlyIfInitialized=true 且项目尚未建立 Harness 基线时直接返回 0（普通直连项目零全仓扫描与零 node_modules 复制开销）；
+   * - 当传入 changedPaths 且已有基线清单时，仅增量更新变更路径，避免每次保存重扫整仓与复制依赖树。
    */
   async recordDirectWorkspaceSaveRevision(params: {
     readonly projectId: string;
     readonly workspaceRoot: string;
     readonly sourceKind: Exclude<CommitSourceKind, "ai_turn">;
+    readonly onlyIfInitialized?: boolean;
+    readonly changedPaths?: readonly string[];
   }): Promise<number> {
     return this.coordinator.runExclusive(params.workspaceRoot, async () => {
-      const base = await this.ensureProjectBaselineInitialized(
-        params.projectId,
-        params.workspaceRoot,
-      );
-      const latest = await this.ledger.getLatestProjectRevision(params.projectId);
-      const expectedParent = latest ? latest.commit_seq : base.commitSeq;
-      const scanned = await this.scanWorkspaceManifest(params.workspaceRoot);
-      const treeCasSha = await this.cas.storeJson(scanned);
-      const depsDigest = await this.candidates.sealAndBindCandidateDeps(
-        params.projectId,
-        params.workspaceRoot,
-      );
+      const existingLatest = await this.ledger.getLatestProjectRevision(params.projectId);
+      if (params.onlyIfInitialized && !existingLatest) {
+        return 0;
+      }
+
+      let expectedParent: number;
+      let nextManifest: Record<string, HarnessEntryState>;
+      let depsDigest: string | undefined;
+
+      if (existingLatest && params.changedPaths && params.changedPaths.length > 0) {
+        // 增量更新已有基线清单中的少量变更路径，零全仓扫描、零 node_modules 复制
+        expectedParent = existingLatest.commit_seq;
+        const prevManifest = await this.cas.readJson<Record<string, HarnessEntryState>>(
+          existingLatest.tree_cas_sha256,
+        );
+        nextManifest = { ...prevManifest };
+        for (const rawRel of params.changedPaths) {
+          const relPosix = toPosixRelativePath(rawRel);
+          if (!relPosix || isUnifiedHarnessExcluded(relPosix)) continue;
+          const full = path.join(params.workspaceRoot, relPosix);
+          if (existsSync(full)) {
+            const sealed = await this.cas.storeFile(full);
+            nextManifest[relPosix] = {
+              kind: "present",
+              sha256: sealed.sha256,
+              size: sealed.size,
+              mode: sealed.mode,
+            };
+          } else {
+            delete nextManifest[relPosix];
+          }
+        }
+        depsDigest = existingLatest.deps_tree_digest ?? undefined;
+      } else {
+        const base = await this.ensureProjectBaselineInitialized(
+          params.projectId,
+          params.workspaceRoot,
+        );
+        const latest = await this.ledger.getLatestProjectRevision(params.projectId);
+        expectedParent = latest ? latest.commit_seq : base.commitSeq;
+        nextManifest = await this.scanWorkspaceManifest(params.workspaceRoot);
+        // 常规工作台保存不触发整树 node_modules 复制与哈希，沿用既有 depsDigest 即可
+        depsDigest = latest?.deps_tree_digest ?? undefined;
+      }
+
+      const treeCasSha = await this.cas.storeJson(nextManifest);
       const committed = await this.ledger.finalizeCommitRevision({
         projectId: params.projectId,
         expectedParentSeq: expectedParent,
@@ -363,7 +406,7 @@ export class CommitAndUndoCoordinator {
 
           if ((!pre || pre.kind === "absent") && post?.kind === "present") {
             const stagedFile = path.join(stagingRoot, relPath);
-            await this.cas.materializeBlobToFile(post.sha256, stagedFile);
+            await this.cas.materializeBlobToFile(post.sha256, stagedFile, { durable: true });
             swapOps.push({
               kind: "create",
               relPath,
@@ -379,7 +422,7 @@ export class CommitAndUndoCoordinator {
             });
           } else if (pre?.kind === "present" && post?.kind === "present") {
             const stagedFile = path.join(stagingRoot, relPath);
-            await this.cas.materializeBlobToFile(post.sha256, stagedFile);
+            await this.cas.materializeBlobToFile(post.sha256, stagedFile, { durable: true });
             swapOps.push({
               kind: "overwrite",
               relPath,
@@ -670,7 +713,7 @@ export class CommitAndUndoCoordinator {
 
         if ((!cur || cur.kind === "absent") && dst?.kind === "present") {
           const stagedFile = path.join(stagingRoot, relPath);
-          await this.cas.materializeBlobToFile(dst.sha256, stagedFile);
+          await this.cas.materializeBlobToFile(dst.sha256, stagedFile, { durable: true });
           swapOps.push({
             kind: "create",
             relPath,
@@ -686,7 +729,7 @@ export class CommitAndUndoCoordinator {
           });
         } else if (cur?.kind === "present" && dst?.kind === "present") {
           const stagedFile = path.join(stagingRoot, relPath);
-          await this.cas.materializeBlobToFile(dst.sha256, stagedFile);
+          await this.cas.materializeBlobToFile(dst.sha256, stagedFile, { durable: true });
           swapOps.push({
             kind: "overwrite",
             relPath,
@@ -840,16 +883,33 @@ export class CommitAndUndoCoordinator {
     });
   }
 
-  /** 按单一排除规则扫描工作区当前全量受保护文件清单 */
-  async scanWorkspaceManifest(workspaceRoot: string): Promise<Record<string, HarnessEntryState>> {
+  /** 按单一排除规则与根 .gitignore 扫描工作区当前全量受保护文件清单（支持可选 AbortSignal） */
+  async scanWorkspaceManifest(
+    workspaceRoot: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, HarnessEntryState>> {
+    signal?.throwIfAborted();
     const out: Record<string, HarnessEntryState> = {};
+    const gitignoreMatcher = await loadRootGitignoreForCoordinator(workspaceRoot);
     const walk = async (relDir: string): Promise<void> => {
+      signal?.throwIfAborted();
       const fullDir = relDir ? path.join(workspaceRoot, relDir) : workspaceRoot;
       const entries = await readdir(fullDir, { withFileTypes: true }).catch(() => []);
       for (const e of entries) {
+        signal?.throwIfAborted();
         if (e.isSymbolicLink()) continue;
         const relPosix = relDir ? `${toPosixRelativePath(relDir)}/${e.name}` : e.name;
         if (isUnifiedHarnessExcluded(relPosix)) continue;
+        // 统一尊重根 .gitignore（保留 .meowa/canvas 与 .meowa/sources），防止误扫大型本地忽略目录
+        if (gitignoreMatcher) {
+          const checkTarget = e.isDirectory() ? `${relPosix}/` : relPosix;
+          if (
+            gitignoreMatcher.ignores(checkTarget) &&
+            !isForceKeptInSnapshot(relPosix, e.isDirectory())
+          ) {
+            continue;
+          }
+        }
         const fullPath = path.join(fullDir, e.name);
         if (e.isDirectory()) {
           await walk(relPosix);
@@ -1130,6 +1190,15 @@ export class CommitAndUndoCoordinator {
     }
 
     return { ok: true, mergedManifest: merged };
+  }
+}
+
+async function loadRootGitignoreForCoordinator(workspaceRoot: string): Promise<Ignore | null> {
+  try {
+    const raw = await readFile(path.join(workspaceRoot, ".gitignore"), "utf8");
+    return ignore().add(raw);
+  } catch {
+    return null;
   }
 }
 

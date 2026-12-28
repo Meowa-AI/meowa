@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import ignore, { type Ignore } from "ignore";
 import {
   resolveProjectCloudId,
   type ProjectCloudBinding,
@@ -12,6 +13,8 @@ import {
   type WorkspaceFileNode,
 } from "../../shared/contracts.js";
 import {
+  isForceKeptInSnapshot,
+  isSnapshotExcludedPath,
   PROJECT_PATHS,
   SNAPSHOT_EXCLUDED_ANYWHERE,
   toPosixRelativePath,
@@ -454,13 +457,27 @@ async function detectProjectEngine(workspaceRoot: string): Promise<ProjectEngine
   return "godot";
 }
 
+async function loadProjectRootGitignore(workspaceRoot: string): Promise<Ignore | null> {
+  try {
+    const raw = await readFile(path.join(workspaceRoot, ".gitignore"), "utf8");
+    return ignore().add(raw);
+  } catch {
+    return null;
+  }
+}
+
 async function scanDirectoryTree(
   workspaceRoot: string,
   relDir: string,
   depth: number,
   maxDepth: number,
+  gitignoreMatcher?: Ignore | null,
 ): Promise<readonly WorkspaceFileNode[]> {
   if (depth >= maxDepth) return [];
+  const matcher =
+    gitignoreMatcher === undefined
+      ? await loadProjectRootGitignore(workspaceRoot)
+      : gitignoreMatcher;
   const fullDir = relDir ? path.join(workspaceRoot, relDir) : workspaceRoot;
   const entries = await readdir(fullDir, { withFileTypes: true }).catch(() => []);
   const nodes: WorkspaceFileNode[] = [];
@@ -475,11 +492,24 @@ async function scanDirectoryTree(
       continue;
     }
     const childRel = relDir ? `${toPosixRelativePath(relDir)}/${entry.name}` : entry.name;
-    if (childRel === PROJECT_PATHS.localTransientDir) {
+    // 跳过构建产物、临时/原图目录及 .gitignore 忽略的大型本地目录（保留 .meowa/canvas 与 .meowa/sources）
+    if (isSnapshotExcludedPath(childRel)) {
       continue;
     }
+    if (matcher) {
+      const checkTarget = entry.isDirectory() ? `${childRel}/` : childRel;
+      if (matcher.ignores(checkTarget) && !isForceKeptInSnapshot(childRel, entry.isDirectory())) {
+        continue;
+      }
+    }
     if (entry.isDirectory()) {
-      const children = await scanDirectoryTree(workspaceRoot, childRel, depth + 1, maxDepth);
+      const children = await scanDirectoryTree(
+        workspaceRoot,
+        childRel,
+        depth + 1,
+        maxDepth,
+        matcher,
+      );
       nodes.push({
         name: entry.name,
         relativePath: childRel,

@@ -3,9 +3,14 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import ignore, { type Ignore } from "ignore";
 import type { GameDataTableDocument } from "../../shared/canvas-contract.js";
 import { isUnifiedHarnessExcluded } from "../../shared/harness-contracts.js";
-import { PROJECT_PATHS, toPosixRelativePath } from "../../shared/project-layout.js";
+import {
+  isForceKeptInSnapshot,
+  PROJECT_PATHS,
+  toPosixRelativePath,
+} from "../../shared/project-layout.js";
 import { parseTscnSceneTree } from "../godot/tscn-parser.js";
 
 export type GameGraphNodeKind =
@@ -60,6 +65,7 @@ export class GameContextGraphService {
     const edges: GameContextGraphEdge[] = [];
     const diagnostics: GameContextGraphDiagnostic[] = [];
     const existingFiles = new Set<string>();
+    const gitignoreMatcher = await loadGraphRootGitignore(workspaceRoot);
 
     const walkCollect = async (relDir: string): Promise<void> => {
       const fullDir = relDir ? path.join(workspaceRoot, relDir) : workspaceRoot;
@@ -68,6 +74,15 @@ export class GameContextGraphService {
         if (entry.isSymbolicLink()) continue;
         const relPosix = relDir ? `${toPosixRelativePath(relDir)}/${entry.name}` : entry.name;
         if (isUnifiedHarnessExcluded(relPosix)) continue;
+        if (gitignoreMatcher) {
+          const checkTarget = entry.isDirectory() ? `${relPosix}/` : relPosix;
+          if (
+            gitignoreMatcher.ignores(checkTarget) &&
+            !isForceKeptInSnapshot(relPosix, entry.isDirectory())
+          ) {
+            continue;
+          }
+        }
         if (entry.isDirectory()) {
           await walkCollect(relPosix);
         } else if (entry.isFile()) {
@@ -344,5 +359,14 @@ export class GameContextGraphService {
       downstreamEdges,
       diagnostics: graph.diagnostics,
     };
+  }
+}
+
+async function loadGraphRootGitignore(workspaceRoot: string): Promise<Ignore | null> {
+  try {
+    const raw = await readFile(path.join(workspaceRoot, ".gitignore"), "utf8");
+    return ignore().add(raw);
+  } catch {
+    return null;
   }
 }

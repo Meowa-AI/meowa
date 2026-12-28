@@ -609,8 +609,17 @@ export function wrapUserPromptWithTurnEnvelope(params: {
     prefixes.push(
       "<mode_switch>PLAN_ONLY: Read-only exploration and architecture planning. Mutating tools and shell commands are strictly blocked by the host.</mode_switch>",
     );
-  } else if (params.previousMode === "plan") {
-    prefixes.push("<mode_switch>DEFAULT_BUILD: Mutating and verification tools are now active.</mode_switch>");
+  } else if (params.mode === "review" && params.previousMode !== "review") {
+    prefixes.push(
+      "<mode_switch>REQUEST_REVIEW: File edits, shell commands, and mutating tools require explicit user review before execution. Keep actions focused and clear.</mode_switch>",
+    );
+  } else if (
+    (params.mode === "full-access" || params.mode === "default") &&
+    (params.previousMode === "plan" || params.previousMode === "review")
+  ) {
+    prefixes.push(
+      "<mode_switch>FULL_ACCESS: Mutating and verification tools are active without per-action review prompts.</mode_switch>",
+    );
   }
 
   if (params.restoreNoticeCommitSeq !== undefined) {

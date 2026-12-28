@@ -15,6 +15,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import ignore, { type Ignore } from "ignore";
 import {
   isProtectedGodotAssetPath,
   isUnifiedHarnessExcluded,
@@ -22,6 +23,7 @@ import {
 } from "../../shared/harness-contracts.js";
 import {
   DEFAULT_CANDIDATE_COPY_WARN_BYTES,
+  isForceKeptInSnapshot,
   toPosixRelativePath,
 } from "../../shared/project-layout.js";
 import {
@@ -149,11 +151,14 @@ export class CandidateWorkspaceManager {
     readonly tier?: CandidateMaterializationTier;
     readonly lazyBinaryThresholdBytes?: number;
     readonly copyWarnThresholdBytes?: number;
+    readonly signal?: AbortSignal;
   }): Promise<MaterializedCandidateWorkspace> {
+    params.signal?.throwIfAborted();
     const tier: CandidateMaterializationTier = params.tier ?? "lazy_overlay";
     const lazyThreshold =
       params.lazyBinaryThresholdBytes ?? DEFAULT_LAZY_BINARY_THRESHOLD_BYTES;
     const realMain = await realpath(params.mainWorkspaceRoot);
+    const gitignoreMatcher = await loadRootGitignoreForHarness(realMain);
     const slotFolder = params.stableSlotId?.trim() || params.runId;
     const candidateRoot = path.join(this.#candidatesBaseDir, params.projectId, slotFolder, "tree");
     const ephemeralTempDir = path.join(this.#candidatesBaseDir, params.projectId, slotFolder, "tmp");
@@ -174,14 +179,26 @@ export class CandidateWorkspaceManager {
     let usedReflink = false;
 
     const walk = async (relDir: string): Promise<void> => {
+      params.signal?.throwIfAborted();
       const fullSrcDir = relDir ? path.join(realMain, relDir) : realMain;
       const entries = await readdir(fullSrcDir, { withFileTypes: true });
 
       for (const entry of entries) {
+        params.signal?.throwIfAborted();
         if (entry.isSymbolicLink()) continue;
         const relPosix = relDir ? `${toPosixRelativePath(relDir)}/${entry.name}` : entry.name;
         if (isUnifiedHarnessExcluded(relPosix)) {
           continue;
+        }
+        // 统一尊重工程根 .gitignore（同时强制保留 .meowa/canvas 与 .meowa/sources），防止误扫大型本地缓存目录
+        if (gitignoreMatcher) {
+          const checkTarget = entry.isDirectory() ? `${relPosix}/` : relPosix;
+          if (
+            gitignoreMatcher.ignores(checkTarget) &&
+            !isForceKeptInSnapshot(relPosix, entry.isDirectory())
+          ) {
+            continue;
+          }
         }
 
         const srcFullPath = path.join(fullSrcDir, entry.name);
@@ -434,22 +451,41 @@ export class CandidateWorkspaceManager {
   /**
    * 冻结前为 Web 游戏候选区装配或固化不可变依赖缓存，并计算确定性 depsTreeDigest：
    * 验证期与合回期通过同一份 depsTreeDigest 成对切换锁文件与 node_modules。
+   * 注意：当 allowMaterializeFromCache=false 时，若候选区本身未生成 node_modules 则严禁从缓存整树拷入再销毁。
    */
   async sealAndBindCandidateDeps(
     projectId: string,
     candidateRoot: string,
+    options?: { readonly allowMaterializeFromCache?: boolean },
   ): Promise<string | undefined> {
     const lockDigest = await computeLockfileSetDigest(candidateRoot);
     if (!lockDigest) return undefined;
 
     const candidateNm = path.join(candidateRoot, "node_modules");
     const cacheDir = path.join(this.#depsCacheBaseDir, projectId, lockDigest);
+    const onReflinkProbe = (ok: boolean) => {
+      this.#reflinkSupportCache = ok;
+    };
 
-    if (!existsSync(candidateNm) && existsSync(cacheDir)) {
-      await copyDirectoryTreeNoHardlink(cacheDir, candidateNm, this.#reflinkSupportCache);
+    if (
+      options?.allowMaterializeFromCache !== false &&
+      !existsSync(candidateNm) &&
+      existsSync(cacheDir)
+    ) {
+      await copyDirectoryTreeNoHardlink(
+        cacheDir,
+        candidateNm,
+        this.#reflinkSupportCache,
+        onReflinkProbe,
+      );
     } else if (existsSync(candidateNm) && !existsSync(cacheDir)) {
       const tempCache = `${cacheDir}.${randomUUID()}.tmp`;
-      await copyDirectoryTreeNoHardlink(candidateNm, tempCache, this.#reflinkSupportCache);
+      await copyDirectoryTreeNoHardlink(
+        candidateNm,
+        tempCache,
+        this.#reflinkSupportCache,
+        onReflinkProbe,
+      );
       await mkdir(path.dirname(cacheDir), { recursive: true });
       await rename(tempCache, cacheDir).catch(async () => {
         await rm(tempCache, { recursive: true, force: true }).catch(() => undefined);
@@ -494,7 +530,14 @@ export class CandidateWorkspaceManager {
     const targetNm = path.join(mainWorkspaceRoot, "node_modules");
 
     await mkdir(path.dirname(stagingNm), { recursive: true });
-    await copyDirectoryTreeNoHardlink(cacheDir, stagingNm, this.#reflinkSupportCache);
+    await copyDirectoryTreeNoHardlink(
+      cacheDir,
+      stagingNm,
+      this.#reflinkSupportCache,
+      (ok) => {
+        this.#reflinkSupportCache = ok;
+      },
+    );
     const verifyStagedDigest = await computeDirectoryTreeDigest(stagingNm);
     if (verifyStagedDigest !== expectedNmDigest) {
       await rm(stagingNm, { recursive: true, force: true }).catch(() => undefined);
@@ -568,14 +611,16 @@ export class CandidateWorkspaceManager {
       };
     }
 
-    // 2. 固化 Web 依赖摘要（若包含锁文件）
+    // 2. 固化 Web 依赖摘要：仅当候选区实际存在 node_modules 或锁文件时计算，严禁在销毁候选区前从 deps-cache 回拷整树 node_modules
     const depsTreeDigest = await this.sealAndBindCandidateDeps(
       params.projectId,
       params.candidateRoot,
+      { allowMaterializeFromCache: false },
     );
 
-    // 3. 按单一排除规则封存已物化候选文件进不可变 CAS（目录枚举异常转 conflict，严禁当作空目录吞没！）
+    // 3. 按单一排除规则 + 根 .gitignore 封存已物化候选文件进不可变 CAS（目录枚举异常转 conflict，严禁当作空目录吞没！）
     const frozenManifest: Record<string, HarnessEntryState> = {};
+    const gitignoreMatcher = await loadRootGitignoreForHarness(params.candidateRoot);
     try {
       const walk = async (relDir: string): Promise<void> => {
         const fullDir = relDir ? path.join(params.candidateRoot, relDir) : params.candidateRoot;
@@ -583,6 +628,15 @@ export class CandidateWorkspaceManager {
         for (const entry of entries) {
           const relPosix = relDir ? `${toPosixRelativePath(relDir)}/${entry.name}` : entry.name;
           if (isUnifiedHarnessExcluded(relPosix)) continue;
+          if (gitignoreMatcher) {
+            const checkTarget = entry.isDirectory() ? `${relPosix}/` : relPosix;
+            if (
+              gitignoreMatcher.ignores(checkTarget) &&
+              !isForceKeptInSnapshot(relPosix, entry.isDirectory())
+            ) {
+              continue;
+            }
+          }
           const fullPath = path.join(fullDir, entry.name);
           if (entry.isDirectory()) {
             await walk(relPosix);
@@ -752,6 +806,32 @@ export class CandidateWorkspaceManager {
     await this.setCandidateReadOnly(runDir, false).catch(() => undefined);
     await rm(runDir, { recursive: true, force: true }).catch(() => undefined);
   }
+
+  /** 启动期清理上次异常退出残留的工程外候选区目录，防止 C 盘持续堆积 */
+  async sweepOrphanCandidates(): Promise<number> {
+    if (!existsSync(this.#candidatesBaseDir)) return 0;
+    const projectDirs = await readdir(this.#candidatesBaseDir, { withFileTypes: true }).catch(
+      () => [],
+    );
+    let removed = 0;
+    for (const pDir of projectDirs) {
+      if (!pDir.isDirectory()) continue;
+      const fullProj = path.join(this.#candidatesBaseDir, pDir.name);
+      await this.setCandidateReadOnly(fullProj, false).catch(() => undefined);
+      await rm(fullProj, { recursive: true, force: true }).catch(() => undefined);
+      removed += 1;
+    }
+    return removed;
+  }
+}
+
+async function loadRootGitignoreForHarness(workspaceRoot: string): Promise<Ignore | null> {
+  try {
+    const raw = await readFile(path.join(workspaceRoot, ".gitignore"), "utf8");
+    return ignore().add(raw);
+  } catch {
+    return null;
+  }
 }
 
 function assertPathInsideCandidateRoot(candidateRoot: string, relPath: string): string {
@@ -805,18 +885,24 @@ async function copyDirectoryTreeNoHardlink(
   srcDir: string,
   destDir: string,
   reflinkHint: boolean | null,
+  onReflinkProbe?: (supported: boolean) => void,
 ): Promise<void> {
   await mkdir(destDir, { recursive: true });
   const entries = await readdir(srcDir, { withFileTypes: true });
+  let localHint = reflinkHint;
+  const wrappedProbe = (ok: boolean) => {
+    localHint = ok;
+    onReflinkProbe?.(ok);
+  };
   for (const entry of entries) {
     const srcFull = path.join(srcDir, entry.name);
     const destFull = path.join(destDir, entry.name);
     const st = await lstat(srcFull);
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
-      await copyDirectoryTreeNoHardlink(srcFull, destFull, reflinkHint);
+      await copyDirectoryTreeNoHardlink(srcFull, destFull, localHint, wrappedProbe);
     } else if (st.isFile()) {
-      await copyFilePreferReflink(srcFull, destFull, reflinkHint);
+      await copyFilePreferReflink(srcFull, destFull, localHint, wrappedProbe);
     }
   }
 }

@@ -3,8 +3,8 @@
 import { toPosixRelativePath } from "./project-layout.js";
 
 /**
- * 单一排除规则源（100% 对齐 AGENTS.md 红线与 game-harness-spec.md）：
- * 候选基线物化、工程修订快照、Shadow Git、验证输入清单、受保护路径终核、正向合回与 Undo 写集枚举统一调用此规则。
+ * 单一排除规则源（100% 对齐 AGENTS.md 红线与 project-layout.ts）：
+ * 候选基线物化、工程修订快照、验证输入清单、受保护路径终核、正向合回与 Undo 写集枚举统一调用此规则。
  */
 export const UNIFIED_EXCLUDED_PREFIXES = [
   ".meowa/local/",
@@ -13,6 +13,11 @@ export const UNIFIED_EXCLUDED_PREFIXES = [
   ".godot/",
   "dist/",
   "out/",
+  "build/",
+  ".next/",
+  ".turbo/",
+  ".cache/",
+  "release/",
 ] as const;
 
 /** 判断工程相对路径是否属于统一排除集合（覆盖根级与嵌套子工程的 .godot / node_modules / .git） */
