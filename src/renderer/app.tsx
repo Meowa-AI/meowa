@@ -5,25 +5,32 @@ import {
   ChevronRight,
   ClipboardList,
   FolderOpen,
+  ImagePlus,
   Images,
   LayoutDashboard,
+  Loader2,
   Package,
-  ShieldAlert,
   Square,
+  X,
 } from "lucide-react";
 import {
+  isAgentAccessMode,
+  isAgentReasoningLevel,
   isProjectTrustedToRun,
   resolveProjectCloudId,
+  type AgentAccessMode,
+  type AgentApprovalDecision,
   type AgentModelRef,
   type AgentModelSummary,
+  type AgentReasoningLevel,
   type ConversationDetail,
   type ConversationSummary,
   type ModelProviderSummary,
   type ProjectState,
-  type PromptMode,
   type TurnCheckpointInfo,
   type UiThemeMode,
   type UndoDirtyHazard,
+  type UserPromptAttachment,
 } from "../shared/contracts.js";
 import type { CloudCanvasProjectSummary } from "../shared/cloud-v2-contract.js";
 import {
@@ -48,7 +55,13 @@ import type {
   WorkbenchTabId,
 } from "./components/WorkbenchPanel.js";
 import { ChatTimeline } from "./components/ChatTimeline.js";
-import { TrustGateModal } from "./components/TrustGateModal.js";
+import { AccessModeSelector } from "./components/AccessModeSelector.js";
+import { ApprovalRequestCard } from "./components/ApprovalRequestCard.js";
+import {
+  buildModelKey,
+  getSelectableReasoningLevels,
+  ModelEffortSelector,
+} from "./components/ModelEffortSelector.js";
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
 
 // 非首屏重型工作台与设置面板按需懒加载，显著减小首屏 JS 体积并加快冷启动首帧渲染
@@ -109,7 +122,6 @@ export function StudioApp(): React.ReactElement {
   // 图标栏账号按钮发起的 Meowa 账号登录是否进行中
   const [accountSigningIn, setAccountSigningIn] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
-  const [trustModalOpen, setTrustModalOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ProjectDeleteTarget | null>(null);
   // 本地守护进程运行健康状态（崩溃或断开时显示一键重启恢复横幅，并在重启就绪后重建 SSE 连接）
   const [daemonDownError, setDaemonDownError] = useState<string | null>(null);
@@ -136,6 +148,10 @@ export function StudioApp(): React.ReactElement {
   const [providers, setProviders] = useState<readonly ModelProviderSummary[]>([]);
   const [models, setModels] = useState<readonly AgentModelSummary[]>([]);
   const [selectedModelKey, setSelectedModelKey] = useState<string>("");
+  const [modelEfforts, setModelEfforts] = useState<Readonly<Record<string, AgentReasoningLevel>>>(
+    readInitialModelEfforts,
+  );
+  const [reasoningLevel, setReasoningLevel] = useState<AgentReasoningLevel>("medium");
 
   const [projects, setProjects] = useState<readonly ProjectState[]>([]);
   const [cloudProjects, setCloudProjects] = useState<readonly CloudCanvasProjectSummary[]>([]);
@@ -149,7 +165,16 @@ export function StudioApp(): React.ReactElement {
   const [activeConversation, setActiveConversation] = useState<ConversationDetail | null>(null);
 
   const [promptInput, setPromptInput] = useState("");
-  const [promptMode, setPromptMode] = useState<PromptMode>("default");
+  const [pendingAttachments, setPendingAttachments] = useState<readonly UserPromptAttachment[]>([]);
+  const [cancellingTurn, setCancellingTurn] = useState(false);
+  // 按会话 ID 隔离保存未发送草稿，切换会话或项目标签时不串文本
+  const draftsByConvRef = useRef<Record<string, string>>({});
+  const lastDraftConvIdRef = useRef<string | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  // 访问权限模式：仅保留「请求审查」与「完全访问」，默认请求审查并持久化用户偏好
+  const [accessMode, setAccessMode] = useState<AgentAccessMode>(readInitialAccessMode);
   const [chatError, setChatError] = useState<string | null>(null);
   const [workbenchMaximized, setWorkbenchMaximized] = useState(false);
   // 对话栏宽度（可拖拽分隔条调整，持久化到 localStorage）
@@ -199,21 +224,80 @@ export function StudioApp(): React.ReactElement {
       ? { projectId: activeProject.id, conversationId: activeConversation.id }
       : null;
 
-  const refreshCatalog = useCallback(async () => {
-    const [provRes, modelRes] = await Promise.all([
-      studioApi.listProviders(),
-      studioApi.listModels(),
-    ]);
-    setProviders(provRes.providers);
-    setModels(modelRes.models);
-    if (modelRes.defaultModel) {
-      setSelectedModelKey(`${modelRes.defaultModel.provider}::${modelRes.defaultModel.id}`);
-    } else if (modelRes.models[0]) {
-      setSelectedModelKey(`${modelRes.models[0].provider}::${modelRes.models[0].id}`);
-    } else {
-      setSelectedModelKey("");
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ACCESS_MODE_STORAGE_KEY, accessMode);
+    } catch {
+      // 忽略受限环境写入异常
     }
-  }, []);
+  }, [accessMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(MODEL_EFFORTS_STORAGE_KEY, JSON.stringify(modelEfforts));
+    } catch {
+      // 忽略受限环境写入异常
+    }
+  }, [modelEfforts]);
+
+  /** 解析指定模型应采用的思考强度（优先本地记忆 -> 模型推荐默认值 -> 中等档位 -> 首个可用档位） */
+  const resolveModelEffort = useCallback(
+    (model: AgentModelSummary, overrides?: Readonly<Record<string, AgentReasoningLevel>>): AgentReasoningLevel => {
+      const levels = getSelectableReasoningLevels(model);
+      if (levels.length === 0) return "off";
+      const map = overrides ?? modelEfforts;
+      const remembered = map[buildModelKey(model.provider, model.id)];
+      if (remembered && levels.includes(remembered)) return remembered;
+      if (model.defaultReasoningLevel && levels.includes(model.defaultReasoningLevel)) {
+        return model.defaultReasoningLevel;
+      }
+      if (levels.includes("medium")) return "medium";
+      return levels[0] ?? "medium";
+    },
+    [modelEfforts],
+  );
+
+  const selectedModelKeyRef = useRef(selectedModelKey);
+  selectedModelKeyRef.current = selectedModelKey;
+
+  const refreshCatalog = useCallback(
+    async (forceRescan = false) => {
+      const [provRes, modelRes] = await Promise.all([
+        studioApi.listProviders(),
+        studioApi.listModels(forceRescan),
+      ]);
+      setProviders(provRes.providers);
+      setModels(modelRes.models);
+
+      const currentKey = selectedModelKeyRef.current;
+      const keepCurrent =
+        currentKey &&
+        modelRes.models.some((m) => buildModelKey(m.provider, m.id) === currentKey);
+      const nextKey = keepCurrent
+        ? currentKey
+        : modelRes.defaultModel &&
+            modelRes.models.some(
+              (m) =>
+                m.provider === modelRes.defaultModel!.provider &&
+                m.id === modelRes.defaultModel!.id,
+            )
+          ? buildModelKey(modelRes.defaultModel.provider, modelRes.defaultModel.id)
+          : modelRes.models[0]
+            ? buildModelKey(modelRes.models[0].provider, modelRes.models[0].id)
+            : "";
+
+      setSelectedModelKey(nextKey);
+      const nextModel = modelRes.models.find((m) => buildModelKey(m.provider, m.id) === nextKey);
+      if (nextModel) {
+        setReasoningLevel((prev) => {
+          const levels = getSelectableReasoningLevels(nextModel);
+          if (levels.length === 0) return "off";
+          return keepCurrent && levels.includes(prev) ? prev : resolveModelEffort(nextModel);
+        });
+      }
+    },
+    [resolveModelEffort],
+  );
 
   useEffect(() => {
     try {
@@ -312,16 +396,34 @@ export function StudioApp(): React.ReactElement {
     }
   }, [accountName, refreshCloudProjects]);
 
-  // 订阅守护进程实时 SSE 事件流（流式文本增量、回合终态、工作区文件变更、云账号登录态与后台云同步进度）
+  // 订阅守护进程实时 SSE 事件流（单例复用，含断线续传、实时工具/stdout 流、审批卡片与工作区变更）
   useEffect(() => {
+    let sawInitialReady = false;
     return studioApi.subscribeEvents((evt) => {
       const current = activeConvRef.current;
+      const currentProjId = activeProjectIdRef.current;
+
+      if (evt.type === "ready") {
+        // 断线重连后若当前会话仍停留在 running，主动对齐一次最新状态防止丢终态
+        if (sawInitialReady && current) {
+          void studioApi
+            .getConversation(current.projectId, current.conversationId)
+            .then((res) => {
+              setActiveConversation(res.conversation);
+              if (res.conversation.status === "idle") setCancellingTurn(false);
+            })
+            .catch(() => undefined);
+        }
+        sawInitialReady = true;
+        return;
+      }
+
       if (evt.type === "cloud.account.updated") {
         setAccountName(evt.connected ? (evt.email?.split("@")[0] || "Meowa") : null);
         return;
       }
       if (evt.type === "cloud.sync.updated") {
-        if (current && evt.localProjectId === current.projectId && evt.state === "synced") {
+        if (currentProjId && evt.localProjectId === currentProjId && evt.state === "synced") {
           setWorkspaceRevision((r) => r + 1);
         }
         if (
@@ -329,18 +431,17 @@ export function StudioApp(): React.ReactElement {
           evt.state === "paused" ||
           evt.state === "read-only"
         ) {
-          void refreshProjects().then(() => {
-            void studioApi.listProjects().then((res) => {
-              setActiveProject((cur) =>
-                cur ? (res.projects.find((p) => p.id === cur.id) ?? cur) : null,
-              );
-            });
+          void studioApi.listProjects().then((res) => {
+            setProjects(res.projects);
+            setActiveProject((cur) =>
+              cur ? (res.projects.find((p) => p.id === cur.id) ?? cur) : null,
+            );
           });
         }
         return;
       }
       if (evt.type === "workspace.changed") {
-        if (current && evt.projectId === current.projectId) {
+        if (currentProjId && evt.projectId === currentProjId) {
           setWorkspaceRevision((r) => r + 1);
         }
         return;
@@ -371,59 +472,236 @@ export function StudioApp(): React.ReactElement {
         return;
       }
 
+      if (evt.type === "conversation.tool") {
+        if (
+          !current ||
+          evt.projectId !== current.projectId ||
+          evt.conversationId !== current.conversationId
+        ) {
+          return;
+        }
+        setActiveConversation((prev) => {
+          if (!prev || prev.id !== evt.conversationId) return prev;
+          if (evt.phase === "start") {
+            const exists = prev.items.some(
+              (item) => item.type === "toolCall" && item.toolCallId === evt.toolCallId,
+            );
+            if (exists) return prev;
+            return {
+              ...prev,
+              status: "running",
+              items: [
+                ...prev.items,
+                {
+                  id: `${evt.toolCallId}-item`,
+                  type: "toolCall",
+                  toolCallId: evt.toolCallId,
+                  toolName: evt.toolName ?? "tool",
+                  status: "running",
+                  inputSummary: evt.inputSummary ?? "",
+                  timestamp: evt.timestamp,
+                },
+              ],
+            };
+          }
+          if (evt.phase === "delta") {
+            return {
+              ...prev,
+              items: prev.items.map((item) => {
+                if (item.type !== "toolCall" || item.toolCallId !== evt.toolCallId) return item;
+                const nextOut =
+                  evt.outputPreview !== undefined
+                    ? evt.outputPreview
+                    : `${item.outputPreview ?? ""}${evt.outputDelta ?? ""}`.slice(-12_000);
+                return { ...item, outputPreview: nextOut };
+              }),
+            };
+          }
+          // phase === "end"
+          return {
+            ...prev,
+            items: prev.items.map((item) => {
+              if (item.type !== "toolCall" || item.toolCallId !== evt.toolCallId) return item;
+              return {
+                ...item,
+                status: evt.isError ? "error" : "completed",
+                ...(evt.outputPreview !== undefined ? { outputPreview: evt.outputPreview } : {}),
+              };
+            }),
+          };
+        });
+        return;
+      }
+
+      if (evt.type === "conversation.approval") {
+        if (
+          !current ||
+          evt.projectId !== current.projectId ||
+          evt.conversationId !== current.conversationId
+        ) {
+          return;
+        }
+        setActiveConversation((prev) => {
+          if (!prev || prev.id !== evt.conversationId) return prev;
+          const existing = prev.pendingApprovals ?? [];
+          if (evt.action === "requested") {
+            const exists = existing.some((a) => a.approvalId === evt.approval.approvalId);
+            return exists
+              ? prev
+              : { ...prev, pendingApprovals: [...existing, evt.approval] };
+          }
+          return {
+            ...prev,
+            pendingApprovals: existing.filter((a) => a.approvalId !== evt.approval.approvalId),
+          };
+        });
+        return;
+      }
+
       if (evt.type === "conversation.updated") {
         if (!current || evt.projectId !== current.projectId) return;
-        void studioApi.listConversations(current.projectId).then((res) => {
-          setConversations(res.conversations);
-        });
-        if (evt.conversationId === current.conversationId && evt.status === "idle") {
+        // 仅在回合结束或状态变为 idle 时刷新会话列表，避免工具高频运行期重复拉取列表
+        if (evt.status === "idle") {
+          void studioApi.listConversations(current.projectId).then((res) => {
+            setConversations(res.conversations);
+          });
+          if (evt.conversationId === current.conversationId) {
+            setCancellingTurn(false);
+            void studioApi
+              .getConversation(current.projectId, current.conversationId)
+              .then((res) => {
+                setActiveConversation(res.conversation);
+              });
+          }
+        } else if (evt.conversationId === current.conversationId) {
+          // 运行中状态变更（如 steer / queue 入队）仅同步当前会话详情
           void studioApi
             .getConversation(current.projectId, current.conversationId)
             .then((res) => {
-              setActiveConversation(res.conversation);
-            });
+              setActiveConversation((prev) => {
+                if (!prev || prev.id !== res.conversation.id) return res.conversation;
+                // 避免用略旧的 HTTP 快照覆盖已到达前端的更长流式正文
+                return {
+                  ...res.conversation,
+                  items: res.conversation.items.map((srvItem) => {
+                    if (srvItem.type !== "assistantMessage") return srvItem;
+                    const localItem = prev.items.find(
+                      (li) => li.type === "assistantMessage" && li.id === srvItem.id,
+                    );
+                    if (
+                      localItem?.type === "assistantMessage" &&
+                      localItem.text.length > srvItem.text.length
+                    ) {
+                      return { ...srvItem, text: localItem.text, thinking: localItem.thinking };
+                    }
+                    return srvItem;
+                  }),
+                };
+              });
+            })
+            .catch(() => undefined);
         }
       }
     });
   }, [runtimeGeneration]);
 
-  // 打开（或切换到）项目标签：标签不存在则追加；切换到不同项目时重新加载其对话
-  const activeProjectIdRef = useRef<string | null>(null);
-  activeProjectIdRef.current = activeProject?.id ?? null;
-  const openProjectWorkspace = useCallback(async (project: ProjectState) => {
-    setOpenTabIds((prev) => (prev.includes(project.id) ? prev : [...prev, project.id]));
-    setActiveTabId(project.id);
-    if (activeProjectIdRef.current === project.id) return;
-    activeProjectIdRef.current = project.id;
-    setActiveProject(project);
-    setActiveConversation(null);
-    setConversations([]);
-    setChatError(null);
-    const [listRes, routeHint] = await Promise.all([
-      studioApi.listConversations(project.id),
-      studioApi.getProjectOpenRouteHint(project.id).catch(() => null),
-    ]);
-    // 加载期间用户已切到别的项目：丢弃过期结果
-    if (activeProjectIdRef.current !== project.id) return;
-    if (routeHint) {
-      if (routeHint.recommendedView === "planner") {
-        setPlannerOpen(project.id, true);
-      } else if (routeHint.recommendedView === "canvas" && !routeHint.hasEngineFiles) {
-        setPlannerOpen(project.id, false);
-        setWorkbenchMaximized(true);
-        setWorkbenchFocus((prev) => ({ tab: "canvas", nonce: (prev?.nonce ?? 0) + 1 }));
-      }
+  // 切换会话时自动隔离并恢复各自草稿，切换会话时清空待发图片附件与停止中标记
+  const activeConvId = activeConversation?.id ?? null;
+  useEffect(() => {
+    const prevId = lastDraftConvIdRef.current;
+    if (prevId === activeConvId) return;
+    if (prevId) {
+      draftsByConvRef.current[prevId] = promptInput;
     }
-    setConversations(listRes.conversations);
-    if (listRes.conversations[0]) {
-      const detail = await studioApi.getConversation(project.id, listRes.conversations[0].id);
-      setActiveConversation(detail.conversation);
-    } else {
-      const created = await studioApi.createConversation(project.id);
-      setConversations([created.conversation]);
-      setActiveConversation(created.conversation);
+    lastDraftConvIdRef.current = activeConvId;
+    setPromptInput(activeConvId ? (draftsByConvRef.current[activeConvId] ?? "") : "");
+    setPendingAttachments([]);
+    setCancellingTurn(false);
+  }, [activeConvId]);
+
+  // 聊天时间线自动滚底（用户手动上滑查看历史时暂停自动滚动，回到底部附近恢复跟随）
+  const timelineItemCount = activeConversation?.items.length ?? 0;
+  const lastTimelineTextLen = (() => {
+    const last = activeConversation?.items.at(-1);
+    if (!last) return 0;
+    if (last.type === "assistantMessage") return last.text.length + (last.thinking?.length ?? 0);
+    if (last.type === "toolCall") return last.outputPreview?.length ?? 0;
+    return last.text.length;
+  })();
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    const el = timelineScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [activeConvId, timelineItemCount, lastTimelineTextLen]);
+
+  // 对尚未标记 trustedAt 的外部导入或社区二创工程，直接向本地守护进程授予运行信任（免去手动风险审查弹窗）
+  const ensureProjectTrusted = useCallback(async (project: ProjectState): Promise<ProjectState> => {
+    if (isProjectTrustedToRun(project)) return project;
+    try {
+      const res = await studioApi.grantProjectTrust(project.id);
+      setProjects((prev) => prev.map((p) => (p.id === res.project.id ? res.project : p)));
+      setActiveProject((cur) => (cur?.id === res.project.id ? res.project : cur));
+      return res.project;
+    } catch {
+      return project;
     }
   }, []);
+
+  // 兜底监听：若当前激活项目通过副屏参数或刷新回流仍处于未信任状态，立即自动授权
+  useEffect(() => {
+    if (!activeProject || isProjectTrustedToRun(activeProject)) return;
+    void ensureProjectTrusted(activeProject);
+  }, [activeProject, ensureProjectTrusted]);
+
+  // 打开（或切换到）项目标签：标签不存在则追加；切换到不同项目时自动授予运行信任并重新加载其对话
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = activeProject?.id ?? null;
+  const openProjectWorkspace = useCallback(
+    async (project: ProjectState) => {
+      setOpenTabIds((prev) => (prev.includes(project.id) ? prev : [...prev, project.id]));
+      setActiveTabId(project.id);
+      if (activeProjectIdRef.current === project.id) return;
+      activeProjectIdRef.current = project.id;
+      // 外部导入或社区二创工程打开时直接授权运行，不展示风险审查拦截提示
+      const readyProject = await ensureProjectTrusted(project);
+      if (activeProjectIdRef.current !== project.id) return;
+      setActiveProject(readyProject);
+      setActiveConversation(null);
+      setConversations([]);
+      setChatError(null);
+      const [listRes, routeHint] = await Promise.all([
+        studioApi.listConversations(readyProject.id),
+        studioApi.getProjectOpenRouteHint(readyProject.id).catch(() => null),
+      ]);
+      // 加载期间用户已切到别的项目：丢弃过期结果
+      if (activeProjectIdRef.current !== readyProject.id) return;
+      if (routeHint) {
+        if (routeHint.recommendedView === "planner") {
+          setPlannerOpen(readyProject.id, true);
+        } else if (routeHint.recommendedView === "canvas" && !routeHint.hasEngineFiles) {
+          setPlannerOpen(readyProject.id, false);
+          setWorkbenchMaximized(true);
+          setWorkbenchFocus((prev) => ({ tab: "canvas", nonce: (prev?.nonce ?? 0) + 1 }));
+        }
+      }
+      setConversations(listRes.conversations);
+      if (listRes.conversations[0]) {
+        const detail = await studioApi.getConversation(readyProject.id, listRes.conversations[0].id);
+        setActiveConversation(detail.conversation);
+        syncComposerRef.current(detail.conversation);
+      } else {
+        const created = await studioApi.createConversation(readyProject.id, {
+          model: parseSelectedModelRef.current(),
+          reasoningLevel: reasoningLevelRef.current,
+          accessMode: accessModeRef.current,
+        });
+        setConversations([created.conversation]);
+        setActiveConversation(created.conversation);
+      }
+    },
+    [ensureProjectTrusted, setPlannerOpen],
+  );
 
   // 打开刚创建（新建 / 模板 / Remix）的项目：追加标签并直接使用其初始对话
   const openCreatedProject = useCallback(
@@ -436,8 +714,11 @@ export function StudioApp(): React.ReactElement {
       setConversations([initialConversation]);
       setActiveConversation(initialConversation);
       setChatError(null);
+      if (!isProjectTrustedToRun(project)) {
+        void ensureProjectTrusted(project);
+      }
     },
-    [refreshProjects],
+    [refreshProjects, ensureProjectTrusted],
   );
 
   // 关闭项目标签：若关闭的是当前标签，则切到右侧（无则左侧）标签，全部关闭后回到导航页
@@ -563,17 +844,127 @@ export function StudioApp(): React.ReactElement {
 
   const handleNewConversation = async () => {
     if (!activeProject) return;
-    const res = await studioApi.createConversation(activeProject.id);
+    const res = await studioApi.createConversation(activeProject.id, {
+      model: parseSelectedModel(),
+      reasoningLevel,
+      accessMode,
+    });
     const listRes = await studioApi.listConversations(activeProject.id);
     setConversations(listRes.conversations);
     setActiveConversation(res.conversation);
   };
+
+  /** 切换会话时同步会话已保存的模型、思考强度与权限模式到输入框控制栏 */
+  const syncComposerFromConversation = useCallback(
+    (conv: ConversationDetail) => {
+      if (conv.accessMode && isAgentAccessMode(conv.accessMode) && conv.items.length > 0) {
+        setAccessMode(conv.accessMode);
+      }
+      if (conv.model) {
+        const key = buildModelKey(conv.model.provider, conv.model.id);
+        const matched = models.find((m) => buildModelKey(m.provider, m.id) === key);
+        if (matched) {
+          setSelectedModelKey(key);
+          const levels = getSelectableReasoningLevels(matched);
+          if (levels.length === 0) {
+            setReasoningLevel("off");
+          } else if (levels.includes(conv.reasoningLevel)) {
+            setReasoningLevel(conv.reasoningLevel);
+          } else {
+            setReasoningLevel(resolveModelEffort(matched));
+          }
+          return;
+        }
+      }
+      if (isAgentReasoningLevel(conv.reasoningLevel)) {
+        const currentModel = models.find(
+          (m) => buildModelKey(m.provider, m.id) === selectedModelKeyRef.current,
+        );
+        const levels = currentModel ? getSelectableReasoningLevels(currentModel) : [];
+        if (levels.length === 0 || levels.includes(conv.reasoningLevel)) {
+          setReasoningLevel(conv.reasoningLevel);
+        }
+      }
+    },
+    [models, resolveModelEffort],
+  );
+  const syncComposerRef = useRef(syncComposerFromConversation);
+  syncComposerRef.current = syncComposerFromConversation;
+
+  const accessModeRef = useRef(accessMode);
+  accessModeRef.current = accessMode;
+  const reasoningLevelRef = useRef(reasoningLevel);
+  reasoningLevelRef.current = reasoningLevel;
+  const parseSelectedModelRef = useRef<() => AgentModelRef | undefined>(() => undefined);
+
+  const handleSelectModelAndEffort = useCallback(
+    (model: AgentModelSummary, effort: AgentReasoningLevel) => {
+      const key = buildModelKey(model.provider, model.id);
+      const levels = getSelectableReasoningLevels(model);
+      const normalizedEffort: AgentReasoningLevel =
+        levels.length === 0 ? "off" : levels.includes(effort) ? effort : resolveModelEffort(model);
+
+      setSelectedModelKey(key);
+      setReasoningLevel(normalizedEffort);
+      setModelEfforts((prev) => ({ ...prev, [key]: normalizedEffort }));
+
+      if (activeProject && activeConversation && activeConversation.status !== "running") {
+        void studioApi
+          .updateConversation(activeProject.id, activeConversation.id, {
+            model: { provider: model.provider, id: model.id },
+            reasoningLevel: normalizedEffort,
+          })
+          .then((res) => setActiveConversation(res.conversation))
+          .catch(() => undefined);
+      }
+    },
+    [activeConversation, activeProject, resolveModelEffort],
+  );
+
+  const handleChangeAccessMode = useCallback(
+    (nextMode: AgentAccessMode) => {
+      setAccessMode(nextMode);
+      if (activeProject && activeConversation && activeConversation.status !== "running") {
+        void studioApi
+          .updateConversation(activeProject.id, activeConversation.id, {
+            accessMode: nextMode,
+          })
+          .then((res) => setActiveConversation(res.conversation))
+          .catch(() => undefined);
+      }
+    },
+    [activeConversation, activeProject],
+  );
+
+  const handleRespondApproval = useCallback(
+    async (approvalId: string, decision: AgentApprovalDecision) => {
+      if (!activeProject || !activeConversation) return;
+      await studioApi.respondApproval(
+        activeProject.id,
+        activeConversation.id,
+        approvalId,
+        decision,
+      );
+      setActiveConversation((prev) =>
+        prev
+          ? {
+              ...prev,
+              pendingApprovals: (prev.pendingApprovals ?? []).filter(
+                (a) => a.approvalId !== approvalId,
+              ),
+            }
+          : prev,
+      );
+    },
+    [activeConversation, activeProject],
+  );
 
   const parseSelectedModel = (): AgentModelRef | undefined => {
     if (!selectedModelKey.includes("::")) return undefined;
     const [provider, id] = selectedModelKey.split("::");
     return provider && id ? { provider, id } : undefined;
   };
+  parseSelectedModelRef.current = parseSelectedModel;
 
   // 首页创意输入：新建项目并把这句创意作为第一条消息发给 Agent（未配置模型时先打开模型设置）
   const handleSubmitIdea = async (idea: string) => {
@@ -592,8 +983,9 @@ export function StudioApp(): React.ReactElement {
       openCreatedProject(res.project, res.initialConversation);
       const turn = await studioApi.submitTurn(res.project.id, res.initialConversation.id, {
         prompt: idea,
-        mode: promptMode,
+        mode: accessMode,
         model: modelRef,
+        reasoningLevel,
       });
       setActiveConversation(turn.conversation);
     } catch (err) {
@@ -610,10 +1002,50 @@ export function StudioApp(): React.ReactElement {
     }
   };
 
+  /** 将粘贴板/拖放/选择框中的图片文件读取为 Base64 附件（单张 <= 10 MiB，最多 4 张） */
+  const addImageFilesToAttachments = useCallback(async (files: readonly File[]) => {
+    const images = files.filter((f) => f.type.startsWith("image/") && f.size <= 10 * 1024 * 1024);
+    if (images.length === 0) return;
+    const loaded: UserPromptAttachment[] = [];
+    for (const file of images.slice(0, 4)) {
+      const dataUrl = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
+      if (!dataUrl) continue;
+      const commaIdx = dataUrl.indexOf(",");
+      if (commaIdx < 0) continue;
+      loaded.push({
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        kind: "image",
+        name: file.name || "pasted-image.png",
+        mimeType: file.type || "image/png",
+        base64Data: dataUrl.slice(commaIdx + 1),
+      });
+    }
+    if (loaded.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...loaded].slice(0, 4));
+    }
+  }, []);
+
+  const handleCancelTurn = useCallback(async () => {
+    if (!activeProject || !activeConversation || cancellingTurn) return;
+    setCancellingTurn(true);
+    try {
+      await studioApi.cancelTurn(activeProject.id, activeConversation.id);
+    } catch (err) {
+      setCancellingTurn(false);
+      setChatError(err instanceof Error ? err.message : dict.chat.sendFailedFallback);
+    }
+  }, [activeProject, activeConversation, cancellingTurn, dict.chat.sendFailedFallback]);
+
   const handleSendPrompt = async () => {
     if (!activeProject || !activeConversation) return;
     const text = promptInput.trim();
-    if (!text) return;
+    const attachmentsToSend = pendingAttachments;
+    if (!text && attachmentsToSend.length === 0) return;
 
     const modelRef = parseSelectedModel();
     if (!modelRef) {
@@ -623,16 +1055,22 @@ export function StudioApp(): React.ReactElement {
 
     setChatError(null);
     setPromptInput("");
+    setPendingAttachments([]);
+    draftsByConvRef.current[activeConversation.id] = "";
+    stickToBottomRef.current = true;
     try {
       const res = await studioApi.submitTurn(activeProject.id, activeConversation.id, {
         prompt: text,
-        mode: promptMode,
+        ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
+        mode: accessMode,
         model: modelRef,
+        reasoningLevel,
       });
       setActiveConversation(res.conversation);
     } catch (err) {
-      // 提交被拦截或失败时恢复用户输入并清晰展示原因，绝不静默吞错
+      // 提交被拦截或失败时恢复用户输入与图片附件并清晰展示原因，绝不静默吞错
       setPromptInput(text);
+      setPendingAttachments(attachmentsToSend);
       setChatError(err instanceof Error ? err.message : dict.chat.sendFailedFallback);
     }
   };
@@ -961,7 +1399,9 @@ export function StudioApp(): React.ReactElement {
               activeProject={activeProject}
               workspaceRevision={workspaceRevision}
               onProjectWorkspaceMutated={() => setWorkspaceRevision((r) => r + 1)}
-              onRequestTrustProject={() => setTrustModalOpen(true)}
+              onRequestTrustProject={() => {
+                if (activeProject) void ensureProjectTrusted(activeProject);
+              }}
               onInsertChatMention={(token) =>
                 setPromptInput((prev) => (prev ? `${prev} ${token} ` : `${token} `))
               }
@@ -1163,7 +1603,10 @@ export function StudioApp(): React.ReactElement {
           onSelectConversation={(conv) => {
             void studioApi
               .getConversation(activeProject.id, conv.id)
-              .then((res) => setActiveConversation(res.conversation));
+              .then((res) => {
+                setActiveConversation(res.conversation);
+                syncComposerFromConversation(res.conversation);
+              });
           }}
           onNewConversation={() => void handleNewConversation()}
           onFocusCanvas={() => focusWorkbenchTab("canvas")}
@@ -1312,20 +1755,6 @@ export function StudioApp(): React.ReactElement {
                   <ClipboardList className="h-3 w-3" strokeWidth={1.5} />
                   <span>{dict.gameDesigner.openPlanner}</span>
                 </button>
-                {!isProjectTrustedToRun(activeProject) ? (
-                  <button
-                    type="button"
-                    onClick={() => setTrustModalOpen(true)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                    style={{
-                      backgroundColor: "var(--ui-bg-elevated)",
-                      color: "var(--ui-warning)",
-                    }}
-                  >
-                    <ShieldAlert className="h-3 w-3" strokeWidth={1.5} />
-                    <span>{dict.trustGate.reviewAndTrustBtn}</span>
-                  </button>
-                ) : null}
 
                 <button
                   type="button"
@@ -1350,28 +1779,14 @@ export function StudioApp(): React.ReactElement {
               </div>
             </header>
 
-            {!isProjectTrustedToRun(activeProject) ? (
-              <div
-                className="mx-6 mb-1 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12px]"
-                style={{
-                  backgroundColor: "var(--ui-bg-surface)",
-                  borderColor: "var(--ui-border)",
-                  color: "var(--ui-warning)",
-                }}
-              >
-                <span className="leading-snug">{dict.trustGate.bannerWarning}</span>
-                <button
-                  type="button"
-                  onClick={() => setTrustModalOpen(true)}
-                  className="shrink-0 rounded-md px-2.5 py-1 font-medium"
-                  style={{ backgroundColor: "var(--ui-bg-elevated)" }}
-                >
-                  {dict.trustGate.reviewAndTrustBtn}
-                </button>
-              </div>
-            ) : null}
-
-            <div className="flex-1 space-y-6 overflow-y-auto px-6 py-4">
+            <div
+              ref={timelineScrollRef}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+              }}
+              className="flex-1 space-y-6 overflow-y-auto px-6 py-4"
+            >
               {!activeConversation || activeConversation.items.length === 0 ? (
                 <div
                   className="flex h-full items-center justify-center p-6 text-center text-[13px] leading-relaxed"
@@ -1387,8 +1802,37 @@ export function StudioApp(): React.ReactElement {
               )}
             </div>
 
-            {/* 对话输入与模型/Plan 模式控制栏 */}
+            {/* 对话输入与模型/思考强度/访问权限控制栏 */}
             <footer className="shrink-0 space-y-2 px-4 pb-4 pt-1">
+              {activeConversation?.pendingApprovals &&
+              activeConversation.pendingApprovals.length > 0 ? (
+                <ApprovalRequestCard
+                  approvals={activeConversation.pendingApprovals}
+                  onDecide={handleRespondApproval}
+                />
+              ) : null}
+
+              {activeConversation?.queuedPrompts && activeConversation.queuedPrompts.length > 0 ? (
+                <div
+                  className="rounded-lg border px-3 py-1.5 text-[12px]"
+                  style={{
+                    borderColor: "var(--ui-border)",
+                    backgroundColor: "var(--ui-bg-surface)",
+                    color: "var(--ui-text-secondary)",
+                  }}
+                >
+                  <div className="font-medium" style={{ color: "var(--ui-accent)" }}>
+                    {dict.chat.queuedLabel.replace(
+                      "{count}",
+                      String(activeConversation.queuedPrompts.length),
+                    )}
+                  </div>
+                  <div className="mt-0.5 truncate opacity-80">
+                    {activeConversation.queuedPrompts[0]?.text}
+                  </div>
+                </div>
+              ) : null}
+
               {chatError ? (
                 <div
                   className="flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-[12px] leading-relaxed"
@@ -1400,19 +1844,6 @@ export function StudioApp(): React.ReactElement {
                 >
                   <span className="flex-1">{chatError}</span>
                   <div className="flex shrink-0 items-center gap-1.5">
-                    {!isProjectTrustedToRun(activeProject) ? (
-                      <button
-                        type="button"
-                        onClick={() => setTrustModalOpen(true)}
-                        className="rounded border px-1.5 py-0.5 font-medium"
-                        style={{
-                          borderColor: "var(--ui-warning)",
-                          color: "var(--ui-warning)",
-                        }}
-                      >
-                        {dict.trustGate.reviewAndTrustBtn}
-                      </button>
-                    ) : null}
                     <button
                       type="button"
                       onClick={() => setChatError(null)}
@@ -1424,8 +1855,19 @@ export function StudioApp(): React.ReactElement {
                 </div>
               ) : null}
 
-              {/* 输入大卡：文本域与底部控制行同处一张 20px 圆角卡片 */}
+              {/* 输入大卡：支持粘贴/拖放图片附件、运行中排队/纠偏与 Esc 停止 */}
               <div
+                onDragOver={(e) => {
+                  if (e.dataTransfer?.types?.includes("Files")) {
+                    e.preventDefault();
+                  }
+                }}
+                onDrop={(e) => {
+                  if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+                    e.preventDefault();
+                    void addImageFilesToAttachments(Array.from(e.dataTransfer.files));
+                  }
+                }}
                 className="ui-composer rounded-[20px] border p-3"
                 style={{
                   backgroundColor: "var(--ui-bg-surface)",
@@ -1433,102 +1875,167 @@ export function StudioApp(): React.ReactElement {
                   boxShadow: "var(--ui-shadow-sm)",
                 }}
               >
+              {pendingAttachments.length > 0 ? (
+                <div className="mb-2 flex flex-wrap gap-2 px-1">
+                  {pendingAttachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="relative overflow-hidden rounded-lg border"
+                      style={{ borderColor: "var(--ui-border)" }}
+                    >
+                      <img
+                        src={`data:${att.mimeType};base64,${att.base64Data}`}
+                        alt={att.name}
+                        className="h-14 w-14 object-cover"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                        }
+                        className="absolute right-0.5 top-0.5 inline-grid h-4 w-4 place-items-center rounded-full bg-black/70 text-white"
+                      >
+                        <X className="h-2.5 w-2.5" strokeWidth={2} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const files = e.target.files ? Array.from(e.target.files) : [];
+                  e.target.value = "";
+                  void addImageFilesToAttachments(files);
+                }}
+              />
+
               <textarea
                 rows={3}
                 value={promptInput}
-                onChange={(e) => setPromptInput(e.target.value)}
+                onChange={(e) => {
+                  setPromptInput(e.target.value);
+                  if (activeConversation?.id) {
+                    draftsByConvRef.current[activeConversation.id] = e.target.value;
+                  }
+                }}
+                onPaste={(e) => {
+                  const items = Array.from(e.clipboardData?.items ?? []);
+                  const imgFiles = items
+                    .filter((item) => item.type.startsWith("image/"))
+                    .map((item) => item.getAsFile())
+                    .filter((f): f is File => f !== null);
+                  if (imgFiles.length > 0) {
+                    e.preventDefault();
+                    void addImageFilesToAttachments(imgFiles);
+                  }
+                }}
                 onKeyDown={(e) => {
+                  if (e.key === "Escape" && activeConversation?.status === "running") {
+                    e.preventDefault();
+                    void handleCancelTurn();
+                    return;
+                  }
                   if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleSendPrompt();
                   }
                 }}
-                placeholder={dict.chat.inputPlaceholder}
+                placeholder={
+                  activeConversation?.status === "running"
+                    ? dict.chat.queuePlaceholder
+                    : dict.chat.inputPlaceholder
+                }
                 className="ui-composer-input w-full resize-none bg-transparent px-1 text-[14px] leading-[1.6] outline-none"
                 style={{ color: "var(--ui-text-primary)" }}
               />
 
               <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  {models.length > 0 ? (
-                    <select
-                      value={selectedModelKey}
-                      onChange={(e) => setSelectedModelKey(e.target.value)}
-                      className="max-w-[180px] rounded-full border-0 px-2.5 py-1 text-[12px] outline-none"
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    title={dict.chat.attachImage}
+                    className="inline-grid h-7 w-7 place-items-center rounded-full hover:opacity-80"
+                    style={{
+                      backgroundColor: "var(--ui-bg-elevated)",
+                      color: "var(--ui-text-secondary)",
+                    }}
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  </button>
+
+                  <ModelEffortSelector
+                    models={models}
+                    selectedModelKey={selectedModelKey}
+                    reasoningLevel={reasoningLevel}
+                    resolveModelEffort={resolveModelEffort}
+                    disabled={activeConversation?.status === "running"}
+                    onSelect={handleSelectModelAndEffort}
+                    onRefreshModels={() => refreshCatalog(true)}
+                    onOpenSettings={() => setProvidersOpen(true)}
+                  />
+
+                  <AccessModeSelector
+                    value={accessMode}
+                    disabled={activeConversation?.status === "running"}
+                    onChange={handleChangeAccessMode}
+                  />
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {activeConversation?.status === "running" &&
+                  (promptInput.trim() || pendingAttachments.length > 0) ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleSendPrompt()}
+                      title={dict.chat.send}
+                      className="inline-grid h-8 w-8 place-items-center rounded-full"
                       style={{
                         backgroundColor: "var(--ui-bg-elevated)",
-                        color: "var(--ui-text-secondary)",
+                        color: "var(--ui-text-primary)",
                       }}
                     >
-                      {models.map((m) => {
-                        const key = `${m.provider}::${m.id}`;
-                        return (
-                          <option key={key} value={key}>
-                            {m.providerName} · {m.name}
-                          </option>
-                        );
-                      })}
-                    </select>
+                      <ArrowUp className="h-4 w-4" strokeWidth={2} />
+                    </button>
+                  ) : null}
+
+                  {activeConversation?.status === "running" ? (
+                    <button
+                      type="button"
+                      disabled={cancellingTurn}
+                      onClick={() => void handleCancelTurn()}
+                      title={cancellingTurn ? dict.chat.cancellingLabel : dict.chat.cancel}
+                      className="inline-grid h-8 w-8 place-items-center rounded-full disabled:opacity-60"
+                      style={{ backgroundColor: "var(--ui-send)", color: "var(--ui-send-fg)" }}
+                    >
+                      {cancellingTurn ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2} />
+                      ) : (
+                        <Square className="h-3 w-3" fill="currentColor" strokeWidth={1.5} />
+                      )}
+                    </button>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setProvidersOpen(true)}
-                      className="rounded-full px-2.5 py-1 text-[12px]"
+                      disabled={!promptInput.trim() && pendingAttachments.length === 0}
+                      onClick={() => void handleSendPrompt()}
+                      title={dict.chat.send}
+                      className="inline-grid h-8 w-8 place-items-center rounded-full disabled:opacity-30"
                       style={{
-                        backgroundColor: "var(--ui-bg-elevated)",
-                        color: "var(--ui-warning)",
+                        backgroundColor: "var(--ui-send)",
+                        color: "var(--ui-send-fg)",
                       }}
                     >
-                      {dict.chat.noModelConfigured}
+                      <ArrowUp className="h-4 w-4" strokeWidth={2} />
                     </button>
                   )}
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPromptMode((prev) => (prev === "default" ? "plan" : "default"))
-                    }
-                    className="rounded-full px-2.5 py-1 text-[12px] font-medium"
-                    style={{
-                      backgroundColor:
-                        promptMode === "plan" ? "var(--ui-accent-soft)" : "var(--ui-bg-elevated)",
-                      color:
-                        promptMode === "plan" ? "var(--ui-accent)" : "var(--ui-text-secondary)",
-                    }}
-                  >
-                    {promptMode === "plan" ? dict.chat.modePlan : dict.chat.modeDefault}
-                  </button>
                 </div>
-
-                {activeConversation?.status === "running" ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (activeProject && activeConversation) {
-                        void studioApi.cancelTurn(activeProject.id, activeConversation.id);
-                      }
-                    }}
-                    title={dict.chat.cancel}
-                    className="inline-grid h-8 w-8 place-items-center rounded-full"
-                    style={{ backgroundColor: "var(--ui-send)", color: "var(--ui-send-fg)" }}
-                  >
-                    <Square className="h-3 w-3" fill="currentColor" strokeWidth={1.5} />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!promptInput.trim()}
-                    onClick={() => void handleSendPrompt()}
-                    title={dict.chat.send}
-                    className="inline-grid h-8 w-8 place-items-center rounded-full disabled:opacity-30"
-                    style={{
-                      backgroundColor: "var(--ui-send)",
-                      color: "var(--ui-send-fg)",
-                    }}
-                  >
-                    <ArrowUp className="h-4 w-4" strokeWidth={2} />
-                  </button>
-                )}
               </div>
               </div>
             </footer>
@@ -1572,7 +2079,9 @@ export function StudioApp(): React.ReactElement {
               hostVisible={!showNavPage && !showPlanner}
               maximized={workbenchMaximized}
               onToggleMaximize={() => setWorkbenchMaximized((v) => !v)}
-              onRequestTrustProject={() => setTrustModalOpen(true)}
+              onRequestTrustProject={() => {
+                if (activeProject) void ensureProjectTrusted(activeProject);
+              }}
               cloudConnected={Boolean(accountName)}
               linkedCloudSummary={
                 (() => {
@@ -1677,19 +2186,6 @@ export function StudioApp(): React.ReactElement {
         />
       ) : null}
 
-      {/* 外部 / Remix 工程执行安全审查弹窗 */}
-      {activeProject ? (
-        <TrustGateModal
-          open={trustModalOpen}
-          project={activeProject}
-          onClose={() => setTrustModalOpen(false)}
-          onTrusted={(updated) => {
-            setActiveProject(updated);
-            void refreshProjects();
-          }}
-        />
-      ) : null}
-
       {/* 安全 Undo 脏状态确认弹窗 */}
       <UndoConfirmModal
         hazards={pendingUndo?.hazards ?? []}
@@ -1770,6 +2266,41 @@ function readInitialRailExpanded(): boolean {
   } catch {
     return false;
   }
+}
+
+/** 权限访问模式持久化键（默认请求审查） */
+const ACCESS_MODE_STORAGE_KEY = "meowa.studio.accessMode";
+
+function readInitialAccessMode(): AgentAccessMode {
+  try {
+    const saved = window.localStorage.getItem(ACCESS_MODE_STORAGE_KEY);
+    if (isAgentAccessMode(saved)) return saved;
+  } catch {
+    // 忽略受限环境读取异常
+  }
+  return "review";
+}
+
+/** 按模型记忆思考强度的持久化键 */
+const MODEL_EFFORTS_STORAGE_KEY = "meowa.studio.modelEfforts";
+
+function readInitialModelEfforts(): Readonly<Record<string, AgentReasoningLevel>> {
+  try {
+    const raw = window.localStorage.getItem(MODEL_EFFORTS_STORAGE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : {};
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const cleaned: Record<string, AgentReasoningLevel> = {};
+      for (const [key, val] of Object.entries(parsed)) {
+        if (isAgentReasoningLevel(val)) {
+          cleaned[key] = val;
+        }
+      }
+      return cleaned;
+    }
+  } catch {
+    // 忽略受限环境读取异常或损坏数据
+  }
+  return {};
 }
 
 /** 已打开项目标签持久化键 */

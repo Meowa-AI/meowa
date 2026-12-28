@@ -92,15 +92,19 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
 
   const refreshStatuses = useCallback(async () => {
     try {
+      const needGodot =
+        engineTab === "godot" ||
+        project.engineKind !== "web" ||
+        (godotStatus !== null && godotStatus.lifecycleState !== "stopped");
       const [gStatus, gDiag, wStatus, tState, gMod] = await Promise.all([
-        studioApi.getGodotStatus(project.id),
-        studioApi.getGodotDiagnostics(project.id, 80),
+        needGodot ? studioApi.getGodotStatus(project.id) : Promise.resolve(null),
+        needGodot ? studioApi.getGodotDiagnostics(project.id, 80) : Promise.resolve(null),
         studioApi.getWebPreviewStatus(project.id),
         studioApi.getGameTuning(project.id).catch(() => null),
-        studioApi.getOptionalModule("godot-engine").catch(() => null),
+        needGodot ? studioApi.getOptionalModule("godot-engine").catch(() => null) : Promise.resolve(null),
       ]);
-      setGodotStatus(gStatus);
-      setGodotDiagnostics(gDiag.entries);
+      if (gStatus) setGodotStatus(gStatus);
+      if (gDiag) setGodotDiagnostics(gDiag.entries);
       setWebStatus(wStatus);
       if (gMod) {
         setGodotModule(gMod.module);
@@ -111,7 +115,7 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
     } catch {
       // 忽略瞬时轮询波动
     }
-  }, [project.id]);
+  }, [project.id, project.engineKind, engineTab, godotStatus?.lifecycleState]);
 
   // 监听 Godot 引擎模块按需下载进度；安装完成时自动刷新预览可用态，无需切去设置页
   useEffect(() => {
@@ -132,13 +136,20 @@ export function LivePreviewPanel(props: LivePreviewPanelProps): React.ReactEleme
     void refreshStatuses();
   }, [refreshStatuses, workspaceRevision]);
 
+  const anyPreviewActive =
+    webStatus?.state === "running" ||
+    webStatus?.state === "starting" ||
+    (godotStatus !== null && godotStatus.lifecycleState !== "stopped");
+
   useEffect(() => {
     if (!visible) return undefined;
+    // 运行中每 3 秒刷新诊断，全空闲态放缓至 10 秒，显著降低后台无效轮询开销
+    const intervalMs = anyPreviewActive ? 3000 : 10_000;
     const timer = window.setInterval(() => {
       void refreshStatuses();
-    }, 3000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [visible, refreshStatuses]);
+  }, [visible, anyPreviewActive, refreshStatuses]);
 
   const handleRunGodot = async (overrideMode?: GodotPreviewMode) => {
     setBusy(true);

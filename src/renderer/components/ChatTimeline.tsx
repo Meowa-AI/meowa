@@ -224,6 +224,29 @@ function TurnView(props: {
                 [{dict.chat.modePlan}]
               </div>
             ) : null}
+            {turn.user.attachments && turn.user.attachments.length > 0 ? (
+              <div className="mb-2 flex flex-wrap gap-1.5">
+                {turn.user.attachments.map((att) =>
+                  att.previewDataUrl ? (
+                    <img
+                      key={att.id}
+                      src={att.previewDataUrl}
+                      alt={att.name}
+                      className="max-h-32 max-w-[180px] rounded-lg border object-cover"
+                      style={{ borderColor: "var(--ui-border)" }}
+                    />
+                  ) : (
+                    <span
+                      key={att.id}
+                      className="rounded border px-2 py-0.5 text-[11px]"
+                      style={{ borderColor: "var(--ui-border)", color: "var(--ui-text-secondary)" }}
+                    >
+                      {att.name}
+                    </span>
+                  ),
+                )}
+              </div>
+            ) : null}
             {turn.user.text}
           </div>
         </div>
@@ -292,8 +315,8 @@ function TurnView(props: {
         </div>
       ))}
 
-      {/* 进行中且尚无正文时的呼吸状态行 */}
-      {running && lastAssistant && !lastAssistant.text ? (
+      {/* 进行中状态行：即使已有部分引导文字，只要仍在流式或执行工具就始终展示当前活动阶段，避免假死错觉 */}
+      {running ? (
         <div
           className="flex animate-pulse items-center gap-2 text-[13px]"
           style={{ color: "var(--ui-text-secondary)" }}
@@ -302,7 +325,17 @@ function TurnView(props: {
             className="inline-block h-2 w-2 rounded-full"
             style={{ backgroundColor: "var(--ui-accent)" }}
           />
-          <span>{dict.chat.runningStatus}</span>
+          <span>
+            {(() => {
+              const activeTool = [...turn.tools].reverse().find((t) => t.status === "running");
+              if (activeTool) {
+                return formatTemplate(dict.chat.runningToolStatus, {
+                  tool: activeTool.toolName,
+                });
+              }
+              return dict.chat.runningStatus;
+            })()}
+          </span>
         </div>
       ) : null}
 
@@ -346,6 +379,7 @@ function WorkLog(props: {
       ) : null}
       {props.tools.length > 0 ? (
         <ExpandableRow
+          defaultOpen={props.live}
           icon={
             props.live && props.tools.some((t) => t.status === "running") ? (
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" strokeWidth={1.5} />
@@ -356,7 +390,7 @@ function WorkLog(props: {
           label={summarizeTools(props.tools, dict)}
           failed={props.tools.some((t) => t.status === "error")}
         >
-          <div className="space-y-px py-1 pl-6">
+          <div className="space-y-1 py-1 pl-6">
             {props.tools.map((t) => (
               <ToolRow key={t.id} tool={t} />
             ))}
@@ -372,9 +406,10 @@ function ExpandableRow(props: {
   readonly icon: React.ReactNode;
   readonly label: string;
   readonly failed?: boolean;
+  readonly defaultOpen?: boolean;
   readonly children: React.ReactNode;
 }): React.ReactElement {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(Boolean(props.defaultOpen));
   return (
     <div>
       <button
@@ -410,33 +445,90 @@ function ExpandableRow(props: {
   );
 }
 
-/** 展开后的单条工具调用明细：工具名胶囊 + 参数摘要，失败标红、运行中转圈 */
+/** 渲染工具输出与简易 unified diff 高亮（+/- 行自动着色） */
+function ToolOutputViewer(props: { readonly output: string }): React.ReactElement {
+  const lines = props.output.split(/\r?\n/u);
+  const looksLikeDiff = lines.some(
+    (l) => l.startsWith("@@ ") || l.startsWith("+++ ") || l.startsWith("--- "),
+  );
+  return (
+    <pre
+      className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-md border p-2 font-mono text-[11px] leading-relaxed"
+      style={{
+        backgroundColor: "var(--ui-bg-surface)",
+        borderColor: "var(--ui-border)",
+        color: "var(--ui-text-secondary)",
+      }}
+    >
+      {looksLikeDiff
+        ? lines.map((line, idx) => {
+            const color =
+              line.startsWith("+") && !line.startsWith("+++")
+                ? "var(--ui-success)"
+                : line.startsWith("-") && !line.startsWith("---")
+                  ? "var(--ui-danger)"
+                  : line.startsWith("@@")
+                    ? "var(--ui-accent)"
+                    : undefined;
+            return (
+              <span key={idx} style={color ? { color } : undefined}>
+                {line}
+                {idx < lines.length - 1 ? "\n" : ""}
+              </span>
+            );
+          })
+        : props.output}
+    </pre>
+  );
+}
+
+/** 展开后的单条工具调用明细：工具名胶囊 + 参数摘要 + 可展开实时输出/Diff，失败标红、运行中转圈 */
 function ToolRow(props: { readonly tool: ToolItem }): React.ReactElement {
   const { dict } = useStudioPreferences();
   const { tool } = props;
+  const hasOutput = Boolean(tool.outputPreview && tool.outputPreview.trim());
+  const [expanded, setExpanded] = useState(
+    tool.status === "running" || tool.status === "error",
+  );
   return (
-    <div
-      className="flex min-w-0 items-center gap-2 py-0.5 text-[12px]"
-      style={{ color: "var(--ui-text-muted)" }}
-      title={tool.inputSummary}
-    >
-      {tool.status === "running" ? (
-        <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.5} />
-      ) : (
-        <span style={{ color: "var(--ui-text-muted)" }}>{toolIcon(classifyTool(tool.toolName))}</span>
-      )}
-      <code
-        className="shrink-0 rounded px-1.5 py-px font-mono text-[11px]"
-        style={{ backgroundColor: "var(--ui-bg-elevated)", color: "var(--ui-text-secondary)" }}
+    <div className="min-w-0">
+      <button
+        type="button"
+        disabled={!hasOutput}
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full min-w-0 items-center gap-2 py-0.5 text-left text-[12px] disabled:cursor-default"
+        style={{ color: "var(--ui-text-muted)" }}
+        title={tool.inputSummary}
       >
-        {tool.toolName}
-      </code>
-      <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{tool.inputSummary}</span>
-      {tool.status === "error" ? (
-        <span className="shrink-0" style={{ color: "var(--ui-danger)" }}>
-          {dict.chat.workToolFailed}
-        </span>
-      ) : null}
+        {tool.status === "running" ? (
+          <Loader2 className="h-3 w-3 shrink-0 animate-spin" strokeWidth={1.5} />
+        ) : (
+          <span style={{ color: "var(--ui-text-muted)" }}>{toolIcon(classifyTool(tool.toolName))}</span>
+        )}
+        <code
+          className="shrink-0 rounded px-1.5 py-px font-mono text-[11px]"
+          style={{ backgroundColor: "var(--ui-bg-elevated)", color: "var(--ui-text-secondary)" }}
+        >
+          {tool.toolName}
+        </code>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{tool.inputSummary}</span>
+        {tool.status === "error" ? (
+          <span className="shrink-0" style={{ color: "var(--ui-danger)" }}>
+            {dict.chat.workToolFailed}
+          </span>
+        ) : null}
+        {hasOutput ? (
+          <ChevronRight
+            className="h-3 w-3 shrink-0"
+            strokeWidth={1.5}
+            style={{
+              transform: expanded ? "rotate(90deg)" : "none",
+              transition: "transform 140ms var(--ui-ease)",
+            }}
+          />
+        ) : null}
+      </button>
+      {hasOutput && expanded ? <ToolOutputViewer output={tool.outputPreview!} /> : null}
     </div>
   );
 }

@@ -24,7 +24,6 @@ import {
 } from "lucide-react";
 import type { CloudCanvasProjectSummary } from "../../shared/cloud-v2-contract.js";
 import {
-  isProjectTrustedToRun,
   resolveProjectCloudId,
   type ProjectState,
 } from "../../shared/contracts.js";
@@ -813,9 +812,6 @@ function ProjectCard(props: {
         </div>
         <div className="mt-1 flex items-center gap-2 text-[12px]" style={{ color: "var(--ui-text-muted)" }}>
           <span>{formatDate(proj.updatedAt)}</span>
-          {!isProjectTrustedToRun(proj) ? (
-            <span style={{ color: "var(--ui-warning)" }}>{dict.homeView.untrusted}</span>
-          ) : null}
         </div>
       </div>
     </div>

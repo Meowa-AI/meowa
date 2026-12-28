@@ -1,6 +1,6 @@
 // 首页右下角「？」帮助浮动按钮：问题反馈 / 使用教程 / 快捷键 / 更新日志 / 社群 / 关于 + 版本号
 import React, { useRef, useState } from "react";
-import { BookOpen, FileText, Info, Keyboard, MessageSquare, ShieldCheck, Users, X } from "lucide-react";
+import { BookOpen, FileText, FolderOpen, Info, Keyboard, MessageSquare, ShieldCheck, Users, X } from "lucide-react";
 import {
   MEOWA_HELP_LINKS,
   MEOWA_WEBSITE_URL,
@@ -69,6 +69,15 @@ export function HelpButton(): React.ReactElement {
               label={dict.help.shortcuts}
               onClick={go(() => setShortcutsOpen(true))}
             />
+            {window.meowaDesktop?.openLogsFolder ? (
+              <PopoverMenuItem
+                icon={<FolderOpen className={iconCls} strokeWidth={1.7} />}
+                label={dict.chat.openLogsFolder}
+                onClick={go(() => {
+                  void window.meowaDesktop?.openLogsFolder().catch(() => undefined);
+                })}
+              />
+            ) : null}
             <PopoverMenuSeparator />
             <PopoverMenuItem
               icon={<Users className={iconCls} strokeWidth={1.7} />}

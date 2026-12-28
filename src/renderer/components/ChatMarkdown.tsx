@@ -1,8 +1,80 @@
 // 对话区助手消息 Markdown 渲染（GFM 表格 / 加粗 / 列表 / 代码块 / 链接），统一套用 Version B 暖调令牌
 // 安全说明：react-markdown 默认不渲染原始 HTML，只生成 React 元素，Agent 输出中的 <script> 等标签会作为纯文本处理
-import React from "react";
+import React, { useState } from "react";
+import { Check, Copy } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useStudioPreferences } from "../i18n.js";
+
+/** 从 React children 中提取代码块纯文本用于一键复制 */
+function extractCodeText(node: React.ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractCodeText).join("");
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractCodeText(node.props.children);
+  }
+  return "";
+}
+
+/** 从 <pre><code> 子节点提取 language-xxx 语言标签 */
+function extractCodeLanguage(node: React.ReactNode): string | null {
+  if (React.isValidElement<{ className?: string }>(node)) {
+    const cls = node.props.className ?? "";
+    const m = /language-([a-zA-Z0-9_+-]+)/u.exec(cls);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+/** 带语言标签与一键复制按钮的代码块容器 */
+function CodeBlockPre(props: { readonly children?: React.ReactNode }): React.ReactElement {
+  const { dict } = useStudioPreferences();
+  const [copied, setCopied] = useState(false);
+  const lang = extractCodeLanguage(props.children);
+
+  const handleCopy = () => {
+    const raw = extractCodeText(props.children).replace(/\n$/u, "");
+    if (!raw) return;
+    void navigator.clipboard?.writeText(raw).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    });
+  };
+
+  return (
+    <div
+      className="group/code my-2 overflow-hidden rounded-lg border"
+      style={{ backgroundColor: "var(--ui-bg-surface)", borderColor: "var(--ui-border)" }}
+    >
+      <div
+        className="flex items-center justify-between border-b px-3 py-1 text-[11px]"
+        style={{
+          borderColor: "var(--ui-border)",
+          backgroundColor: "var(--ui-bg-elevated)",
+          color: "var(--ui-text-muted)",
+        }}
+      >
+        <span className="font-mono uppercase">{lang ?? "code"}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:opacity-85"
+          style={{ color: "var(--ui-text-secondary)" }}
+        >
+          {copied ? (
+            <Check className="h-3 w-3" strokeWidth={1.8} />
+          ) : (
+            <Copy className="h-3 w-3" strokeWidth={1.5} />
+          )}
+          <span>{copied ? dict.chat.copied : dict.chat.copyCode}</span>
+        </button>
+      </div>
+      <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-relaxed">
+        {props.children}
+      </pre>
+    </div>
+  );
+}
 
 /** 各 Markdown 元素到暖调样式的映射（保持对话正文 14px / 行高 1.65 的节奏） */
 const markdownComponents: Components = {
@@ -36,7 +108,7 @@ const markdownComponents: Components = {
       {children}
     </a>
   ),
-  // 行内代码：浅灰胶囊；代码块由 pre 包裹并在下面单独设定样式
+  // 行内代码：浅灰胶囊；代码块由 CodeBlockPre 包裹并在下面单独设定样式
   code: ({ className, children }) => {
     const isBlock = typeof className === "string" && className.startsWith("language-");
     if (isBlock) {
@@ -51,14 +123,7 @@ const markdownComponents: Components = {
       </code>
     );
   },
-  pre: ({ children }) => (
-    <pre
-      className="my-2 overflow-x-auto rounded-lg border p-3 font-mono text-[12px] leading-relaxed"
-      style={{ backgroundColor: "var(--ui-bg-surface)", borderColor: "var(--ui-border)" }}
-    >
-      {children}
-    </pre>
-  ),
+  pre: ({ children }) => <CodeBlockPre>{children}</CodeBlockPre>,
   // GFM 表格：外层可横向滚动，细线分隔，表头浅底
   table: ({ children }) => (
     <div

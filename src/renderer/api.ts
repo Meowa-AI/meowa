@@ -34,6 +34,8 @@ import type {
   GameDesignerSubmitRequest,
 } from "../shared/game-designer-contract.js";
 import type {
+  AgentAccessMode,
+  AgentApprovalDecision,
   AgentModelRef,
   AgentModelSummary,
   AgentReasoningLevel,
@@ -41,6 +43,7 @@ import type {
   ConversationSummary,
   ModelOAuthOperationStatus,
   ModelProviderSummary,
+  PendingAgentApproval,
   ProjectDeleteCheckResponse,
   ProjectDeleteRequest,
   ProjectDeleteResponse,
@@ -52,6 +55,7 @@ import type {
   SaveCustomProviderRequest,
   UndoTurnRequest,
   UndoTurnResponse,
+  UserPromptAttachment,
   WorkspaceFileNode,
 } from "../shared/contracts.js";
 import type {
@@ -841,11 +845,11 @@ export const studioApi = {
       body: JSON.stringify(payload),
     }),
 
-  listModels: () =>
+  listModels: (rescan = false) =>
     daemonFetch<{
       readonly models: readonly AgentModelSummary[];
       readonly defaultModel?: AgentModelRef;
-    }>("/models"),
+    }>(`/models${rescan ? "?rescan=1" : ""}`),
 
   listProjects: () =>
     daemonFetch<{ readonly projects: readonly ProjectState[] }>("/projects"),
@@ -1074,12 +1078,22 @@ export const studioApi = {
       `/projects/${encodeURIComponent(projectId)}/conversations`,
     ),
 
-  createConversation: (projectId: string, title?: string) =>
+  createConversation: (
+    projectId: string,
+    input?:
+      | string
+      | {
+          readonly title?: string;
+          readonly model?: AgentModelRef;
+          readonly reasoningLevel?: AgentReasoningLevel;
+          readonly accessMode?: AgentAccessMode;
+        },
+  ) =>
     daemonFetch<{ readonly conversation: ConversationDetail }>(
       `/projects/${encodeURIComponent(projectId)}/conversations`,
       {
         method: "POST",
-        body: JSON.stringify({ title }),
+        body: JSON.stringify(typeof input === "string" ? { title: input } : (input ?? {})),
       },
     ),
 
@@ -1091,7 +1105,11 @@ export const studioApi = {
   updateConversation: (
     projectId: string,
     conversationId: string,
-    patch: { readonly model?: AgentModelRef; readonly reasoningLevel?: AgentReasoningLevel },
+    patch: {
+      readonly model?: AgentModelRef;
+      readonly reasoningLevel?: AgentReasoningLevel;
+      readonly accessMode?: AgentAccessMode;
+    },
   ) =>
     daemonFetch<{ readonly conversation: ConversationDetail }>(
       `/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(conversationId)}`,
@@ -1104,13 +1122,37 @@ export const studioApi = {
   submitTurn: (
     projectId: string,
     conversationId: string,
-    payload: { readonly prompt: string; readonly mode?: PromptMode; readonly model?: AgentModelRef },
+    payload: {
+      readonly prompt: string;
+      readonly attachments?: readonly UserPromptAttachment[];
+      readonly mode?: PromptMode;
+      readonly model?: AgentModelRef;
+      readonly reasoningLevel?: AgentReasoningLevel;
+    },
   ) =>
     daemonFetch<{ readonly conversation: ConversationDetail }>(
       `/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(conversationId)}/turns`,
       {
         method: "POST",
         body: JSON.stringify(payload),
+      },
+    ),
+
+  respondApproval: (
+    projectId: string,
+    conversationId: string,
+    approvalId: string,
+    decision: AgentApprovalDecision,
+  ) =>
+    daemonFetch<{
+      readonly ok: boolean;
+      readonly approval: PendingAgentApproval;
+      readonly decision: AgentApprovalDecision;
+    }>(
+      `/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(conversationId)}/approvals/${encodeURIComponent(approvalId)}`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision }),
       },
     ),
 
@@ -1520,25 +1562,108 @@ export const studioApi = {
     onEvent: (evt: RuntimeSseEvent) => void,
     options?: { readonly onError?: () => void },
   ): () => void {
-    const { baseUrl, token } = getRuntimeConnection();
-    const url = `${baseUrl}/events?token=${encodeURIComponent(token)}`;
-    const source = new EventSource(url);
-
-    source.onmessage = (msg) => {
-      try {
-        const parsed = JSON.parse(msg.data) as RuntimeSseEvent;
-        onEvent(parsed);
-      } catch {
-        // 忽略心跳帧
-      }
-    };
-
-    source.onerror = () => {
-      options?.onError?.();
-    };
-
-    return () => {
-      source.close();
-    };
+    return subscribeSharedEvents(onEvent, options);
   },
 };
+
+/**
+ * 渲染进程级单例复用 SSE 连接池：
+ * 1. 全窗口最多只维护 1 条 EventSource 连接，彻底消除多组件订阅耗尽 Chromium 6 连接池导致 fetch 死锁的隐患；
+ * 2. 追踪 lastEventId 并在断线重连时自动附带 ?after=<seq> 请求参数，防止断网或休眠恢复后丢事件；
+ * 3. 当守护进程重启导致 baseUrl/token 变化时自动切换新连接。
+ */
+interface SharedSseSubscriber {
+  readonly onEvent: (evt: RuntimeSseEvent) => void;
+  readonly onError?: () => void;
+}
+
+const sharedSseSubscribers = new Set<SharedSseSubscriber>();
+let sharedSseSource: EventSource | null = null;
+let sharedSseConnKey = "";
+let sharedSseLastSeq = 0;
+let sharedSseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+function closeSharedSseSource(): void {
+  if (sharedSseReconnectTimer) {
+    clearTimeout(sharedSseReconnectTimer);
+    sharedSseReconnectTimer = null;
+  }
+  if (sharedSseSource) {
+    sharedSseSource.close();
+    sharedSseSource = null;
+  }
+}
+
+function ensureSharedSseConnected(): void {
+  if (sharedSseSubscribers.size === 0) {
+    closeSharedSseSource();
+    return;
+  }
+  const { baseUrl, token } = getRuntimeConnection();
+  const nextKey = `${baseUrl}|${token}`;
+  if (sharedSseConnKey !== nextKey) {
+    closeSharedSseSource();
+    sharedSseConnKey = nextKey;
+    sharedSseLastSeq = 0;
+  }
+  if (sharedSseSource && sharedSseSource.readyState !== EventSource.CLOSED) {
+    return;
+  }
+  closeSharedSseSource();
+
+  const afterQuery = sharedSseLastSeq > 0 ? `&after=${encodeURIComponent(String(sharedSseLastSeq))}` : "";
+  const url = `${baseUrl}/events?token=${encodeURIComponent(token)}${afterQuery}`;
+  const source = new EventSource(url);
+  sharedSseSource = source;
+
+  source.onmessage = (msg) => {
+    const seqNum = Number(msg.lastEventId);
+    if (Number.isFinite(seqNum) && seqNum > sharedSseLastSeq) {
+      sharedSseLastSeq = seqNum;
+    }
+    try {
+      const parsed = JSON.parse(msg.data) as RuntimeSseEvent;
+      for (const sub of [...sharedSseSubscribers]) {
+        sub.onEvent(parsed);
+      }
+    } catch {
+      // 忽略心跳帧
+    }
+  };
+
+  source.onerror = () => {
+    for (const sub of [...sharedSseSubscribers]) {
+      sub.onError?.();
+    }
+    // 关闭浏览器默认不带 ?after= 的连接并由我们以最新 lastEventId 退避重连，避免断线丢事件
+    source.close();
+    if (sharedSseSource === source) {
+      sharedSseSource = null;
+    }
+    if (sharedSseSubscribers.size > 0 && !sharedSseReconnectTimer) {
+      sharedSseReconnectTimer = setTimeout(() => {
+        sharedSseReconnectTimer = null;
+        ensureSharedSseConnected();
+      }, 1_000);
+    }
+  };
+}
+
+function subscribeSharedEvents(
+  onEvent: (evt: RuntimeSseEvent) => void,
+  options?: { readonly onError?: () => void },
+): () => void {
+  const subscriber: SharedSseSubscriber = {
+    onEvent,
+    ...(options?.onError ? { onError: options.onError } : {}),
+  };
+  sharedSseSubscribers.add(subscriber);
+  ensureSharedSseConnected();
+
+  return () => {
+    sharedSseSubscribers.delete(subscriber);
+    if (sharedSseSubscribers.size === 0) {
+      closeSharedSseSource();
+    }
+  };
+}
