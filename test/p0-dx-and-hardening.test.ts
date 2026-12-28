@@ -735,4 +735,47 @@ srv.listen(0, "127.0.0.1", () => {
     invalidateGodotBinaryCache();
     expect(existsSync(emptyDir)).toBe(true);
   });
+
+  it("极致精简上下文：系统提示词不再灌入大段 SKILL.md，Codex dynamicTools 仅暴露 3 个按需渐进桥工具", async () => {
+    const dataDir = await makeTempDir("meowa-min-ctx-data-");
+    const wsDir = await makeTempDir("meowa-min-ctx-ws-");
+    activeApp = await createMeowaDaemonApp({
+      dataDirectory: dataDir,
+      accessToken: "minimal-context-high-entropy-token-1234567",
+    });
+    const project = await activeApp.projects.createOrOpenProject({
+      name: "SlimContextGame",
+      workspacePath: wsDir,
+      engineKind: "godot",
+    });
+    const trusted = await activeApp.projects.grantWorkspaceTrust(project.id);
+
+    // 1. 系统提示词严格压至极简单行（< 200 字符），不再塞入 10KB SKILL.md
+    const surface = await activeApp.conversations.inspectPromptSurface(trusted, "review");
+    const totalPromptChars = surface.systemAppendPrompts.join("\n").length;
+    expect(totalPromptChars).toBeLessThan(200);
+    expect(surface.systemAppendPrompts.join("\n")).not.toContain("Meowa Studio");
+
+    // 2. Codex dynamicTools 仅暴露 3 个渐进发现元工具（tool_search / tool_describe / tool_call），且可按需检索到底层工具
+    const dynamicTools = await activeApp.mcpHub.collectDynamicToolsForCli({
+      project: trusted,
+      trusted: true,
+      mode: "review",
+    });
+    expect(dynamicTools.map((t) => t.name).sort()).toEqual([
+      "tool_call",
+      "tool_describe",
+      "tool_search",
+    ]);
+
+    const searchTool = dynamicTools.find((t) => t.name === "tool_search")!;
+    const searchRes = await searchTool.execute(
+      "c_search",
+      { query: "godot scene" },
+      new AbortController().signal,
+    );
+    expect(searchRes.isError).toBe(false);
+    const searchText = searchRes.content[0]?.type === "text" ? searchRes.content[0].text : "";
+    expect(searchText).toContain("godot_scene_txn");
+  });
 });

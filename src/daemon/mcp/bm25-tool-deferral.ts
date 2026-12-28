@@ -102,9 +102,9 @@ export function createProgressiveToolBridgeDefinitions(params: {
   return [
     defineTool({
       name: "tool_search",
-      label: "Search Available Studio & MCP Tools (BM25)",
+      label: "Search Studio Tools",
       description:
-        "Search all available studio, workshop, engine, and external MCP tools by keyword or capability using local BM25 ranking.",
+        "Search on-demand workspace tools by keyword (preview, godot, web_preview, canvas, assets, library, sdk, export).",
       parameters: Type.Object({
         query: Type.String({ description: "Keywords describing the needed capability." }),
         limit: Type.Optional(Type.Number({ minimum: 1, maximum: 25 })),

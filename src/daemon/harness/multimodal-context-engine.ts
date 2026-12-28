@@ -605,21 +605,13 @@ export function wrapUserPromptWithTurnEnvelope(params: {
 }): string {
   const prefixes: string[] = [];
 
+  // 仅在进入或退出只读 Plan 模式时注入简短模式切换标记；常规 review/full-access 由宿主协议原生控制，零多余提示词
   if (params.mode === "plan") {
     prefixes.push(
-      "<mode_switch>PLAN_ONLY: Read-only exploration and architecture planning. Mutating tools and shell commands are strictly blocked by the host.</mode_switch>",
+      "<mode_switch>PLAN_ONLY: Read-only mode. Mutating tools and commands are blocked.</mode_switch>",
     );
-  } else if (params.mode === "review" && params.previousMode !== "review") {
-    prefixes.push(
-      "<mode_switch>REQUEST_REVIEW: File edits, shell commands, and mutating tools require explicit user review before execution. Keep actions focused and clear.</mode_switch>",
-    );
-  } else if (
-    (params.mode === "full-access" || params.mode === "default") &&
-    (params.previousMode === "plan" || params.previousMode === "review")
-  ) {
-    prefixes.push(
-      "<mode_switch>FULL_ACCESS: Mutating and verification tools are active without per-action review prompts.</mode_switch>",
-    );
+  } else if (params.previousMode === "plan") {
+    prefixes.push("<mode_switch>EXECUTION_ENABLED</mode_switch>");
   }
 
   if (params.restoreNoticeCommitSeq !== undefined) {

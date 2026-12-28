@@ -516,7 +516,9 @@ export class MeowaMcpHub {
   }
 
   /**
-   * 为原生支持动态工具回调的 CLI 驱动（如 Codex App Server `dynamicTools`）构造零子进程开销的内存工具列表
+   * 为原生支持动态工具回调的 CLI 驱动（如 Codex App Server `dynamicTools`）构造极致精简的内存工具列表：
+   * 仅暴露 3 个 BM25 渐进发现/调用元工具（tool_search / tool_describe / tool_call）与用户显式启用的外部 MCP 工具，
+   * 将首轮上下文工具 Schema 从 40+ 个（~10k tokens）压至 3 个（~350 tokens），按需检索并完整保留全部工作室能力。
    */
   async collectDynamicToolsForCli(params: {
     readonly project: ProjectState;
@@ -529,7 +531,12 @@ export class MeowaMcpHub {
       getDynamicMode: () => params.mode,
     });
 
-    return tools.map((tool) => ({
+    const progressiveNames = new Set(["tool_search", "tool_describe", "tool_call"]);
+    const slimTools = tools.filter(
+      (t) => progressiveNames.has(t.name) || t.name.startsWith("ext_"),
+    );
+
+    return slimTools.map((tool) => ({
       name: tool.name,
       description: tool.description,
       inputSchema: normalizeSchemaObject(tool.parameters),

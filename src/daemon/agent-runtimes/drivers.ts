@@ -250,6 +250,10 @@ async function runClaudeCodeTurn(
     if (input.resumeSessionId) {
       cliArgs.push("--resume", input.resumeSessionId);
     }
+    // 仅当调用方显式传入附加系统指令时通过原生 --append-system-prompt 注入，严禁污染用户消息正文
+    if (input.developerInstructions && !input.resumeSessionId) {
+      cliArgs.push("--append-system-prompt", input.developerInstructions);
+    }
 
     const env = buildAgentProcessEnv("claude-code-cli", input.executable.displayPath, {
       ...(input.envOverrides ?? {}),
@@ -261,10 +265,7 @@ async function runClaudeCodeTurn(
       CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
     });
 
-    const fullPrompt =
-      input.developerInstructions && !input.resumeSessionId
-        ? `${input.developerInstructions}\n\n---\n\n${input.prompt}`
-        : input.prompt;
+    const fullPrompt = input.prompt;
 
     let externalSessionId = input.resumeSessionId;
     let finalResultError: string | undefined;

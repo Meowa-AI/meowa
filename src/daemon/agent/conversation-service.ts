@@ -57,7 +57,6 @@ import type { GodotPreviewManager } from "../godot/godot-service.js";
 import {
   analyzePngBlankFrame,
   buildDeterministicConversationHandoff,
-  buildGameDesignUserMessageIndex,
   DEGENERATE_STREAM_PLACEHOLDER,
   HysteresisImageOffloader,
   RepeatToolLoopBreaker,
@@ -66,18 +65,12 @@ import {
   wrapUserPromptWithTurnEnvelope,
 } from "../harness/multimodal-context-engine.js";
 import type { MeowaMcpHub } from "../mcp/mcp-hub.js";
-import { resolveBundledResourcePath } from "../infra/resource-paths.js";
 import type { WorkspaceCheckpointStore } from "../workspace/checkpoints.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
 import type { ModelCatalogService } from "./model-service.js";
 
 /** 内置 Pi 热会话默认空闲保留时长：15 分钟无活动自动释放内存 */
 const WARM_PI_SESSION_IDLE_TTL_MS = 15 * 60 * 1000;
-
-const STATIC_COLLAB_DISCIPLINE = [
-  "Users and visual workbenches may edit files between turns; always base edits on current disk files and never revert user changes.",
-  "Passing a static build does not equal runtime playability; verify interactive game behavior before concluding code changes.",
-].join("\n");
 
 interface StoredConversationRecord {
   readonly id: string;
@@ -141,7 +134,6 @@ interface QueuedPromptEntry {
 
 export class ConversationService {
   readonly #piAgentDir: string;
-  readonly #repositoryRoot: string | undefined;
   readonly #activeAbortControllers = new Map<string, AbortController>();
   readonly #queuedPromptsByConversation = new Map<string, QueuedPromptEntry[]>();
   readonly #conversationsByProject = new Map<string, Map<string, StoredConversationRecord>>();
@@ -167,10 +159,9 @@ export class ConversationService {
     private readonly checkpoints: WorkspaceCheckpointStore,
     private readonly eventBus: RuntimeEventBus,
     piAgentDir: string,
-    repositoryRoot?: string,
+    _repositoryRoot?: string,
   ) {
     this.#piAgentDir = piAgentDir;
-    this.#repositoryRoot = repositoryRoot;
     this.#approvals = new AgentApprovalBroker(eventBus);
   }
 
@@ -272,12 +263,8 @@ export class ConversationService {
     mode: PromptMode,
   ): Promise<StaticPromptSurfaceSnapshot> {
     const trusted = isProjectTrustedToRun(project);
-    const dynamicSkillPrompt = await this.#buildDynamicSkillGuidance(project);
-    const systemAppendPrompts = [
-      `You are working inside Meowa Studio on game project "${project.name}" at ${project.workspacePath}.`,
-      STATIC_COLLAB_DISCIPLINE,
-      ...(dynamicSkillPrompt ? [dynamicSkillPrompt] : []),
-    ];
+    // 极致精简系统提示词：仅保留单行工作区坐标，不再灌入大段 SKILL.md 稀释模型上下文
+    const systemAppendPrompts = [`Workspace: ${project.workspacePath}`];
 
     const { tools: hubTools, readOnlyToolNames } = await this.mcpHub.collectSessionStableTools({
       project,
@@ -1128,16 +1115,15 @@ export class ConversationService {
       const crossRuntimeHandoff = switchedRuntime
         ? buildDeterministicConversationHandoff(params.priorItemsSnapshot)
         : null;
-      const gameDesignIndex = await buildGameDesignUserMessageIndex(project.workspacePath);
       abortController.signal.throwIfAborted();
 
+      // 仅在真正必要（Plan 模式、Undo 回滚提醒、跨运行时交接）时追加极简信封，常规对话零额外提示词包装
       const envelopedUserPrompt = wrapUserPromptWithTurnEnvelope({
         rawUserPrompt: params.rawPrompt,
         mode,
         previousMode: params.previousMode,
         restoreNoticeCommitSeq: params.restoreNoticeSeq,
         crossRuntimeHandoff,
-        gameDesignIndex,
       });
 
       this.#deferredMainPreviewByProject.delete(project.id);
@@ -1433,12 +1419,6 @@ export class ConversationService {
     try {
       const mcpEndpoint = `${this.#daemonLoopbackOrigin}/mcp/session/${encodeURIComponent(lease.sessionId)}`;
       const resumeId = params.rec.cliResumeIds?.[params.runtimeId];
-      const dynamicSkillPrompt = await this.#buildDynamicSkillGuidance(params.authProject);
-      const developerInstructions = [
-        `You are working inside Meowa Studio on game project "${params.authProject.name}".`,
-        STATIC_COLLAB_DISCIPLINE,
-        ...(dynamicSkillPrompt ? [dynamicSkillPrompt] : []),
-      ].join("\n\n");
 
       // 剔除会覆盖用户本机 ~/.codex 或 ~/.claude 登录凭证的隔离目录变量，仅保留安全的缓存/临时目录变量
       const safeEnvOverrides: Record<string, string> = {};
@@ -1447,6 +1427,8 @@ export class ConversationService {
         safeEnvOverrides[k] = v;
       }
 
+      // 外部 CLI（Codex / Claude Code / ACP / OpenCode）零额外 developerInstructions 注入，
+      // 完全保留 CLI 原生提示词与用户项目自带的 AGENTS.md / CLAUDE.md
       const result = await runNativeCliTurn({
         runtimeId: params.runtimeId,
         executable,
@@ -1457,7 +1439,6 @@ export class ConversationService {
         prompt: params.prompt,
         ...(params.attachments ? { attachments: params.attachments } : {}),
         ...(params.expiredResumeHandoff ? { expiredResumeHandoff: params.expiredResumeHandoff } : {}),
-        developerInstructions,
         reasoningLevel: params.rec.reasoningLevel,
         mode: params.mode,
         modelId: params.modelId,
@@ -1558,13 +1539,8 @@ export class ConversationService {
       getDynamicMode: () => liveEntryRef?.currentMode ?? params.mode,
     });
 
-    const dynamicSkillPrompt = await this.#buildDynamicSkillGuidance(params.authProject);
-    // 系统提示词严格保持单会话字节恒定（不含动态 revision、不含动态模式提示、展示恒定主工程根路径）
-    const appendPrompts = [
-      `You are working inside Meowa Studio on game project "${params.authProject.name}" at ${params.authProject.workspacePath}.`,
-      STATIC_COLLAB_DISCIPLINE,
-      ...(dynamicSkillPrompt ? [dynamicSkillPrompt] : []),
-    ];
+    // 系统提示词极致精简且严格字节恒定（仅单行工作区坐标，不含动态 revision/模式/大段 SKILL 文档）
+    const appendPrompts = [`Workspace: ${params.authProject.workspacePath}`];
 
     // 注册内置 Pi 扩展拦截器：双层阻断 Plan/未信任非只读调用、请求审查人工审批、重复调用循环熔断、工具超长输出 Spill 与空白截图像素方差预检
     const harnessGuardExtension: ExtensionFactory = (pi) => {
@@ -2033,37 +2009,6 @@ export class ConversationService {
     const convDir = path.join(project.storagePath, "conversations");
     const filePath = path.join(convDir, `${rec.id}.json`);
     await writeStoredAsync(filePath, rec);
-  }
-
-  /**
-   * 为未预装 .meowa/skills 的导入或空白工程按引擎特征动态拼装内置游戏研发技能规范（纯内存追加，零污染用户工程根目录）
-   */
-  async #buildDynamicSkillGuidance(project: ProjectState): Promise<string | null> {
-    if (!this.#repositoryRoot) return null;
-    if (existsSync(path.join(project.workspacePath, ".meowa", "skills"))) {
-      return null;
-    }
-
-    const skillsDir = resolveBundledResourcePath(this.#repositoryRoot, "skills");
-    const skillIds = [
-      ...(project.engineKind === "web" ? ["web-game"] : ["godot-game"]),
-      ...(project.engineKind === "hybrid" ? ["web-game"] : []),
-      "meowa-v2-assets",
-      "game-sdk",
-    ];
-
-    const sections: string[] = [];
-    for (const id of new Set(skillIds)) {
-      const content = await readFile(path.join(skillsDir, id, "SKILL.md"), "utf8").catch(
-        () => "",
-      );
-      const body = content.replace(/^---[\s\S]*?---\s*/u, "").trim();
-      if (body) {
-        sections.push(body);
-      }
-    }
-
-    return sections.length > 0 ? sections.join("\n\n") : null;
   }
 }
 
