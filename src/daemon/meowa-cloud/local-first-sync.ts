@@ -8,7 +8,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { CanonicalCanvasBoard } from "../../shared/canvas-contract.js";
 import type {
@@ -108,6 +108,8 @@ export class LocalFirstCloudSyncEngine {
   >();
   /** 按本地项目串行化首次懒绑定操作，防止并发生图或立项建出多个重复云项目 */
   readonly #lazyBindLocks = new Map<string, Promise<ProjectState>>();
+  /** 串行化本地索引落盘队列，根治 Windows 下登录/切换回调并发 rename 同一索引文件触发 EPERM 竞态 */
+  #persistQueue: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly opts: {
@@ -1580,17 +1582,39 @@ export class LocalFirstCloudSyncEngine {
   }
 
   async #persistIndex(): Promise<void> {
-    const data: PersistedLocalFirstIndex = {
-      version: 1,
-      accountScopeKey: this.#accountScopeKey,
-      casMetaBySha256: Object.fromEntries(this.#casMeta.entries()),
-      sha256ByCloudKey: Object.fromEntries(this.#sha256ByCloudKey.entries()),
-      projectSummaries: this.#projectSummaries,
-      cachedBoardsByProjectId: Object.fromEntries(this.#cachedBoards.entries()),
+    const run = async (): Promise<void> => {
+      const data: PersistedLocalFirstIndex = {
+        version: 1,
+        accountScopeKey: this.#accountScopeKey,
+        casMetaBySha256: Object.fromEntries(this.#casMeta.entries()),
+        sha256ByCloudKey: Object.fromEntries(this.#sha256ByCloudKey.entries()),
+        projectSummaries: this.#projectSummaries,
+        cachedBoardsByProjectId: Object.fromEntries(this.#cachedBoards.entries()),
+      };
+      const tmp = `${this.#indexPath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(tmp, JSON.stringify(data), "utf8");
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await rename(tmp, this.#indexPath);
+            return;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (attempt < 2 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+              await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+              continue;
+            }
+            throw err;
+          }
+        }
+      } catch (err) {
+        await rm(tmp, { force: true }).catch(() => undefined);
+        throw err;
+      }
     };
-    const tmp = `${this.#indexPath}.${randomUUID()}.tmp`;
-    await writeFile(tmp, JSON.stringify(data), "utf8");
-    await rename(tmp, this.#indexPath);
+    const next = this.#persistQueue.then(run, run);
+    this.#persistQueue = next.catch(() => undefined);
+    await next;
   }
 
   dispose(): void {

@@ -52,8 +52,26 @@ async function binariesInFolder(folder: string, platform: NodeJS.Platform): Prom
   return [...exactPaths, ...released.map((name) => path.join(folder, name))];
 }
 
-/** 查询 Windows 注册表或默认目录定位 Steam 根目录 */
+/** 探测结果进程内 TTL 缓存（60 秒），彻底消除轮询状态时每 3 秒拉起 reg.exe 与全 PATH 扫描的性能浪费 */
+const GODOT_BINARY_CACHE_TTL_MS = 60_000;
+const godotBinaryCache = new Map<string, { readonly checkedAt: number; readonly value: string | undefined }>();
+const godotBinaryInFlight = new Map<string, Promise<string | undefined>>();
+
+/** Steam 注册表查询缓存（5 分钟），避免重复拉起 reg.exe */
+let cachedSteamRoot: { readonly checkedAt: number; readonly value: string | undefined } | null = null;
+
+/** 在用户修改 Godot 路径配置或托管引擎模块安装/卸载完成后主动失效探测缓存 */
+export function invalidateGodotBinaryCache(): void {
+  godotBinaryCache.clear();
+  cachedSteamRoot = null;
+}
+
+/** 查询 Windows 注册表或默认目录定位 Steam 根目录（带 5 分钟缓存） */
 function queryWindowsSteamRoot(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const isDefaultEnv = env === process.env;
+  if (isDefaultEnv && cachedSteamRoot && Date.now() - cachedSteamRoot.checkedAt < 5 * 60_000) {
+    return Promise.resolve(cachedSteamRoot.value);
+  }
   return new Promise((resolve) => {
     execFile(
       "reg",
@@ -66,13 +84,15 @@ function queryWindowsSteamRoot(env: NodeJS.ProcessEnv): Promise<string | undefin
         const programs =
           readEnvCaseInsensitive(env, "PROGRAMFILES(X86)") ??
           readEnvCaseInsensitive(env, "PROGRAMFILES");
-        resolve(
-          found
-            ? path.win32.normalize(found)
-            : programs
-              ? path.join(programs, "Steam")
-              : undefined,
-        );
+        const resolved = found
+          ? path.win32.normalize(found)
+          : programs
+            ? path.join(programs, "Steam")
+            : undefined;
+        if (isDefaultEnv) {
+          cachedSteamRoot = { checkedAt: Date.now(), value: resolved };
+        }
+        resolve(resolved);
       },
     );
   });
@@ -142,8 +162,45 @@ async function firstAccessible(
   return undefined;
 }
 
-/** 按严格优先级惰性探测首个可用的 Godot 二进制路径；未找到时返回 undefined */
+/** 按严格优先级惰性探测首个可用的 Godot 二进制路径；未找到时返回 undefined（默认运行环境带 60s TTL 缓存与并发去重） */
 export async function findGodotBinary(
+  configuredPath?: string,
+  options: FindGodotBinaryOptions = {},
+): Promise<string | undefined> {
+  const canUseCache =
+    options.platform === undefined &&
+    options.env === undefined &&
+    options.home === undefined &&
+    options.steamRoot === undefined;
+
+  if (canUseCache) {
+    const cacheKey = JSON.stringify([
+      configuredPath ?? "",
+      options.bundledDirs ?? [],
+      options.managedDirs ?? [],
+      process.env.GODOT_PATH ?? "",
+    ]);
+    const hit = godotBinaryCache.get(cacheKey);
+    if (hit && Date.now() - hit.checkedAt < GODOT_BINARY_CACHE_TTL_MS) {
+      return hit.value;
+    }
+    const existingFlight = godotBinaryInFlight.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+    const flight = findGodotBinaryUncached(configuredPath, options).then((val) => {
+      godotBinaryCache.set(cacheKey, { checkedAt: Date.now(), value: val });
+      godotBinaryInFlight.delete(cacheKey);
+      return val;
+    });
+    godotBinaryInFlight.set(cacheKey, flight);
+    return flight;
+  }
+
+  return findGodotBinaryUncached(configuredPath, options);
+}
+
+async function findGodotBinaryUncached(
   configuredPath?: string,
   options: FindGodotBinaryOptions = {},
 ): Promise<string | undefined> {

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, ENV_KEYS } from "../shared/brand.js";
 import { consumeStartupAccessToken } from "./access.js";
 import { createMeowaDaemonApp, type MeowaDaemonApp } from "./app.js";
+import { logDaemonError, logDaemonInfo } from "./infra/daemon-log.js";
 import { NetworkSettingsService } from "./infra/network-settings.js";
 import {
   notifyDesktopNetworkProxyApplied,
@@ -30,6 +31,12 @@ async function shutdown(signal: string): Promise<void> {
 
 process.once("SIGINT", () => void shutdown("SIGINT"));
 process.once("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("uncaughtException", (err) => {
+  logDaemonError("process", "uncaughtException", err);
+});
+process.on("unhandledRejection", (reason) => {
+  logDaemonError("process", "unhandledRejection", reason);
+});
 process.on("message", (msg: unknown) => {
   if (msg && typeof msg === "object" && (msg as { channel?: string }).channel === "meowa:shutdown") {
     void shutdown("IPC");
@@ -80,6 +87,7 @@ try {
   });
 
   const boundAddress = await daemonApp.listen({ host, port });
+  logDaemonInfo("server", `daemon listening on ${boundAddress} (dev=${String(development)})`);
   // 若由 Electron 主进程通过 IPC 监督拉起，回传实际绑定的动态端口与就绪信号
   if (process.connected && process.send) {
     process.send({ channel: "meowa:daemon-listening", url: boundAddress });

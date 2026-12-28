@@ -45,7 +45,7 @@ import type {
 } from "../../shared/godot.js";
 import { registerProjectProcess, terminateProjectProcess } from "../process-lifecycle.js";
 import type { WorkspaceWriteCoordinator } from "../workspace/write-coordinator.js";
-import { findGodotBinary } from "./find-godot-binary.js";
+import { findGodotBinary, invalidateGodotBinaryCache } from "./find-godot-binary.js";
 import {
   readStoredAsync,
   refuseUnreadable,
@@ -452,6 +452,8 @@ export class GodotPreviewManager {
     }
     this.#configuredGodotPath = normalized;
     await writeStoredAsync(this.#settingsPath, { configuredPath: normalized });
+    // 用户变更自定义 Godot 路径后主动失效可执行文件探测缓存
+    invalidateGodotBinaryCache();
     return this.getEngineSettings();
   }
 
@@ -1140,7 +1142,8 @@ export class GodotPreviewManager {
     session.previewChild = null;
     session.lifecycleState = "stopped";
     if (child) {
-      await terminateProjectProcess(child).catch(() => {});
+      // Godot 预览进程在 Windows 上包含图形窗口，允许先发送温和关闭再兜底强杀进程树
+      await terminateProjectProcess(child, { hasGuiWindow: true }).catch(() => {});
     }
     return this.getStatus(projectId, workspaceScope);
   }

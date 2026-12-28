@@ -60,18 +60,65 @@ async function allocateFreeLoopbackPort(): Promise<number> {
   });
 }
 
-async function waitForHttpReachable(url: string, timeoutMs = 15_000): Promise<void> {
+async function waitForDevServerReady(params: {
+  readonly getCandidateUrls: () => readonly string[];
+  readonly child: ChildProcess;
+  readonly getRecentStderr: () => string;
+  readonly timeoutMs?: number;
+}): Promise<string> {
+  const timeoutMs = params.timeoutMs ?? 18_000;
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url, { method: "GET" });
-      if (res.status < 500) return;
-    } catch {
-      // 继续轮询
+  let exitReason: string | null = null;
+  const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
+    const tail = params.getRecentStderr().trim().slice(-400);
+    exitReason = `Dev server exited prematurely (code=${String(code)}, signal=${String(sig)})${tail ? `: ${tail}` : ""}`;
+  };
+  params.child.once("exit", onExit);
+
+  try {
+    while (Date.now() < deadline) {
+      if (exitReason) {
+        throw new Error(exitReason);
+      }
+      for (const candidateUrl of params.getCandidateUrls()) {
+        try {
+          const res = await fetch(candidateUrl, { method: "GET" });
+          if (res.status < 500) return candidateUrl;
+        } catch {
+          // 继续轮询
+        }
+      }
+      await new Promise((r) => setTimeout(r, 200));
     }
-    await new Promise((r) => setTimeout(r, 200));
+    const tail = params.getRecentStderr().trim().slice(-400);
+    throw new Error(
+      `Timed out waiting for dev server at ${params.getCandidateUrls().join(" / ")}${tail ? `: ${tail}` : ""}`,
+    );
+  } finally {
+    params.child.off("exit", onExit);
   }
-  throw new Error(`Timed out waiting for dev server at ${url}`);
+}
+
+/** 剥离 ANSI 控制序列后从开发服务器 stdout/stderr 中提取实际监听的本机回环 URL */
+function extractLoopbackUrlFromOutput(raw: string): string | null {
+  // eslint-disable-next-line no-control-regex
+  const clean = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/gu, "");
+  const m = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d{2,5})/iu.exec(clean);
+  if (!m?.[1]) return null;
+  const portNum = Number(m[1]);
+  if (!Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) return null;
+  return `http://127.0.0.1:${String(portNum)}`;
+}
+
+/** 判断根 index.html 是否是依赖 Vite/打包器编译的源码入口（不能直接当纯静态网页服务） */
+async function indexHtmlRequiresBundler(workspaceRoot: string, staticRel: string): Promise<boolean> {
+  if (staticRel !== ".") return false;
+  try {
+    const html = await readFile(path.join(workspaceRoot, "index.html"), "utf8");
+    return /<script[^>]+src=["'][^"']*\/?(?:src\/[^"']+|\.(?:tsx?|jsx))["']/iu.test(html);
+  } catch {
+    return false;
+  }
 }
 
 /** 探测工程内是否存在可直接静态服务的 HTML 入口目录（兼容普通 Web 游戏与 Godot WebGL 导出目录） */
@@ -97,22 +144,40 @@ function detectStaticDirectoryCandidate(workspaceRoot: string, explicitRel?: str
 
 async function detectPackageJsonDevScript(
   workspaceRoot: string,
-): Promise<{ readonly scriptName: "dev" | "start"; readonly runner: string } | null> {
+): Promise<{
+  readonly scriptName: "dev" | "start";
+  readonly runner: string;
+  readonly isDirectVite: boolean;
+  readonly hasDependencies: boolean;
+} | null> {
   const pkgPath = path.join(workspaceRoot, "package.json");
   if (!existsSync(pkgPath)) return null;
   try {
     const raw = JSON.parse(await readFile(pkgPath, "utf8")) as {
       scripts?: Record<string, string>;
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
     };
     const scriptName = raw.scripts?.dev ? "dev" : raw.scripts?.start ? "start" : null;
     if (!scriptName) return null;
+    const scriptBody = (raw.scripts?.[scriptName] ?? "").trim();
+    // 仅当脚本为直接调用 vite 且不含复合命令（&& / concurrently / ;）时才追加 Vite 专用 --port / --host 参数
+    const isDirectVite =
+      /(?:^|\s)(?:npx\s+|bunx\s+)?vite(?:\s|$)/iu.test(scriptBody) &&
+      !/&&|\|\||;|concurrently/iu.test(scriptBody);
+    const hasDependencies =
+      Object.keys(raw.dependencies ?? {}).length > 0 ||
+      Object.keys(raw.devDependencies ?? {}).length > 0 ||
+      isDirectVite;
     const runner = existsSync(path.join(workspaceRoot, "bun.lock")) ||
       existsSync(path.join(workspaceRoot, "bun.lockb"))
       ? "bun"
       : existsSync(path.join(workspaceRoot, "pnpm-lock.yaml"))
         ? "pnpm"
-        : "npm";
-    return { scriptName, runner };
+        : existsSync(path.join(workspaceRoot, "yarn.lock"))
+          ? "yarn"
+          : "npm";
+    return { scriptName, runner, isDirectVite, hasDependencies };
   } catch {
     return null;
   }
@@ -267,11 +332,19 @@ export class WebPreviewManager {
         isProjectTrustedToRun(project) || request.trustUntrustedScripts === true;
 
       if (devScript && (request.preferMode === "command" || !staticRel || request.preferMode === undefined) && canRunScripts) {
+        // 依赖缺失时立即快速失败，避免用户盲等 18 秒超时
+        if (devScript.hasDependencies && !existsSync(path.join(effectiveWorkspaceRoot, "node_modules"))) {
+          throw new Error(
+            `检测到工程尚未安装依赖（缺少 node_modules），请先在项目目录执行 \`${devScript.runner} install\` 后再启动预览。`,
+          );
+        }
+
         const port = await allocateFreeLoopbackPort();
-        const rawArgs =
-          devScript.runner === "bun"
+        const rawArgs = devScript.isDirectVite
+          ? devScript.runner === "bun"
             ? ["run", devScript.scriptName, "--port", String(port), "--host", "127.0.0.1"]
-            : ["run", devScript.scriptName, "--", "--port", String(port), "--host", "127.0.0.1"];
+            : ["run", devScript.scriptName, "--", "--port", String(port), "--host", "127.0.0.1"]
+          : ["run", devScript.scriptName];
         const spawnSpec = await resolvePackageManagerSpawnSpec(devScript.runner, rawArgs);
 
         const child = spawn(spawnSpec.command, [...spawnSpec.fullArgs], {
@@ -280,32 +353,70 @@ export class WebPreviewManager {
             ...process.env,
             ...spawnSpec.extraEnv,
             PORT: String(port),
+            HOST: "127.0.0.1",
             BROWSER: "none",
           },
           stdio: ["ignore", "pipe", "pipe"],
+          detached: process.platform !== "win32",
           windowsHide: true,
         });
         registerProjectProcess(child);
         session.devChild = child;
 
+        const defaultUpstreamUrl = `http://127.0.0.1:${port}`;
+        let discoveredUpstreamUrl: string | null = null;
+        let stderrTail = "";
+
+        // 必须持续排空 child.stdout（防 Windows 64KiB 管道缓冲区写满导致 Vite/Webpack 死锁）并自动探测真实监听端口
+        child.stdout?.on("data", (buf: Buffer) => {
+          const text = buf.toString("utf8");
+          if (!discoveredUpstreamUrl) {
+            const detected = extractLoopbackUrlFromOutput(text);
+            if (detected) discoveredUpstreamUrl = detected;
+          }
+        });
+
         child.stderr?.on("data", (buf: Buffer) => {
-          const text = buf.toString("utf8").trim();
-          if (text) {
+          const text = buf.toString("utf8");
+          stderrTail = `${stderrTail}${text}`.slice(-2000);
+          if (!discoveredUpstreamUrl) {
+            const detected = extractLoopbackUrlFromOutput(text);
+            if (detected) discoveredUpstreamUrl = detected;
+          }
+          const trimmed = text.trim();
+          if (trimmed) {
             this.#pushDiagnostic(session, {
               id: randomUUID(),
               timestampIso: new Date().toISOString(),
               kind: "build",
-              message: text.slice(0, 800),
+              message: trimmed.slice(0, 800),
             });
           }
         });
 
-        const upstreamUrl = `http://127.0.0.1:${port}`;
-        await waitForHttpReachable(upstreamUrl, 18_000);
+        const upstreamUrl = await waitForDevServerReady({
+          getCandidateUrls: () =>
+            discoveredUpstreamUrl && discoveredUpstreamUrl !== defaultUpstreamUrl
+              ? [discoveredUpstreamUrl, defaultUpstreamUrl]
+              : [defaultUpstreamUrl],
+          child,
+          getRecentStderr: () => stderrTail,
+          timeoutMs: 18_000,
+        });
+
         const proxy = await createMeowaPreviewProxy({
           targetUrl: upstreamUrl,
           coopCoep,
           onDiagnostic: (diag) => this.#pushDiagnostic(session, diag),
+        });
+
+        // 运行期监听 devServer 意外崩溃，及时把预览状态置为 error 而不是永久显示 running
+        child.once("exit", (code, sig) => {
+          if (session.devChild === child && session.state === "running") {
+            session.devChild = null;
+            session.state = "error";
+            session.lastError = `开发服务器意外退出 (code=${String(code)}, signal=${String(sig)})`;
+          }
         });
 
         session.mode = "command";
@@ -314,6 +425,13 @@ export class WebPreviewManager {
         session.proxy = proxy;
         session.state = "running";
         return this.getStatus(project.id, scope);
+      }
+
+      // 若未信任外部工程同时拥有 package.json dev 脚本和源码型 index.html（如 Vite/React/TS），严禁静默落入坏静态页
+      if (devScript && !canRunScripts && (!staticRel || (await indexHtmlRequiresBundler(effectiveWorkspaceRoot, staticRel)))) {
+        throw new Error(
+          "该工程来自外部导入或社区 Remix，出于安全保护已阻止自动执行 package.json 脚本；请在界面确认信任后再启动构建预览。",
+        );
       }
 
       if (staticRel) {

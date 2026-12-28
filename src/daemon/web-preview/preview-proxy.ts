@@ -278,6 +278,8 @@ export async function createMeowaPreviewProxy(
         const rawHtml = Buffer.concat(chunks).toString("utf8");
         const injectedHtml = injectBridgeTagIntoHtml(rawHtml);
         const bodyBuf = Buffer.from(injectedHtml, "utf8");
+        // 注入桥接脚本后改为整包定长发送，必须清除上游遗留的 transfer-encoding 避免与 content-length 冲突
+        delete headersCopy["transfer-encoding"];
         delete headersCopy["content-length"];
         headersCopy["content-length"] = String(bodyBuf.byteLength);
         headersCopy["cache-control"] = "no-store";
@@ -306,6 +308,13 @@ export async function createMeowaPreviewProxy(
       headers: rewriteUpstreamHeaders(incoming),
     });
     upstreamReq.on("error", () => socket.destroy());
+    // 若上游拒绝 WebSocket 升级（返回 400/403/404 普通 HTTP 响应），及时透传并关闭防客户端永久挂起
+    upstreamReq.on("response", (res) => {
+      const statusLine = `HTTP/1.1 ${res.statusCode ?? 502} ${res.statusMessage ?? "Bad Gateway"}\r\nConnection: close\r\n\r\n`;
+      socket.write(statusLine);
+      socket.destroy();
+      res.resume();
+    });
     upstreamReq.on("upgrade", (res, upstreamSocket, upstreamHead) => {
       const statusLine = `HTTP/1.1 ${res.statusCode ?? 101} ${res.statusMessage ?? "Switching Protocols"}\r\n`;
       const rawHeaders = Object.entries(res.headers)

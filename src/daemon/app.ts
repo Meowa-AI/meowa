@@ -10,7 +10,11 @@ import {
 } from "../shared/agent-runtimes.js";
 import { APP_SLUG, DEFAULT_RENDERER_PORT } from "../shared/brand.js";
 import {
+  isAgentAccessMode,
+  isAgentReasoningLevel,
   resolveProjectCloudId,
+  type AgentAccessMode,
+  type AgentApprovalDecision,
   type AgentModelRef,
   type AgentReasoningLevel,
   type ProjectDeleteRequest,
@@ -19,6 +23,7 @@ import {
   type PromptMode,
   type SaveCustomProviderRequest,
   type UndoTurnRequest,
+  type UserPromptAttachment,
 } from "../shared/contracts.js";
 import type { CredentialVaultProvider } from "../shared/credential-vault.js";
 import { RuntimeEventBus } from "../shared/events.js";
@@ -39,7 +44,7 @@ import { registerCanvasRoutes } from "./canvas/canvas-routes.js";
 import { CanvasWorkspaceService } from "./canvas/canvas-service.js";
 import { createCanvasRegisteredTools } from "./canvas/canvas-tools.js";
 import { createGodotRegisteredTools } from "./godot/godot-agent-tools.js";
-import { findGodotBinary } from "./godot/find-godot-binary.js";
+import { findGodotBinary, invalidateGodotBinaryCache } from "./godot/find-godot-binary.js";
 import { registerGodotRoutes } from "./godot/godot-routes.js";
 import { GodotPreviewManager } from "./godot/godot-service.js";
 import { ModuleManager } from "./modules/module-manager.js";
@@ -62,6 +67,7 @@ import {
   pickDirectoryNatively,
 } from "./infra/native-directory-picker.js";
 import { NetworkSettingsService } from "./infra/network-settings.js";
+import { logDaemonError } from "./infra/daemon-log.js";
 import { redactSecrets } from "./infra/redact.js";
 import { ImmutableCasStore } from "./infra/safe-fs.js";
 import { SqliteHarnessLedger } from "./infra/sqlite-ledger.js";
@@ -197,6 +203,9 @@ export async function createMeowaDaemonApp(
   const cas = new ImmutableCasStore(options.dataDirectory);
   await Promise.all([ledger.initialize(), cas.initialize()]);
   const candidateWorkspaces = new CandidateWorkspaceManager(options.dataDirectory, cas, ledger);
+  // 启动期异步回收上次异常中断残留的 _staging 临时文件与孤儿候选区目录（不阻塞守护进程启动）
+  void cas.sweepStaging().catch(() => undefined);
+  void candidateWorkspaces.sweepOrphanCandidates().catch(() => undefined);
   const godotSigner = new GodotAuthoritativeSigner(ledger, repositoryRoot);
   const commitUndoCoordinator = new CommitAndUndoCoordinator(
     repositoryRoot,
@@ -220,6 +229,13 @@ export async function createMeowaDaemonApp(
       return undefined;
     },
     onModuleStatusChanged: (status) => {
+      if (
+        status.id === "godot-engine" &&
+        (status.state === "installed" || status.state === "not-installed")
+      ) {
+        // 托管 Godot 引擎安装或卸载完成后主动失效路径探测缓存
+        invalidateGodotBinaryCache();
+      }
       events.publish({
         type: "module.updated",
         moduleId: status.id,
@@ -260,6 +276,8 @@ export async function createMeowaDaemonApp(
             projectId,
             workspaceRoot: proj.workspacePath,
             sourceKind: "cloud_materialize",
+            onlyIfInitialized: true,
+            changedPaths: files.map((f) => f.workspaceRelativePath),
           })
           .catch(() => undefined);
       }
@@ -297,6 +315,8 @@ export async function createMeowaDaemonApp(
           projectId: project.id,
           workspaceRoot: project.workspacePath,
           sourceKind: "cloud_materialize",
+          onlyIfInitialized: true,
+          changedPaths: [...writtenPaths],
         })
         .catch(() => undefined);
       events.publish({
@@ -320,6 +340,8 @@ export async function createMeowaDaemonApp(
             projectId,
             workspaceRoot: proj.workspacePath,
             sourceKind: "workshop_save",
+            onlyIfInitialized: true,
+            changedPaths: [...changedPaths],
           })
           .catch(() => undefined);
       }
@@ -366,6 +388,8 @@ export async function createMeowaDaemonApp(
             projectId: project.id,
             workspaceRoot: project.workspacePath,
             sourceKind: "library_materialize",
+            onlyIfInitialized: true,
+            changedPaths: [...writtenPaths],
           })
           .catch(() => undefined);
       }
@@ -400,6 +424,8 @@ export async function createMeowaDaemonApp(
             projectId,
             workspaceRoot: proj.workspacePath,
             sourceKind: "cloud_materialize",
+            onlyIfInitialized: true,
+            changedPaths: [...writtenPaths],
           })
           .catch(() => undefined);
       }
@@ -569,10 +595,14 @@ export async function createMeowaDaemonApp(
       ptcRuntime,
       skillCurator,
     }),
-    ...createGodotRegisteredTools(project, godotPreviews, {
-      orchestrator: turnOrchestrator,
-      onDeferredMainPreviewRequested: (opts) => conversations.requestDeferredMainGodotPreview(opts),
-    }),
+    // 按工程引擎类型按需暴露工具，避免纯 Web 工程向模型塞入无关的 Godot 工具；Godot 工程保留 Web 预览以支持 WebGL 导出验证
+    ...(project.engineKind !== "web"
+      ? createGodotRegisteredTools(project, godotPreviews, {
+          orchestrator: turnOrchestrator,
+          onDeferredMainPreviewRequested: (opts) =>
+            conversations.requestDeferredMainGodotPreview(opts),
+        })
+      : []),
     ...createWebPreviewRegisteredTools(project, webPreviews),
     ...createMeowaCloudRegisteredTools(project, {
       auth: cloudAuth,
@@ -732,7 +762,11 @@ export async function createMeowaDaemonApp(
       reply.raw.write(`id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
 
-    const afterSeq = Number(request.query.after ?? 0);
+    // 同时兼容查询参数 ?after= 与浏览器原生 Last-Event-ID 重连请求头，防止 SSE 断线重连丢事件
+    const headerLastId = Array.isArray(request.headers["last-event-id"])
+      ? request.headers["last-event-id"][0]
+      : request.headers["last-event-id"];
+    const afterSeq = Number(request.query.after ?? headerLastId ?? 0);
     if (Number.isFinite(afterSeq) && afterSeq > 0) {
       for (const missed of events.eventsAfter(afterSeq)) {
         writeEvent(missed.seq, missed.event);
@@ -876,10 +910,11 @@ export async function createMeowaDaemonApp(
     return { provider: saved, providers: await models.listProviders() };
   });
 
-  fastify.get("/models", async () => {
+  fastify.get<{ Querystring: { rescan?: string } }>("/models", async (request) => {
+    const forceRescan = request.query.rescan === "1";
     const [piCatalog, cliModels] = await Promise.all([
       models.listAvailableModels(),
-      runtimes.listEnabledModels(),
+      runtimes.listEnabledModels(forceRescan),
     ]);
     const combined = [...cliModels, ...piCatalog.models];
     const defaultModel =
@@ -1000,8 +1035,9 @@ export async function createMeowaDaemonApp(
   });
 
   // 7. 游戏工程、会话与安全 Undo 路由
-  fastify.setErrorHandler((err, _request, reply) => {
+  fastify.setErrorHandler((err, request, reply) => {
     if (err instanceof UnreadableStoreError) {
+      logDaemonError("http", `UNREADABLE_STORE ${request.method} ${request.url}`, err);
       return reply.code(409).send({
         error: redactSecrets(err.message),
         code: "UNREADABLE_STORE",
@@ -1013,6 +1049,9 @@ export async function createMeowaDaemonApp(
         ? (err as { statusCode: number }).statusCode
         : 500;
     const rawMsg = err instanceof Error ? err.message : String(err);
+    if (statusCode >= 500) {
+      logDaemonError("http", `${String(statusCode)} ${request.method} ${request.url}`, err);
+    }
     return reply.code(statusCode).send({ error: redactSecrets(rawMsg) });
   });
 
@@ -1182,15 +1221,20 @@ export async function createMeowaDaemonApp(
     }),
   );
 
-  fastify.post<{ Params: { projectId: string }; Body: { title?: string } }>(
-    "/projects/:projectId/conversations",
-    async (request) => ({
-      conversation: await conversations.createConversation(
-        request.params.projectId,
-        request.body,
-      ),
-    }),
-  );
+  fastify.post<{
+    Params: { projectId: string };
+    Body: {
+      title?: string;
+      model?: AgentModelRef;
+      reasoningLevel?: AgentReasoningLevel;
+      accessMode?: AgentAccessMode;
+    };
+  }>("/projects/:projectId/conversations", async (request) => ({
+    conversation: await conversations.createConversation(
+      request.params.projectId,
+      request.body,
+    ),
+  }));
 
   fastify.get<{ Params: { projectId: string; conversationId: string } }>(
     "/projects/:projectId/conversations/:conversationId",
@@ -1204,27 +1248,81 @@ export async function createMeowaDaemonApp(
 
   fastify.patch<{
     Params: { projectId: string; conversationId: string };
-    Body: { model?: AgentModelRef; reasoningLevel?: AgentReasoningLevel };
-  }>("/projects/:projectId/conversations/:conversationId", async (request) => ({
-    conversation: await conversations.updateConversationSettings(
-      request.params.projectId,
-      request.params.conversationId,
-      request.body,
-    ),
-  }));
+    Body: {
+      model?: AgentModelRef;
+      reasoningLevel?: AgentReasoningLevel;
+      accessMode?: AgentAccessMode;
+    };
+  }>("/projects/:projectId/conversations/:conversationId", async (request, reply) => {
+    if (
+      request.body.reasoningLevel !== undefined &&
+      !isAgentReasoningLevel(request.body.reasoningLevel)
+    ) {
+      return reply.code(400).send({ error: "Unsupported reasoningLevel" });
+    }
+    if (
+      request.body.accessMode !== undefined &&
+      !isAgentAccessMode(request.body.accessMode)
+    ) {
+      return reply.code(400).send({ error: "Unsupported accessMode" });
+    }
+    return {
+      conversation: await conversations.updateConversationSettings(
+        request.params.projectId,
+        request.params.conversationId,
+        request.body,
+      ),
+    };
+  });
 
   fastify.post<{
     Params: { projectId: string; conversationId: string };
-    Body: { prompt: string; mode?: PromptMode; model?: AgentModelRef };
-  }>("/projects/:projectId/conversations/:conversationId/turns", async (request) => ({
-    conversation: await conversations.submitPrompt({
-      projectId: request.params.projectId,
-      conversationId: request.params.conversationId,
-      prompt: request.body.prompt,
-      mode: request.body.mode,
-      modelOverride: request.body.model,
-    }),
-  }));
+    Body: {
+      prompt: string;
+      attachments?: readonly UserPromptAttachment[];
+      mode?: PromptMode;
+      model?: AgentModelRef;
+      reasoningLevel?: AgentReasoningLevel;
+    };
+  }>("/projects/:projectId/conversations/:conversationId/turns", async (request, reply) => {
+    if (
+      request.body.reasoningLevel !== undefined &&
+      !isAgentReasoningLevel(request.body.reasoningLevel)
+    ) {
+      return reply.code(400).send({ error: "Unsupported reasoningLevel" });
+    }
+    return {
+      conversation: await conversations.submitPrompt({
+        projectId: request.params.projectId,
+        conversationId: request.params.conversationId,
+        prompt: request.body.prompt,
+        ...(request.body.attachments ? { attachments: request.body.attachments } : {}),
+        mode: request.body.mode,
+        modelOverride: request.body.model,
+        reasoningLevel: request.body.reasoningLevel,
+      }),
+    };
+  });
+
+  fastify.post<{
+    Params: { projectId: string; conversationId: string; approvalId: string };
+    Body: { decision: AgentApprovalDecision };
+  }>(
+    "/projects/:projectId/conversations/:conversationId/approvals/:approvalId",
+    async (request, reply) => {
+      const decision = request.body?.decision;
+      if (decision !== "allow" && decision !== "allow_turn" && decision !== "deny") {
+        return reply.code(400).send({ error: "Invalid approval decision" });
+      }
+      const approval = conversations.resolveApproval({
+        projectId: request.params.projectId,
+        conversationId: request.params.conversationId,
+        approvalId: request.params.approvalId,
+        decision,
+      });
+      return { ok: true, approval, decision };
+    },
+  );
 
   fastify.post<{ Params: { projectId: string; conversationId: string } }>(
     "/projects/:projectId/conversations/:conversationId/cancel",
