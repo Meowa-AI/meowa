@@ -33,8 +33,6 @@ extraResources:
     to: godot-addon
   - from: resources/harness
     to: harness
-  - from: resources/skills
-    to: skills
   - from: resources/templates
     to: templates
   - from: resources/icon.ico

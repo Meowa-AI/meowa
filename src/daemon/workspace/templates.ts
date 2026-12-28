@@ -83,7 +83,6 @@ async function collectDirectoryFilesRecursive(
 
 export class StarterTemplateService {
   readonly #templatesRoot: string;
-  readonly #skillsRoot: string;
   #catalog: readonly StarterTemplateDescriptor[] = [];
 
   constructor(
@@ -92,7 +91,6 @@ export class StarterTemplateService {
     private readonly coordinator: WorkspaceWriteCoordinator,
   ) {
     this.#templatesRoot = resolveBundledResourcePath(repositoryRoot, "templates");
-    this.#skillsRoot = resolveBundledResourcePath(repositoryRoot, "skills");
   }
 
   async load(): Promise<void> {
@@ -185,34 +183,16 @@ export class StarterTemplateService {
       });
     }
 
-    // 拷贝推荐技能包至工程内 .meowa/skills/<skillId>/SKILL.md 并生成精炼英文 AGENTS.md 索引
+    // 不再向工程写入过时的内置 .meowa/skills/ 副本（统一由官方 Meowa-AI/meowa-skills 按需提供），仅生成极简项目 AGENTS.md
     const installedSkills: string[] = [];
-    for (const skillId of template.recommendedSkills) {
-      const skillFile = path.join(this.#skillsRoot, skillId, "SKILL.md");
-      if (existsSync(skillFile)) {
-        const skillText = await readFile(skillFile, "utf8");
-        batch.push({
-          relativePath: `.meowa/skills/${skillId}/SKILL.md`,
-          content: skillText,
-        });
-        installedSkills.push(skillId);
-      }
-    }
-
-    if (installedSkills.length > 0) {
-      const agentsMd = [
-        `# ${project.name} — Meowa Studio Agent Guide`,
-        "",
-        `Starter Genre: \`${template.genre}\` | Engine: \`${template.engineKind}\``,
-        "",
-        "Read the project skills before making gameplay or asset changes:",
-        ...installedSkills.map((s) => `- \`.meowa/skills/${s}/SKILL.md\``),
-        "",
-        "- Keep `design/gdd.md` and `data/*.table.json` synchronized with gameplay mechanics.",
-        "",
-      ].join("\n");
-      batch.push({ relativePath: "AGENTS.md", content: agentsMd });
-    }
+    const agentsMd = [
+      `# ${project.name}`,
+      "",
+      `- Genre: \`${template.genre}\` | Engine: \`${template.engineKind}\``,
+      "- Keep `design/gdd.md` and `data/*.table.json` synchronized with gameplay mechanics.",
+      "",
+    ].join("\n");
+    batch.push({ relativePath: "AGENTS.md", content: agentsMd });
 
     // 为起步模板自动预置品类专属实时手感调参表（Godot: data/tuning.json · Web: tuning.json / public/tuning.json），开局即可免重启拖动滑块调优手感
     const hasTuningAlready = batch.some(
@@ -287,23 +267,6 @@ export class StarterTemplateService {
               },
             ]
           : []),
-        {
-          id: "node_scene_entry",
-          type: "scene-entry",
-          title:
-            template.engineKind === "web"
-              ? "Playable Web Entry (/)"
-              : "Main Scene (res://main.tscn)",
-          x: 60,
-          y: 350,
-          width: 300,
-          height: 120,
-          sceneEntry: {
-            schemaVersion: 1,
-            engine: template.engineKind === "web" ? "web" : "godot",
-            targetPath: template.engineKind === "web" ? "/" : "res://main.tscn",
-          },
-        },
       ],
     };
 

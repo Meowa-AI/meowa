@@ -57,17 +57,14 @@ describe("M5 Starter Templates, SKILL.md Injection, Dual-Mirror SHA-256 & UI Exp
     ).json();
     expect(survivorRes.project.engineKind).toBe("godot");
     expect(isProjectTrustedToRun(survivorRes.project)).toBe(true);
-    expect(survivorRes.installedSkills).toEqual([
-      "godot-game",
-      "meowa-v2-assets",
-      "game-sdk",
-    ]);
+    // 不再向工程写入过时的内置 .meowa/skills/ 副本（由官方 Meowa-AI/meowa-skills 统一提供）
+    expect(survivorRes.installedSkills).toEqual([]);
 
     const survivorWs = survivorRes.project.workspacePath as string;
     expect(existsSync(path.join(survivorWs, "project.godot"))).toBe(true);
     expect(existsSync(path.join(survivorWs, "scripts/arena_controller.gd"))).toBe(true);
     expect(existsSync(path.join(survivorWs, "data/enemies.csv"))).toBe(true);
-    expect(existsSync(path.join(survivorWs, ".meowa/skills/godot-game/SKILL.md"))).toBe(true);
+    expect(existsSync(path.join(survivorWs, ".meowa/skills"))).toBe(false);
     expect(existsSync(path.join(survivorWs, "AGENTS.md"))).toBe(true);
 
     // 触发画布上的 UI 节点无头烘焙为原版 Godot Control .tscn

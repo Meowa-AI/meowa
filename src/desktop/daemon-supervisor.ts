@@ -137,7 +137,7 @@ export class DaemonSupervisor {
 
     const electronRes = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
     const packagedResourcesDir =
-      electronRes && existsSync(path.join(electronRes, "skills")) ? electronRes : undefined;
+      electronRes && existsSync(path.join(electronRes, "templates")) ? electronRes : undefined;
 
     const dynamicExtraEnv = this.options.resolveExtraEnv
       ? await this.options.resolveExtraEnv()
