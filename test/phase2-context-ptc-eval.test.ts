@@ -1,5 +1,5 @@
 // Phase 2 游戏语义图谱、实时手感热调参、进程隔离 PTC 沙箱、BM25 工具桥与 20 任务基准套件测试
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { createMeowaDaemonApp, type MeowaDaemonApp } from "../src/daemon/app.js"
 import { runStandardGameHarnessEvalSuite } from "../src/daemon/harness/game-eval-suite.js";
 import { resolveProjectTuningRelPath } from "../src/daemon/harness/game-tuning-service.js";
 import { hasExternalJsonSchemaRef } from "../src/daemon/mcp/bm25-tool-deferral.js";
+import { MeowaSkillsService } from "../src/daemon/skills/meowa-skills-service.js";
 
 let activeApp: MeowaDaemonApp | null = null;
 const tempDirs: string[] = [];
@@ -222,29 +223,83 @@ describe("Phase 2 Game Context Graph, GameTuning, Sandboxed PTC, BM25 Bridge & 2
     ).toBe(false);
   });
 
-  it("内置四大游戏技能包符合 <=60 字精简描述与 7 节可执行结构标准", async () => {
-    const skillsRoot = path.resolve("resources/skills");
-    const dirs = await readdir(skillsRoot);
-    expect(dirs.length).toBeGreaterThanOrEqual(4);
+  it("官方 Meowa-AI/meowa-skills 检测、一键全局/项目安装、远端更新感知与安全卸载（绝不误删用户其他技能）", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "meowa-skills-data-"));
+    const fakeHome = await mkdtemp(path.join(tmpdir(), "meowa-skills-home-"));
+    const projectWs = await mkdtemp(path.join(tmpdir(), "meowa-skills-ws-"));
+    tempDirs.push(dataDir, fakeHome, projectWs);
 
-    const requiredSections = [
-      "## When to Use",
-      "## Prerequisites",
-      "## How to Run",
-      "## Quick Reference",
-      "## Procedure",
-      "## Pitfalls",
-      "## Verification",
-    ];
+    // 预置一个用户的非 Meowa 第三方技能，验证卸载官方技能时绝不误删
+    const unrelatedDir = path.join(fakeHome, ".agents", "skills", "my-custom-workflow");
+    await mkdir(unrelatedDir, { recursive: true });
+    await writeFile(
+      path.join(unrelatedDir, "SKILL.md"),
+      "---\nname: my-custom-workflow\ndescription: User custom skill.\n---\n# Custom\n",
+      "utf8",
+    );
 
-    for (const dir of dirs) {
-      const content = await readFile(path.join(skillsRoot, dir, "SKILL.md"), "utf8");
-      const descMatch = /^description:\s*(.+)$/mu.exec(content);
-      expect(descMatch).not.toBeNull();
-      expect(descMatch![1]!.trim().length).toBeLessThanOrEqual(60);
-      for (const heading of requiredSections) {
-        expect(content).toContain(heading);
-      }
-    }
+    let remoteSha = "aaa1111";
+    const service = new MeowaSkillsService(dataDir, {
+      homeDirOverride: fakeHome,
+      probeRemoteCommitOverride: async () => remoteSha,
+      syncSourceOverride: async (mirrorDir) => {
+        const skillDir = path.join(mirrorDir, "skills", "game-assets");
+        await mkdir(skillDir, { recursive: true });
+        await writeFile(
+          path.join(skillDir, "SKILL.md"),
+          "---\nname: game-assets\ndescription: Official Meowa game assets skill.\n---\n# Meowa Game Assets\n",
+          "utf8",
+        );
+        return { commit: remoteSha };
+      },
+    });
+
+    // 1. 初始未安装官方 Meowa Skills（不误把用户自定义技能当官方技能）
+    const before = await service.getStatus({ projectWorkspacePath: projectWs, checkRemote: true });
+    expect(before.installed).toBe(false);
+    expect(before.installedGlobal).toBe(false);
+    expect(before.remoteCommit).toBe("aaa1111");
+
+    // 2. 一键全局安装 -> 自动落入 ~/.agents/skills、~/.claude/skills、~/.codex/skills
+    const synced = await service.installOrUpdate({ scope: "global" });
+    expect(synced.ok).toBe(true);
+    expect(synced.syncedSkills).toEqual(["game-assets"]);
+    expect(synced.status.installedGlobal).toBe(true);
+    expect(synced.status.localCommit).toBe("aaa1111");
+    expect(synced.status.updateAvailable).toBe(false);
+    expect(
+      synced.status.targets.filter((t) => t.scope === "global" && t.installedSkills.length === 1),
+    ).toHaveLength(3);
+
+    // 3. 远端推进到新提交后，checkRemote 能准确检出 updateAvailable=true
+    remoteSha = "bbb2222";
+    const checked = await service.getStatus({ checkRemote: true });
+    expect(checked.updateAvailable).toBe(true);
+    expect(checked.remoteCommit).toBe("bbb2222");
+
+    // 4. 未信任外部导入工程禁止项目级安装（409），信任后可安装
+    const untrustedProj = {
+      id: "proj-untrusted",
+      name: "Untrusted",
+      workspacePath: projectWs,
+      storagePath: dataDir,
+      engineKind: "web" as const,
+      origin: "opened" as const,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await expect(
+      service.installOrUpdate({ scope: "project", project: untrustedProj }),
+    ).rejects.toThrow(/信任/u);
+
+    const trustedProj = { ...untrustedProj, trustedAt: new Date().toISOString() };
+    const projSync = await service.installOrUpdate({ scope: "project", project: trustedProj });
+    expect(projSync.status.installedProject).toBe(true);
+
+    // 5. 卸载全局官方技能后，用户自己的 my-custom-workflow 完好无损
+    const afterUninstall = await service.uninstall({ scope: "global" });
+    expect(afterUninstall.installedGlobal).toBe(false);
+    const customStillExists = await readFile(path.join(unrelatedDir, "SKILL.md"), "utf8");
+    expect(customStillExists).toContain("my-custom-workflow");
   });
 });

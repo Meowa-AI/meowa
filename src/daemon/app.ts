@@ -94,6 +94,8 @@ import { GameDataAndPublishService } from "./publish/game-data-service.js";
 import { registerPublishRoutes } from "./publish/publish-routes.js";
 import { createPublishAndSdkRegisteredTools } from "./publish/publish-tools.js";
 import { registerWebPreviewRoutes } from "./web-preview/web-preview-routes.js";
+import { registerMeowaSkillsRoutes } from "./skills/meowa-skills-routes.js";
+import { MeowaSkillsService } from "./skills/meowa-skills-service.js";
 import { registerTerminalRoutes } from "./terminal/terminal-routes.js";
 import { TerminalSessionManager } from "./terminal/terminal-service.js";
 import { WebPreviewManager } from "./web-preview/web-preview-service.js";
@@ -144,6 +146,7 @@ export interface MeowaDaemonApp {
   readonly terminals: TerminalSessionManager;
   readonly git: GitWorkspaceService;
   readonly fileWatcher: WorkspaceFileWatcherManager;
+  readonly meowaSkills: MeowaSkillsService;
   readonly cloudAuth: MeowaCloudAuthManager;
   readonly cloudClient: MeowaCloudV2Client;
   readonly localFirstSync: LocalFirstCloudSyncEngine;
@@ -268,6 +271,7 @@ export async function createMeowaDaemonApp(
   const terminals = new TerminalSessionManager(events);
   const git = new GitWorkspaceService();
   const fileWatcher = new WorkspaceFileWatcherManager(events);
+  const meowaSkills = new MeowaSkillsService(options.dataDirectory);
   const defaultOffscreenRunner = resolveDefaultOffscreenWebRunner();
   if (defaultOffscreenRunner) {
     webPreviews.setHeadlessPlaytestRunner(defaultOffscreenRunner);
@@ -1008,6 +1012,7 @@ export async function createMeowaDaemonApp(
   registerWebPreviewRoutes(fastify, { projects, webPreviews });
   registerTerminalRoutes(fastify, { projects, terminals });
   registerGitRoutes(fastify, { projects, git, events });
+  registerMeowaSkillsRoutes(fastify, { projects, meowaSkills });
   registerMeowaCloudRoutes(fastify, {
     projects,
     cloudAuth,
@@ -1433,6 +1438,7 @@ export async function createMeowaDaemonApp(
     terminals,
     git,
     fileWatcher,
+    meowaSkills,
     cloudAuth,
     cloudClient,
     localFirstSync,

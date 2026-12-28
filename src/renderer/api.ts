@@ -33,6 +33,11 @@ import type {
   GitStatusSnapshot,
 } from "../shared/git.js";
 import type {
+  MeowaSkillsInstallScope,
+  MeowaSkillsStatusResponse,
+  MeowaSkillsSyncResult,
+} from "../shared/meowa-skills.js";
+import type {
   CreateTerminalSessionRequest,
   SendTerminalInputRequest,
   TerminalSessionDetail,
@@ -1230,6 +1235,32 @@ export const studioApi = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+
+  // 官方 Meowa-AI/meowa-skills 检测与一键安装/更新 API
+  getMeowaSkillsStatus: (projectId?: string, checkRemote = false) => {
+    const q = new URLSearchParams();
+    if (projectId) q.set("projectId", projectId);
+    if (checkRemote) q.set("checkRemote", "1");
+    const suffix = q.toString();
+    return daemonFetch<MeowaSkillsStatusResponse>(
+      `/meowa-skills/status${suffix ? `?${suffix}` : ""}`,
+    );
+  },
+
+  syncMeowaSkills: (scope: MeowaSkillsInstallScope, projectId?: string) =>
+    daemonFetch<MeowaSkillsSyncResult>("/meowa-skills/sync", {
+      method: "POST",
+      body: JSON.stringify({ scope, ...(projectId ? { projectId } : {}) }),
+    }),
+
+  uninstallMeowaSkills: (scope: MeowaSkillsInstallScope, projectId?: string) =>
+    daemonFetch<{ readonly ok: boolean; readonly status: MeowaSkillsStatusResponse }>(
+      "/meowa-skills/uninstall",
+      {
+        method: "POST",
+        body: JSON.stringify({ scope, ...(projectId ? { projectId } : {}) }),
+      },
+    ),
 
   submitTurn: (
     projectId: string,

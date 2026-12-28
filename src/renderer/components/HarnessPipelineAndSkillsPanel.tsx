@@ -1,21 +1,27 @@
-// 右侧工作台「技能管家」面板：提供 SkillsGuard 自进化技能审计、置顶与归档管理
-// （注：五工种自治流水线将在接入真实多 Agent 调度后开放，Beta 版本不展示硬编码脚手架）
+// 精简版「技能管家」面板：专注检测、一键安装、更新与卸载官方 Meowa-AI/meowa-skills
+// 直接对接 Codex / Claude Code / Antigravity 原生渐进加载目录，彻底替代繁琐的手写 YAML 审计流
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  Archive,
   BookOpen,
   CheckCircle2,
-  Pin,
-  ShieldAlert,
-  ShieldCheck,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Loader2,
+  RefreshCw,
+  Sparkles,
+  Trash2,
 } from "lucide-react";
 import type { ProjectState } from "../../shared/contracts.js";
-import type {
-  LearnedSkillView,
-  SkillSecurityScanView,
-} from "../../shared/harness-contracts.js";
+import {
+  MEOWA_SKILLS_REPO_URL,
+  type MeowaInstalledSkillItem,
+  type MeowaSkillsInstallScope,
+  type MeowaSkillsStatusResponse,
+} from "../../shared/meowa-skills.js";
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
+import { openExternalLink } from "./HelpButton.js";
 
 export interface HarnessPipelineAndSkillsPanelProps {
   readonly project: ProjectState;
@@ -24,365 +30,365 @@ export interface HarnessPipelineAndSkillsPanelProps {
   readonly onWorkspaceChanged: () => void;
 }
 
-const DEFAULT_SKILL_TEMPLATE = [
-  "---",
-  "name: jump-buffer-tuning",
-  "description: Coyote time and jump buffer feel pattern.",
-  "---",
-  "",
-  "## When to Use",
-  "Use when tuning platformer jump responsiveness.",
-  "",
-  "## Procedure",
-  "1. Expose coyote_ms (90ms) and jump_buffer_ms (110ms) in tuning.json.",
-].join("\n");
-
 export function HarnessPipelineAndSkillsPanel(
   props: HarnessPipelineAndSkillsPanelProps,
 ): React.ReactElement {
-  const { project, workspaceRevision } = props;
+  const { project, workspaceRevision, onWorkspaceChanged } = props;
   const { dict } = useStudioPreferences();
+  const s = dict.meowaSkills;
 
+  const [status, setStatus] = useState<MeowaSkillsStatusResponse | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [syncingScope, setSyncingScope] = useState<MeowaSkillsInstallScope | null>(null);
   const [banner, setBanner] = useState<{ kind: "error" | "success"; text: string } | null>(null);
 
-  // 自进化技能管家状态
-  const [skills, setSkills] = useState<readonly LearnedSkillView[]>([]);
-  const [showArchived, setShowArchived] = useState(false);
-  const [skillSlug, setSkillSlug] = useState("jump-buffer-tuning");
-  const [skillContent, setSkillContent] = useState(DEFAULT_SKILL_TEMPLATE);
-  const [scanResult, setScanResult] = useState<{
-    readonly scan: SkillSecurityScanView;
-    readonly formatError?: string;
-  } | null>(null);
-  const [userApprovedDiff, setUserApprovedDiff] = useState(false);
-  const [savingSkill, setSavingSkill] = useState(false);
-
-  const reloadData = useCallback(async () => {
-    try {
-      const skillRes = await studioApi.listLearnedSkills(project.id, showArchived);
-      setSkills(skillRes.skills);
-    } catch {
-      // 忽略瞬时网络波动
-    }
-  }, [project.id, showArchived]);
+  const loadStatus = useCallback(
+    async (checkRemote = false) => {
+      setChecking(true);
+      if (checkRemote) setBanner(null);
+      try {
+        const res = await studioApi.getMeowaSkillsStatus(project.id, checkRemote);
+        setStatus(res);
+        if (checkRemote && res.installed && !res.updateAvailable && res.remoteCommit) {
+          setBanner({ kind: "success", text: `${s.upToDateNotice} (${res.remoteCommit})` });
+        }
+      } catch (err) {
+        setBanner({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+      } finally {
+        setChecking(false);
+      }
+    },
+    [project.id, s.upToDateNotice],
+  );
 
   useEffect(() => {
-    void reloadData();
-  }, [reloadData, workspaceRevision]);
+    void loadStatus(false);
+  }, [loadStatus, workspaceRevision]);
 
-  const handleScanSkill = async () => {
-    setBanner(null);
-    setUserApprovedDiff(false);
-    try {
-      const res = await studioApi.scanSkillMarkdown(project.id, skillContent);
-      setScanResult({ scan: res.scan, formatError: res.formatError });
-    } catch (err) {
-      setBanner({ kind: "error", text: err instanceof Error ? err.message : String(err) });
-    }
-  };
-
-  const handleSaveSkill = async () => {
-    if (!scanResult || scanResult.scan.blocked || scanResult.formatError || !userApprovedDiff) {
-      return;
-    }
-    setSavingSkill(true);
+  const handleSync = async (scope: MeowaSkillsInstallScope) => {
+    if (syncingScope) return;
+    setSyncingScope(scope);
     setBanner(null);
     try {
-      await studioApi.curateLearnedSkill(project.id, {
-        slug: skillSlug.trim(),
-        content: skillContent,
-        origin: "user",
-        pinned: false,
-        approval: {
-          userApprovedDiff: true,
-          approvedContentSha256: scanResult.scan.contentSha256,
-          approvedScannerVersion: scanResult.scan.scannerVersion,
-        },
+      const res = await studioApi.syncMeowaSkills(scope, project.id);
+      setStatus(res.status);
+      setBanner({
+        kind: "success",
+        text: s.syncSuccessNotice.replace("{skills}", res.syncedSkills.join(", ")),
       });
-      setScanResult(null);
-      setUserApprovedDiff(false);
-      await reloadData();
+      if (scope === "project") {
+        onWorkspaceChanged();
+      }
     } catch (err) {
       setBanner({ kind: "error", text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setSavingSkill(false);
+      setSyncingScope(null);
     }
   };
 
+  const handleUninstall = async (scope: MeowaSkillsInstallScope) => {
+    if (syncingScope) return;
+    setSyncingScope(scope);
+    setBanner(null);
+    try {
+      const res = await studioApi.uninstallMeowaSkills(scope, project.id);
+      setStatus(res.status);
+      setBanner({ kind: "success", text: s.uninstallSuccessNotice });
+      if (scope === "project") {
+        onWorkspaceChanged();
+      }
+    } catch (err) {
+      setBanner({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSyncingScope(null);
+    }
+  };
+
+  // 去重汇总已发现的官方技能说明（如 game-assets）
+  const uniqueSkills: MeowaInstalledSkillItem[] = [];
+  const seenSlugs = new Set<string>();
+  for (const target of status?.targets ?? []) {
+    for (const sk of target.installedSkills) {
+      if (!seenSlugs.has(sk.slug)) {
+        seenSlugs.add(sk.slug);
+        uniqueSkills.push(sk);
+      }
+    }
+  }
+
   return (
     <div className="flex h-full flex-col overflow-hidden text-xs">
-      {/* 顶部子页签栏（Beta 版仅开放真实可用的自进化技能管家） */}
-      <div
-        className="flex items-center justify-between border-b px-3 py-2"
-        style={{
-          backgroundColor: "var(--ui-bg-muted)",
-          borderColor: "var(--ui-border)",
-        }}
+      {/* 顶栏：官方技能仓库标题、GitHub 入口与检查更新 */}
+      <header
+        className="flex items-center justify-between gap-2 border-b px-4 py-2.5"
+        style={{ backgroundColor: "var(--ui-bg-muted)", borderColor: "var(--ui-border)" }}
       >
-        <div className="inline-flex items-center gap-1.5 font-medium" style={{ color: "var(--ui-text-primary)" }}>
-          <BookOpen className="h-3.5 w-3.5" style={{ color: "var(--ui-accent)" }} />
-          <span>{dict.harnessPanel.subTabSkills}</span>
+        <div className="flex items-center gap-2 font-semibold" style={{ color: "var(--ui-text-primary)" }}>
+          <BookOpen className="h-4 w-4" style={{ color: "var(--ui-accent)" }} />
+          <span>{s.title}</span>
         </div>
 
         <div className="flex items-center gap-2">
-          <label className="inline-flex cursor-pointer items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={showArchived}
-              onChange={(e) => setShowArchived(e.target.checked)}
-            />
-            <span style={{ color: "var(--ui-text-secondary)" }}>
-              {dict.harnessPanel.showArchivedLabel}
-            </span>
-          </label>
           <button
             type="button"
-            onClick={() => {
-              void studioApi
-                .archiveStaleSkills(project.id)
-                .then(() => reloadData())
-                .catch((err) =>
-                  setBanner({
-                    kind: "error",
-                    text: err instanceof Error ? err.message : String(err),
-                  }),
-                );
-            }}
-            className="inline-flex items-center gap-1 rounded border px-2 py-1"
-            style={{
-              borderColor: "var(--ui-border-strong)",
-              color: "var(--ui-text-primary)",
-            }}
+            onClick={() => openExternalLink(status?.repoUrl ?? MEOWA_SKILLS_REPO_URL)}
+            className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 hover:bg-[var(--ui-bg-hover)]"
+            style={{ borderColor: "var(--ui-border-strong)", color: "var(--ui-text-secondary)" }}
           >
-            <Archive className="h-3 w-3" />
-            <span>{dict.harnessPanel.archiveStaleBtn}</span>
+            <ExternalLink className="h-3 w-3" />
+            <span>{s.openRepoBtn}</span>
+          </button>
+          <button
+            type="button"
+            disabled={checking || syncingScope !== null}
+            onClick={() => void loadStatus(true)}
+            className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 hover:bg-[var(--ui-bg-hover)] disabled:opacity-50"
+            style={{ borderColor: "var(--ui-border-strong)", color: "var(--ui-text-primary)" }}
+          >
+            <RefreshCw className={`h-3 w-3 ${checking ? "animate-spin" : ""}`} />
+            <span>{checking ? s.checkingBtn : s.checkUpdateBtn}</span>
           </button>
         </div>
-      </div>
+      </header>
 
-      {banner ? (
-        <div
-          className="border-b px-3 py-1.5"
-          style={{
-            borderColor: "var(--ui-border)",
-            color: banner.kind === "error" ? "var(--ui-danger)" : "var(--ui-success)",
-            backgroundColor: "var(--ui-bg-elevated)",
-          }}
-        >
-          {banner.text}
-        </div>
-      ) : null}
-
-      {/* 自进化技能管家 (SkillsGuard) 视图 */}
-      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+        {banner ? (
           <div
-            className="space-y-2.5 rounded-lg border p-3.5"
+            className="rounded-lg border px-3 py-2 text-[12px]"
             style={{
+              borderColor: banner.kind === "error" ? "var(--ui-danger)" : "var(--ui-success)",
+              color: banner.kind === "error" ? "var(--ui-danger)" : "var(--ui-success)",
               backgroundColor: "var(--ui-bg-elevated)",
-              borderColor: "var(--ui-border)",
             }}
           >
-            <div className="font-semibold">{dict.harnessPanel.skillNewTitle}</div>
-            <input
-              type="text"
-              value={skillSlug}
-              onChange={(e) => {
-                setSkillSlug(e.target.value);
-                setScanResult(null);
-              }}
-              placeholder={dict.harnessPanel.skillSlugPlaceholder}
-              className="w-full rounded border px-2.5 py-1.5 font-mono"
-              style={{
-                backgroundColor: "var(--ui-bg-surface)",
-                borderColor: "var(--ui-border)",
-              }}
-            />
-            <textarea
-              rows={6}
-              value={skillContent}
-              onChange={(e) => {
-                setSkillContent(e.target.value);
-                setScanResult(null);
-                setUserApprovedDiff(false);
-              }}
-              placeholder={dict.harnessPanel.skillContentPlaceholder}
-              className="w-full rounded border p-2.5 font-mono text-[11px]"
-              style={{
-                backgroundColor: "var(--ui-bg-surface)",
-                borderColor: "var(--ui-border)",
-              }}
-            />
+            {banner.text}
+          </div>
+        ) : null}
 
-            <div className="flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() => void handleScanSkill()}
-                className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 font-medium"
-                style={{
-                  borderColor: "var(--ui-border-strong)",
-                  backgroundColor: "var(--ui-bg-surface)",
-                  color: "var(--ui-text-primary)",
-                }}
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>{dict.harnessPanel.scanSkillBtn}</span>
-              </button>
-
-              {scanResult && !scanResult.scan.blocked && !scanResult.formatError ? (
-                <button
-                  type="button"
-                  disabled={!userApprovedDiff || savingSkill || !skillSlug.trim()}
-                  onClick={() => void handleSaveSkill()}
-                  className="inline-flex items-center gap-1.5 rounded px-3.5 py-1.5 font-medium disabled:opacity-50"
+        {/* 官方 Meowa Skills 状态与一键安装/更新主卡片 */}
+        <section
+          className="space-y-3 rounded-xl border p-4"
+          style={{ backgroundColor: "var(--ui-bg-elevated)", borderColor: "var(--ui-border)" }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4" style={{ color: "var(--ui-accent)" }} />
+              <span className="font-mono text-[13px] font-semibold">Meowa-AI/meowa-skills</span>
+              {status ? (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                   style={{
-                    backgroundColor: "var(--ui-accent)",
-                    color: "var(--ui-accent-fg)",
+                    backgroundColor: status.updateAvailable
+                      ? "rgba(245, 158, 11, 0.16)"
+                      : status.installed
+                        ? "rgba(34, 197, 94, 0.16)"
+                        : "var(--ui-bg-surface)",
+                    color: status.updateAvailable
+                      ? "var(--ui-warning)"
+                      : status.installed
+                        ? "var(--ui-success)"
+                        : "var(--ui-text-muted)",
                   }}
                 >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>{dict.harnessPanel.saveSkillBtn}</span>
-                </button>
+                  {status.installed ? <CheckCircle2 className="h-3 w-3" /> : null}
+                  <span>
+                    {status.updateAvailable
+                      ? s.statusUpdateAvailable
+                      : status.installed
+                        ? s.statusInstalled
+                        : s.statusNotInstalled}
+                  </span>
+                </span>
               ) : null}
             </div>
 
-            {scanResult ? (
-              <div
-                className="space-y-2 rounded border p-2.5"
-                style={{
-                  backgroundColor: "var(--ui-bg-surface)",
-                  borderColor: scanResult.scan.blocked ? "var(--ui-danger)" : "var(--ui-border)",
-                }}
-              >
-                <div className="flex items-center justify-between font-mono text-[11px]">
-                  <span
-                    style={{
-                      color:
-                        scanResult.scan.verdict === "safe"
-                          ? "var(--ui-success)"
-                          : scanResult.scan.verdict === "caution"
-                            ? "var(--ui-warning)"
-                            : "var(--ui-danger)",
-                    }}
-                  >
-                    {scanResult.scan.verdict === "safe"
-                      ? dict.harnessPanel.verdictSafe
-                      : scanResult.scan.verdict === "caution"
-                        ? dict.harnessPanel.verdictCaution
-                        : dict.harnessPanel.verdictDangerous}
+            {status?.localCommit || status?.remoteCommit ? (
+              <div className="flex items-center gap-3 font-mono text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+                {status.localCommit ? (
+                  <span>
+                    {s.localCommitLabel} {status.localCommit}
                   </span>
-                  <span style={{ color: "var(--ui-text-muted)" }}>
-                    sha256: {scanResult.scan.contentSha256.slice(0, 16)}…
-                  </span>
-                </div>
-
-                {scanResult.formatError ? (
-                  <div style={{ color: "var(--ui-danger)" }}>{scanResult.formatError}</div>
                 ) : null}
-
-                {scanResult.scan.findings.map((f) => (
-                  <div
-                    key={f.ruleId}
-                    className="flex items-start gap-1.5 font-mono text-[11px]"
-                    style={{
-                      color: f.severity === "dangerous" ? "var(--ui-danger)" : "var(--ui-warning)",
-                    }}
-                  >
-                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      [{f.ruleId}] {f.detail}
-                    </span>
-                  </div>
-                ))}
-
-                {!scanResult.scan.blocked && !scanResult.formatError ? (
-                  <label className="mt-1 flex cursor-pointer items-center gap-2 pt-1">
-                    <input
-                      type="checkbox"
-                      checked={userApprovedDiff}
-                      onChange={(e) => setUserApprovedDiff(e.target.checked)}
-                    />
-                    <span>{dict.harnessPanel.approveDiffLabel}</span>
-                  </label>
+                {status.remoteCommit ? (
+                  <span>
+                    {s.remoteCommitLabel} {status.remoteCommit}
+                  </span>
                 ) : null}
               </div>
             ) : null}
           </div>
 
-          {/* 已固化项目技能列表 */}
-          {skills.length === 0 ? (
-            <div
-              className="rounded-lg border p-6 text-center"
+          <p className="text-[12px] leading-relaxed" style={{ color: "var(--ui-text-secondary)" }}>
+            {s.subtitle}
+          </p>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              disabled={syncingScope !== null}
+              onClick={() => void handleSync("global")}
+              className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12px] font-semibold disabled:opacity-50"
+              style={{ backgroundColor: "var(--ui-accent)", color: "var(--ui-accent-fg)" }}
+            >
+              {syncingScope === "global" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {syncingScope === "global"
+                  ? s.syncingBtn
+                  : status?.installedGlobal
+                    ? s.updateGlobalBtn
+                    : s.installGlobalBtn}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={syncingScope !== null}
+              onClick={() => void handleSync("project")}
+              className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] font-medium hover:bg-[var(--ui-bg-hover)] disabled:opacity-50"
               style={{
-                borderColor: "var(--ui-border)",
-                color: "var(--ui-text-muted)",
+                borderColor: "var(--ui-border-strong)",
+                backgroundColor: "var(--ui-bg-surface)",
+                color: "var(--ui-text-primary)",
               }}
             >
-              {dict.harnessPanel.emptySkills}
+              {syncingScope === "project" ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {status?.installedProject ? s.updateProjectBtn : s.installProjectBtn}
+              </span>
+            </button>
+
+            {status?.installedGlobal ? (
+              <button
+                type="button"
+                disabled={syncingScope !== null}
+                onClick={() => void handleUninstall("global")}
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-[11.5px] hover:bg-[var(--ui-bg-hover)] disabled:opacity-40"
+                style={{ color: "var(--ui-text-muted)" }}
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>{s.uninstallGlobalBtn}</span>
+              </button>
+            ) : null}
+
+            {status?.installedProject ? (
+              <button
+                type="button"
+                disabled={syncingScope !== null}
+                onClick={() => void handleUninstall("project")}
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-[11.5px] hover:bg-[var(--ui-bg-hover)] disabled:opacity-40"
+                style={{ color: "var(--ui-text-muted)" }}
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>{s.uninstallProjectBtn}</span>
+              </button>
+            ) : null}
+          </div>
+        </section>
+
+        {/* 已检测到的官方技能清单 */}
+        {uniqueSkills.length > 0 ? (
+          <section className="space-y-2">
+            <div className="font-semibold" style={{ color: "var(--ui-text-secondary)" }}>
+              {s.detectedSkillsTitle}
             </div>
-          ) : (
-            <div className="space-y-2">
-              {skills.map((sk) => (
+            <div className="space-y-1.5">
+              {uniqueSkills.map((sk) => (
                 <div
                   key={sk.slug}
-                  className="flex items-center justify-between rounded-lg border p-3"
-                  style={{
-                    backgroundColor: "var(--ui-bg-surface)",
-                    borderColor: "var(--ui-border)",
-                  }}
+                  className="rounded-lg border p-3"
+                  style={{ backgroundColor: "var(--ui-bg-surface)", borderColor: "var(--ui-border)" }}
                 >
-                  <div className="min-w-0 flex-1 pr-3">
-                    <div className="flex items-center gap-2 font-mono font-semibold">
-                      <span>{sk.slug}</span>
-                      <span className="text-[11px] font-normal opacity-75">
-                        (hits: {sk.usageCount} · {sk.origin})
-                      </span>
-                    </div>
-                    <div className="mt-0.5 truncate" style={{ color: "var(--ui-text-secondary)" }}>
+                  <div className="font-mono text-[12px] font-semibold" style={{ color: "var(--ui-text-primary)" }}>
+                    {sk.name}
+                  </div>
+                  {sk.description ? (
+                    <div className="mt-1 text-[11.5px] leading-relaxed" style={{ color: "var(--ui-text-secondary)" }}>
                       {sk.description}
                     </div>
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {sk.archivedAt ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void studioApi
-                            .restoreLearnedSkill(project.id, sk.slug)
-                            .then(() => reloadData());
-                        }}
-                        className="rounded border px-2.5 py-1 text-[11px]"
-                        style={{
-                          borderColor: "var(--ui-border-strong)",
-                          color: "var(--ui-text-primary)",
-                        }}
-                      >
-                        {dict.harnessPanel.restoreSkillBtn}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void studioApi
-                            .setLearnedSkillPinned(project.id, sk.slug, !sk.pinned)
-                            .then(() => reloadData());
-                        }}
-                        className="inline-flex items-center gap-1 rounded border px-2.5 py-1 text-[11px]"
-                        style={{
-                          borderColor: sk.pinned ? "var(--ui-accent)" : "var(--ui-border-strong)",
-                          color: sk.pinned ? "var(--ui-accent)" : "var(--ui-text-secondary)",
-                        }}
-                      >
-                        <Pin className="h-3 w-3" />
-                        <span>{sk.pinned ? dict.harnessPanel.unpinBtn : dict.harnessPanel.pinBtn}</span>
-                      </button>
-                    )}
-                  </div>
+                  ) : null}
                 </div>
               ))}
             </div>
-          )}
-        </div>
+          </section>
+        ) : null}
+
+        {/* 标准跨 Agent 技能目录检测表 */}
+        {status ? (
+          <section className="space-y-2">
+            <div className="font-semibold" style={{ color: "var(--ui-text-secondary)" }}>
+              {s.targetsTitle}
+            </div>
+            <div
+              className="divide-y rounded-lg border"
+              style={{ backgroundColor: "var(--ui-bg-surface)", borderColor: "var(--ui-border)" }}
+            >
+              {status.targets.map((target) => {
+                const ready = target.installedSkills.length > 0;
+                return (
+                  <div
+                    key={target.targetId}
+                    className="flex items-center justify-between gap-3 px-3 py-2.5"
+                    style={{ borderColor: "var(--ui-border)" }}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: ready ? "var(--ui-success)" : "var(--ui-text-muted)",
+                            opacity: ready ? 1 : 0.35,
+                          }}
+                        />
+                        <span className="font-medium" style={{ color: "var(--ui-text-primary)" }}>
+                          {target.label}
+                        </span>
+                        <span
+                          className="rounded px-1.5 py-px text-[10.5px]"
+                          style={{
+                            backgroundColor: "var(--ui-bg-elevated)",
+                            color: ready ? "var(--ui-success)" : "var(--ui-text-muted)",
+                          }}
+                        >
+                          {ready
+                            ? target.installedSkills.map((k) => k.slug).join(", ")
+                            : s.targetMissingBadge}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-0.5 truncate pl-4 font-mono text-[10.5px]"
+                        style={{ color: "var(--ui-text-muted)" }}
+                        title={target.rootDir}
+                      >
+                        {target.rootDir}
+                      </div>
+                    </div>
+
+                    {window.meowaDesktop?.openExternalPath ? (
+                      <button
+                        type="button"
+                        onClick={() => void window.meowaDesktop?.openExternalPath(target.rootDir)}
+                        title={s.openDirBtn}
+                        className="inline-grid h-7 w-7 shrink-0 place-items-center rounded hover:bg-[var(--ui-bg-hover)]"
+                        style={{ color: "var(--ui-text-secondary)" }}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ) : null}
+      </div>
     </div>
   );
 }
