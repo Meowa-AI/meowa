@@ -28,6 +28,17 @@ import type {
   TrackedV2JobRecord,
 } from "../shared/cloud-v2-contract.js";
 import type {
+  GitCommitResult,
+  GitFileDiffResponse,
+  GitStatusSnapshot,
+} from "../shared/git.js";
+import type {
+  CreateTerminalSessionRequest,
+  SendTerminalInputRequest,
+  TerminalSessionDetail,
+  TerminalSessionSummary,
+} from "../shared/terminal.js";
+import type {
   GameDesignerDocContent,
   GameDesignerDocSummary,
   GameDesignerState,
@@ -1106,6 +1117,7 @@ export const studioApi = {
     projectId: string,
     conversationId: string,
     patch: {
+      readonly title?: string;
       readonly model?: AgentModelRef;
       readonly reasoningLevel?: AgentReasoningLevel;
       readonly accessMode?: AgentAccessMode;
@@ -1118,6 +1130,106 @@ export const studioApi = {
         body: JSON.stringify(patch),
       },
     ),
+
+  deleteConversation: (projectId: string, conversationId: string) =>
+    daemonFetch<{ readonly deleted: boolean }>(
+      `/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(conversationId)}`,
+      { method: "DELETE" },
+    ),
+
+  compactConversation: (projectId: string, conversationId: string) =>
+    daemonFetch<{
+      readonly conversation: ConversationDetail;
+      readonly summary: string;
+      readonly compactedMessages: number;
+    }>(
+      `/projects/${encodeURIComponent(projectId)}/conversations/${encodeURIComponent(conversationId)}/compact`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  // 内嵌终端会话 API（纯 JS/TS 跨平台实现，实时输出走单例 SSE）
+  listTerminalSessions: (projectId: string) =>
+    daemonFetch<{ readonly sessions: readonly TerminalSessionSummary[] }>(
+      `/projects/${encodeURIComponent(projectId)}/terminal/sessions`,
+    ),
+
+  createTerminalSession: (projectId: string, payload: CreateTerminalSessionRequest = {}) =>
+    daemonFetch<{ readonly session: TerminalSessionDetail }>(
+      `/projects/${encodeURIComponent(projectId)}/terminal/sessions`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  getTerminalSession: (projectId: string, sessionId: string) =>
+    daemonFetch<{ readonly session: TerminalSessionDetail }>(
+      `/projects/${encodeURIComponent(projectId)}/terminal/sessions/${encodeURIComponent(sessionId)}`,
+    ),
+
+  sendTerminalInput: (
+    projectId: string,
+    sessionId: string,
+    payload: SendTerminalInputRequest,
+  ) =>
+    daemonFetch<{ readonly session: TerminalSessionSummary }>(
+      `/projects/${encodeURIComponent(projectId)}/terminal/sessions/${encodeURIComponent(sessionId)}/input`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  clearTerminalSession: (projectId: string, sessionId: string) =>
+    daemonFetch<{ readonly session: TerminalSessionSummary }>(
+      `/projects/${encodeURIComponent(projectId)}/terminal/sessions/${encodeURIComponent(sessionId)}/clear`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  restartTerminalSession: (projectId: string, sessionId: string) =>
+    daemonFetch<{ readonly session: TerminalSessionSummary }>(
+      `/projects/${encodeURIComponent(projectId)}/terminal/sessions/${encodeURIComponent(sessionId)}/restart`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  closeTerminalSession: (projectId: string, sessionId: string) =>
+    daemonFetch<{ readonly closed: boolean }>(
+      `/projects/${encodeURIComponent(projectId)}/terminal/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" },
+    ),
+
+  // 原生 Git 状态、Unified Diff 审阅与暂存/提交 API
+  getGitStatus: (projectId: string) =>
+    daemonFetch<GitStatusSnapshot>(`/projects/${encodeURIComponent(projectId)}/git/status`),
+
+  getGitDiff: (projectId: string, relPath: string, staged = false) =>
+    daemonFetch<GitFileDiffResponse>(
+      `/projects/${encodeURIComponent(projectId)}/git/diff?path=${encodeURIComponent(relPath)}&staged=${staged ? "1" : "0"}`,
+    ),
+
+  stageGitFiles: (projectId: string, paths: readonly string[] | "all") =>
+    daemonFetch<GitStatusSnapshot>(`/projects/${encodeURIComponent(projectId)}/git/stage`, {
+      method: "POST",
+      body: JSON.stringify({ paths }),
+    }),
+
+  unstageGitFiles: (projectId: string, paths: readonly string[] | "all") =>
+    daemonFetch<GitStatusSnapshot>(`/projects/${encodeURIComponent(projectId)}/git/unstage`, {
+      method: "POST",
+      body: JSON.stringify({ paths }),
+    }),
+
+  discardGitFile: (projectId: string, targetPath: string, untracked = false) =>
+    daemonFetch<GitStatusSnapshot>(`/projects/${encodeURIComponent(projectId)}/git/discard`, {
+      method: "POST",
+      body: JSON.stringify({ path: targetPath, untracked }),
+    }),
+
+  commitGitChanges: (projectId: string, message: string) =>
+    daemonFetch<GitCommitResult & { readonly status: GitStatusSnapshot }>(
+      `/projects/${encodeURIComponent(projectId)}/git/commit`,
+      { method: "POST", body: JSON.stringify({ message }) },
+    ),
+
+  initGitRepo: (projectId: string) =>
+    daemonFetch<GitStatusSnapshot>(`/projects/${encodeURIComponent(projectId)}/git/init`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
 
   submitTurn: (
     projectId: string,

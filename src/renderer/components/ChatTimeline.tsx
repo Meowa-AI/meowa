@@ -166,6 +166,8 @@ function dominantAction(tools: readonly ToolItem[]): ToolAction {
 export interface ChatTimelineProps {
   readonly items: readonly ThreadItem[];
   readonly onRequestUndo: (checkpoint: TurnCheckpointInfo) => void;
+  /** 点击变更文件清单中的路径时跳转到右侧 Git Diff 审阅视图 */
+  readonly onOpenFileDiff?: (relPath: string) => void;
 }
 
 export function ChatTimeline(props: ChatTimelineProps): React.ReactElement {
@@ -178,6 +180,7 @@ export function ChatTimeline(props: ChatTimelineProps): React.ReactElement {
           turn={turn}
           isLast={index === turns.length - 1}
           onRequestUndo={props.onRequestUndo}
+          onOpenFileDiff={props.onOpenFileDiff}
         />
       ))}
     </>
@@ -188,6 +191,7 @@ function TurnView(props: {
   readonly turn: ChatTurn;
   readonly isLast: boolean;
   readonly onRequestUndo: (checkpoint: TurnCheckpointInfo) => void;
+  readonly onOpenFileDiff?: (relPath: string) => void;
 }): React.ReactElement {
   const { dict } = useStudioPreferences();
   const { turn } = props;
@@ -340,7 +344,11 @@ function TurnView(props: {
       ) : null}
 
       {checkpoint && checkpoint.files.length > 0 ? (
-        <CheckpointCard checkpoint={checkpoint} onRequestUndo={props.onRequestUndo} />
+        <CheckpointCard
+          checkpoint={checkpoint}
+          onRequestUndo={props.onRequestUndo}
+          onOpenFileDiff={props.onOpenFileDiff}
+        />
       ) : null}
 
       {/* 回答操作行：复制 + 时间；最新回合常显，历史回合悬停显示（对齐参考产品） */}
@@ -537,6 +545,7 @@ function ToolRow(props: { readonly tool: ToolItem }): React.ReactElement {
 function CheckpointCard(props: {
   readonly checkpoint: TurnCheckpointInfo;
   readonly onRequestUndo: (checkpoint: TurnCheckpointInfo) => void;
+  readonly onOpenFileDiff?: (relPath: string) => void;
 }): React.ReactElement {
   const { dict } = useStudioPreferences();
   const { checkpoint } = props;
@@ -601,17 +610,23 @@ function CheckpointCard(props: {
       {open ? (
         <div className="space-y-0.5 py-1 pl-6">
           {checkpoint.files.map((f) => (
-            <div
+            <button
               key={f.path}
-              className="flex items-center gap-2 font-mono text-[11px]"
+              type="button"
+              onClick={() => props.onOpenFileDiff?.(f.path)}
+              className="flex w-full items-center gap-2 rounded px-1 py-0.5 text-left font-mono text-[11px] hover:bg-[var(--ui-bg-elevated)]"
               style={{ color: "var(--ui-text-muted)" }}
             >
-              <span className="min-w-0 flex-1 truncate" title={f.path}>
+              <span
+                className="min-w-0 flex-1 truncate hover:underline"
+                style={{ color: props.onOpenFileDiff ? "var(--ui-text-secondary)" : undefined }}
+                title={f.path}
+              >
                 {f.path}
               </span>
               <span style={{ color: "var(--ui-success)" }}>+{f.additions}</span>
               <span style={{ color: "var(--ui-danger)" }}>−{f.deletions}</span>
-            </div>
+            </button>
           ))}
         </div>
       ) : null}

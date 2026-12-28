@@ -1,7 +1,7 @@
 // 右侧游戏创作多 Tab 工作台面板（挂载同源 InfiniteCanvas、双引擎实时预览与安全文件树审阅）
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  AlertTriangle,
+  AtSign,
   BookmarkCheck,
   BookmarkPlus,
   Cloud,
@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FileText,
   Folder,
+  FolderOpen,
   Gamepad2,
   GitBranch,
   History,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Terminal as TerminalIcon,
   Workflow,
   X,
 } from "lucide-react";
@@ -38,7 +40,7 @@ import {
   type ProjectState,
   type WorkspaceFileNode,
 } from "../../shared/contracts.js";
-import type { CommitSourceKind, GameContextGraphView } from "../../shared/harness-contracts.js";
+import type { CommitSourceKind } from "../../shared/harness-contracts.js";
 import {
   buildCloudMediaProxyUrl,
   buildLocalCasMediaUrl,
@@ -46,6 +48,8 @@ import {
   studioApi,
 } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
+import { EmbeddedTerminalPanel } from "./EmbeddedTerminalPanel.js";
+import { GitChangesPanel } from "./GitChangesPanel.js";
 import { HarnessPipelineAndSkillsPanel } from "./HarnessPipelineAndSkillsPanel.js";
 import { LivePreviewPanel } from "./LivePreviewPanel.js";
 
@@ -91,6 +95,11 @@ interface WorkbenchPanelProps {
   readonly focusRequest?: WorkbenchFocusRequest | null;
   /** 关闭页面 Tab */
   readonly onClosePageTab?: (id: string) => void;
+  /** 外部（如点击聊天面板变更文件）请求直达指定路径的 Git Diff */
+  readonly focusDiffFile?: { readonly path: string; readonly nonce: number } | null;
+  /** 底部内嵌终端抽屉显隐（受控时由外层 app.tsx 支持 Ctrl+` 全局切换） */
+  readonly terminalOpen?: boolean;
+  readonly onToggleTerminal?: () => void;
 }
 
 export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
@@ -113,8 +122,14 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
     pageTabs = [],
     focusRequest = null,
     onClosePageTab,
+    focusDiffFile = null,
+    terminalOpen: controlledTerminalOpen,
+    onToggleTerminal,
   } = props;
   const { dict, locale } = useStudioPreferences();
+  const [localTerminalOpen, setLocalTerminalOpen] = useState(false);
+  const terminalVisible = controlledTerminalOpen ?? localTerminalOpen;
+  const toggleTerminal = onToggleTerminal ?? (() => setLocalTerminalOpen((v) => !v));
 
   // 画布云端 V2 AI 生图弹窗状态与云绑定治理忙碌状态
   const [cloudGenTarget, setCloudGenTarget] = useState<{
@@ -151,7 +166,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
   }, [activeTab, activePageTab]);
   // 预览是否处于悬浮窗形态：悬浮时切到其它页签也要保持预览挂载且可见
   const [previewFloating, setPreviewFloating] = useState(false);
-  const [codeSubTab, setCodeSubTab] = useState<"source" | "graph" | "revisions">("source");
+  const [codeSubTab, setCodeSubTab] = useState<"changes" | "source" | "revisions">("changes");
   const [tree, setTree] = useState<readonly WorkspaceFileNode[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<string>("");
@@ -160,9 +175,14 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
   const [savingFileToLib, setSavingFileToLib] = useState(false);
   const [savedFileToLibPath, setSavedFileToLibPath] = useState<string | null>(null);
 
-  // 语义血缘图谱与单调修订序列状态
-  const [graphQuery, setGraphQuery] = useState("");
-  const [graphData, setGraphData] = useState<GameContextGraphView | null>(null);
+  // 点击聊天变更文件时直达「变更与文件 -> Git 变更审阅」
+  useEffect(() => {
+    if (!focusDiffFile?.path) return;
+    setActiveTab("code");
+    setCodeSubTab("changes");
+  }, [focusDiffFile]);
+
+  // 单调修订序列状态（按需加载，不触发全仓扫描）
   const [revisions, setRevisions] = useState<
     ReadonlyArray<{
       readonly commit_seq: number;
@@ -186,24 +206,20 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
     void loadFiles();
   }, [loadFiles, workspaceRevision]);
 
-  const loadGraphAndRevisions = useCallback(async () => {
+  const loadRevisions = useCallback(async () => {
     try {
-      const [gRes, rRes] = await Promise.all([
-        studioApi.getContextGraph(project.id, graphQuery),
-        studioApi.getHarnessRevisions(project.id),
-      ]);
-      setGraphData(gRes);
+      const rRes = await studioApi.getHarnessRevisions(project.id);
       setRevisions([...rRes.revisions].sort((a, b) => b.commit_seq - a.commit_seq));
     } catch {
       // 忽略瞬时刷新异常
     }
-  }, [graphQuery, project.id]);
+  }, [project.id]);
 
   useEffect(() => {
-    if (activeTab === "code" && codeSubTab !== "source") {
-      void loadGraphAndRevisions();
+    if (activeTab === "code" && codeSubTab === "revisions") {
+      void loadRevisions();
     }
-  }, [activeTab, codeSubTab, loadGraphAndRevisions, workspaceRevision]);
+  }, [activeTab, codeSubTab, loadRevisions, workspaceRevision]);
 
   const handleSelectFile = useCallback(
     async (relPath: string) => {
@@ -496,13 +512,55 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
           ))}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
+          {/* 内嵌终端快捷开关（Ctrl+`） */}
+          <button
+            type="button"
+            onClick={toggleTerminal}
+            className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-elevated)]"
+            style={{
+              backgroundColor: terminalVisible ? "var(--ui-accent-soft)" : undefined,
+              color: terminalVisible ? "var(--ui-accent)" : "var(--ui-text-secondary)",
+            }}
+            title={dict.workbench.toggleTerminal}
+          >
+            <TerminalIcon className="h-3.5 w-3.5" />
+          </button>
+
+          {/* 桌面宿主快捷入口：外部 IDE 打开、资源管理器定位 */}
+          {window.meowaDesktop?.openInExternalEditor ? (
+            <button
+              type="button"
+              onClick={() =>
+                void window.meowaDesktop?.openInExternalEditor(project.workspacePath)
+              }
+              className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-elevated)]"
+              style={{ color: "var(--ui-text-secondary)" }}
+              title={dict.workbench.openInEditor}
+            >
+              <Code2 className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
+
+          {window.meowaDesktop?.openExternalPath ? (
+            <button
+              type="button"
+              onClick={() => void window.meowaDesktop?.openExternalPath(project.workspacePath)}
+              className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-elevated)]"
+              style={{ color: "var(--ui-text-secondary)" }}
+              title={dict.workbench.openInExplorer}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
+
           {activeTab === "code" ? (
             <button
               type="button"
               onClick={() => {
                 void loadFiles();
-                void loadGraphAndRevisions();
+                if (codeSubTab === "revisions") void loadRevisions();
+                onWorkspaceChanged?.();
               }}
               className="inline-grid h-7 w-7 place-items-center rounded-md hover:bg-[var(--ui-bg-elevated)]"
               style={{ color: "var(--ui-text-secondary)" }}
@@ -578,7 +636,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
           />
         ) : activeTab === "code" ? (
           <div className="flex h-full flex-col overflow-hidden text-xs">
-            {/* 文件源码 / 语义血缘图谱 / 单调修订序列 二级切换栏 */}
+            {/* 精简二级切换栏：默认原生 Git 变更审阅，辅以轻量只读文件浏览与修订记录 */}
             <div
               className="flex items-center gap-1.5 border-b px-3 py-1.5"
               style={{
@@ -586,6 +644,19 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                 borderColor: "var(--ui-border)",
               }}
             >
+              <button
+                type="button"
+                onClick={() => setCodeSubTab("changes")}
+                className="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium"
+                style={{
+                  backgroundColor: codeSubTab === "changes" ? "var(--ui-accent)" : "transparent",
+                  color:
+                    codeSubTab === "changes" ? "var(--ui-accent-fg)" : "var(--ui-text-secondary)",
+                }}
+              >
+                <GitBranch className="h-3 w-3" />
+                <span>{dict.workbench.subTabChanges}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setCodeSubTab("source")}
@@ -596,21 +667,8 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                     codeSubTab === "source" ? "var(--ui-accent-fg)" : "var(--ui-text-secondary)",
                 }}
               >
-                <Code2 className="h-3 w-3" />
+                <FileText className="h-3 w-3" />
                 <span>{dict.workbench.subTabSource}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCodeSubTab("graph")}
-                className="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium"
-                style={{
-                  backgroundColor: codeSubTab === "graph" ? "var(--ui-accent)" : "transparent",
-                  color:
-                    codeSubTab === "graph" ? "var(--ui-accent-fg)" : "var(--ui-text-secondary)",
-                }}
-              >
-                <GitBranch className="h-3 w-3" />
-                <span>{dict.workbench.subTabGraph}</span>
               </button>
               <button
                 type="button"
@@ -629,7 +687,17 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
               </button>
             </div>
 
-            {codeSubTab === "source" ? (
+            {codeSubTab === "changes" ? (
+              <div className="min-h-0 flex-1 overflow-hidden">
+                <GitChangesPanel
+                  project={project}
+                  workspaceRevision={workspaceRevision}
+                  focusFilePath={focusDiffFile}
+                  onWorkspaceChanged={onWorkspaceChanged}
+                  onInsertChatMention={onInsertChatMention}
+                />
+              </div>
+            ) : codeSubTab === "source" ? (
               <div className="flex flex-1 overflow-hidden">
                 <aside
                   className="w-56 shrink-0 overflow-y-auto border-r p-2 text-xs"
@@ -642,6 +710,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                     <FileTreeBranch
                       key={node.relativePath}
                       node={node}
+                      depth={0}
                       selectedPath={selectedPath}
                       onSelect={handleSelectFile}
                     />
@@ -658,7 +727,48 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                         }}
                       >
                         <span className="truncate">{selectedPath}</span>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
+                          {onInsertChatMention ? (
+                            <button
+                              type="button"
+                              onClick={() => onInsertChatMention(`@${selectedPath}`)}
+                              title={dict.workbench.insertMentionBtn}
+                              className="inline-grid h-6 w-6 place-items-center rounded hover:bg-[var(--ui-bg-hover)]"
+                              style={{ color: "var(--ui-text-secondary)" }}
+                            >
+                              <AtSign className="h-3.5 w-3.5" />
+                            </button>
+                          ) : null}
+                          {window.meowaDesktop?.openInExternalEditor ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const sep = project.workspacePath.includes("\\") ? "\\" : "/";
+                                const full = `${project.workspacePath.replace(/[\\/]+$/u, "")}${sep}${selectedPath.replace(/\//gu, sep)}`;
+                                void window.meowaDesktop?.openInExternalEditor(full);
+                              }}
+                              title={dict.workbench.openInEditor}
+                              className="inline-grid h-6 w-6 place-items-center rounded hover:bg-[var(--ui-bg-hover)]"
+                              style={{ color: "var(--ui-text-secondary)" }}
+                            >
+                              <Code2 className="h-3.5 w-3.5" />
+                            </button>
+                          ) : null}
+                          {window.meowaDesktop?.openExternalPath ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const sep = project.workspacePath.includes("\\") ? "\\" : "/";
+                                const full = `${project.workspacePath.replace(/[\\/]+$/u, "")}${sep}${selectedPath.replace(/\//gu, sep)}`;
+                                void window.meowaDesktop?.openExternalPath(full);
+                              }}
+                              title={dict.workbench.openInExplorer}
+                              className="inline-grid h-6 w-6 place-items-center rounded hover:bg-[var(--ui-bg-hover)]"
+                              style={{ color: "var(--ui-text-secondary)" }}
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" />
+                            </button>
+                          ) : null}
                           {/\.(png|webp|gif|jpe?g|wav|ogg|mp3)$/iu.test(selectedPath) ? (
                             <button
                               type="button"
@@ -729,108 +839,6 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                   )}
                 </div>
               </div>
-            ) : codeSubTab === "graph" ? (
-              <div className="flex-1 space-y-3 overflow-y-auto p-4">
-                <input
-                  type="text"
-                  value={graphQuery}
-                  onChange={(e) => setGraphQuery(e.target.value)}
-                  placeholder={dict.workbench.graphSearchPlaceholder}
-                  className="w-full rounded border px-3 py-1.5 outline-none"
-                  style={{
-                    backgroundColor: "var(--ui-bg-elevated)",
-                    borderColor: "var(--ui-border-strong)",
-                    color: "var(--ui-text-primary)",
-                  }}
-                />
-
-                {graphData ? (
-                  <>
-                    <div className="flex items-center gap-4 font-mono text-[11px]" style={{ color: "var(--ui-text-secondary)" }}>
-                      <span>
-                        {dict.workbench.graphNodesCount}{" "}
-                        {(graphData.nodes ?? graphData.matchedNodes ?? []).length}
-                      </span>
-                      <span>
-                        {dict.workbench.graphEdgesCount}{" "}
-                        {(
-                          graphData.edges ?? [
-                            ...(graphData.upstreamEdges ?? []),
-                            ...(graphData.downstreamEdges ?? []),
-                          ]
-                        ).length}
-                      </span>
-                    </div>
-
-                    {/* 断链诊断提示 */}
-                    <div
-                      className="rounded border p-3"
-                      style={{
-                        backgroundColor: "var(--ui-bg-muted)",
-                        borderColor: "var(--ui-border)",
-                      }}
-                    >
-                      <div className="mb-1.5 font-semibold">{dict.workbench.graphDiagnosticsTitle}</div>
-                      {graphData.diagnostics.length === 0 ? (
-                        <div style={{ color: "var(--ui-success)" }}>
-                          {dict.workbench.graphNoDiagnostics}
-                        </div>
-                      ) : (
-                        <div className="space-y-1 font-mono text-[11px]">
-                          {graphData.diagnostics.map((d, idx) => (
-                            <div
-                              key={`${d.sourcePath}-${d.targetPath}-${idx}`}
-                              className="flex items-start gap-1.5"
-                              style={{ color: "var(--ui-danger)" }}
-                            >
-                              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                              <span>{d.message}</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 节点点击直达源码 */}
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {(graphData.nodes ?? graphData.matchedNodes ?? []).map((n) => (
-                        <button
-                          key={n.id}
-                          type="button"
-                          onClick={() => {
-                            setCodeSubTab("source");
-                            void handleSelectFile(n.relativePath);
-                          }}
-                          className="flex flex-col items-start rounded border p-2.5 text-left transition-colors hover:opacity-85"
-                          style={{
-                            backgroundColor: "var(--ui-bg-surface)",
-                            borderColor: "var(--ui-border)",
-                          }}
-                        >
-                          <div className="flex w-full items-center justify-between">
-                            <span className="font-semibold">{n.title}</span>
-                            <span
-                              className="rounded px-1.5 py-0.5 font-mono text-[10px]"
-                              style={{
-                                backgroundColor: "var(--ui-bg-elevated)",
-                                color: "var(--ui-text-secondary)",
-                              }}
-                            >
-                              {n.kind}
-                            </span>
-                          </div>
-                          <span
-                            className="mt-1 w-full truncate font-mono text-[11px]"
-                            style={{ color: "var(--ui-text-muted)" }}
-                          >
-                            {n.relativePath}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                ) : null}
-              </div>
             ) : (
               /* 单调递增 projectCommitSeq 历史与精准回滚视图 */
               <div className="flex-1 space-y-2 overflow-y-auto p-4">
@@ -876,7 +884,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                               })
                               .then((out) => {
                                 if (out.status === "applied") {
-                                  void loadGraphAndRevisions();
+                                  void loadRevisions();
                                   void loadFiles();
                                   onWorkspaceChanged?.();
                                 }
@@ -1234,6 +1242,14 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
           <div className="h-full w-full overflow-y-auto">{activePageTab.content}</div>
         ) : null}
       </div>
+
+      {/* 底部纯 JS/TS 内嵌终端抽屉（可在画布/预览/Git Diff 任意页签下随开随用） */}
+      <EmbeddedTerminalPanel
+        project={project}
+        visible={terminalVisible}
+        onClose={toggleTerminal}
+        onRequestTrustProject={onRequestTrustProject}
+      />
     </section>
   );
 }
@@ -1290,11 +1306,13 @@ function TabButton(props: {
 
 function FileTreeBranch(props: {
   readonly node: WorkspaceFileNode;
+  readonly depth: number;
   readonly selectedPath: string | null;
   readonly onSelect: (relPath: string) => void;
 }): React.ReactElement {
-  const { node, selectedPath, onSelect } = props;
-  const [expanded, setExpanded] = useState(true);
+  const { node, depth, selectedPath, onSelect } = props;
+  // 仅默认展开顶层目录，避免大型工程一打开就展开数千节点拖慢渲染
+  const [expanded, setExpanded] = useState(depth === 0);
 
   if (node.kind === "directory") {
     return (
@@ -1314,6 +1332,7 @@ function FileTreeBranch(props: {
               <FileTreeBranch
                 key={child.relativePath}
                 node={child}
+                depth={depth + 1}
                 selectedPath={selectedPath}
                 onSelect={onSelect}
               />

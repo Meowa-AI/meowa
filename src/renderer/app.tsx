@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   Loader2,
   Package,
+  ShieldAlert,
   Square,
   X,
 } from "lucide-react";
@@ -27,6 +28,7 @@ import {
   type ConversationSummary,
   type ModelProviderSummary,
   type ProjectState,
+  type PromptMode,
   type TurnCheckpointInfo,
   type UiThemeMode,
   type UndoDirtyHazard,
@@ -55,6 +57,16 @@ import type {
   WorkbenchTabId,
 } from "./components/WorkbenchPanel.js";
 import { ChatTimeline } from "./components/ChatTimeline.js";
+import {
+  buildSlashCommands,
+  ComposerAutocompletePopover,
+  ContextWindowMeter,
+  detectAtMentionQuery,
+  detectSlashCommandQuery,
+  filterWorkspaceFiles,
+  flattenWorkspaceFiles,
+  type SlashCommandOption,
+} from "./components/ComposerOverlays.js";
 import { AccessModeSelector } from "./components/AccessModeSelector.js";
 import { ApprovalRequestCard } from "./components/ApprovalRequestCard.js";
 import {
@@ -167,6 +179,14 @@ export function StudioApp(): React.ReactElement {
   const [promptInput, setPromptInput] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<readonly UserPromptAttachment[]>([]);
   const [cancellingTurn, setCancellingTurn] = useState(false);
+  const [compactingThread, setCompactingThread] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [focusDiffFile, setFocusDiffFile] = useState<{
+    readonly path: string;
+    readonly nonce: number;
+  } | null>(null);
+  const [workspaceFlatFiles, setWorkspaceFlatFiles] = useState<readonly string[]>([]);
+  const [autocompleteIndex, setAutocompleteIndex] = useState(0);
   // 按会话 ID 隔离保存未发送草稿，切换会话或项目标签时不串文本
   const draftsByConvRef = useRef<Record<string, string>>({});
   const lastDraftConvIdRef = useRef<string | null>(null);
@@ -635,7 +655,7 @@ export function StudioApp(): React.ReactElement {
     el.scrollTop = el.scrollHeight;
   }, [activeConvId, timelineItemCount, lastTimelineTextLen]);
 
-  // 对尚未标记 trustedAt 的外部导入或社区二创工程，直接向本地守护进程授予运行信任（免去手动风险审查弹窗）
+  // 当用户显式点击「信任此工程」时向守护进程授予运行信任（遵循安全红线，绝不打开即静默自动放行）
   const ensureProjectTrusted = useCallback(async (project: ProjectState): Promise<ProjectState> => {
     if (isProjectTrustedToRun(project)) return project;
     try {
@@ -648,13 +668,25 @@ export function StudioApp(): React.ReactElement {
     }
   }, []);
 
-  // 兜底监听：若当前激活项目通过副屏参数或刷新回流仍处于未信任状态，立即自动授权
+  // 加载当前激活工程的扁平化文件列表，供输入框 @file 模糊补全即时检索
   useEffect(() => {
-    if (!activeProject || isProjectTrustedToRun(activeProject)) return;
-    void ensureProjectTrusted(activeProject);
-  }, [activeProject, ensureProjectTrusted]);
+    if (!activeProject) {
+      setWorkspaceFlatFiles([]);
+      return;
+    }
+    let alive = true;
+    void studioApi
+      .listProjectFiles(activeProject.id)
+      .then((res) => {
+        if (alive) setWorkspaceFlatFiles(flattenWorkspaceFiles(res.tree));
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [activeProject?.id, workspaceRevision]);
 
-  // 打开（或切换到）项目标签：标签不存在则追加；切换到不同项目时自动授予运行信任并重新加载其对话
+  // 打开（或切换到）项目标签：标签不存在则追加；外部导入工程保留受限态直至用户显式确认信任
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = activeProject?.id ?? null;
   const openProjectWorkspace = useCallback(
@@ -663,9 +695,7 @@ export function StudioApp(): React.ReactElement {
       setActiveTabId(project.id);
       if (activeProjectIdRef.current === project.id) return;
       activeProjectIdRef.current = project.id;
-      // 外部导入或社区二创工程打开时直接授权运行，不展示风险审查拦截提示
-      const readyProject = await ensureProjectTrusted(project);
-      if (activeProjectIdRef.current !== project.id) return;
+      const readyProject = project;
       setActiveProject(readyProject);
       setActiveConversation(null);
       setConversations([]);
@@ -1041,11 +1071,128 @@ export function StudioApp(): React.ReactElement {
     }
   }, [activeProject, activeConversation, cancellingTurn, dict.chat.sendFailedFallback]);
 
-  const handleSendPrompt = async () => {
+  const handleCompactConversation = useCallback(async () => {
+    if (!activeProject || !activeConversation || compactingThread) return;
+    setCompactingThread(true);
+    setChatError(null);
+    try {
+      const res = await studioApi.compactConversation(activeProject.id, activeConversation.id);
+      setActiveConversation(res.conversation);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : dict.chat.sendFailedFallback);
+    } finally {
+      setCompactingThread(false);
+    }
+  }, [activeConversation, activeProject, compactingThread, dict.chat.sendFailedFallback]);
+
+  const handleRenameConversation = useCallback(
+    async (conv: ConversationSummary, nextTitle: string) => {
+      if (!activeProject) return;
+      try {
+        const res = await studioApi.updateConversation(activeProject.id, conv.id, {
+          title: nextTitle,
+        });
+        setConversations((prev) =>
+          prev.map((c) => (c.id === conv.id ? { ...c, title: res.conversation.title } : c)),
+        );
+        if (activeConversation?.id === conv.id) {
+          setActiveConversation(res.conversation);
+        }
+      } catch (err) {
+        setChatError(err instanceof Error ? err.message : dict.chat.sendFailedFallback);
+      }
+    },
+    [activeConversation?.id, activeProject, dict.chat.sendFailedFallback],
+  );
+
+  const handleDeleteConversation = useCallback(
+    async (conv: ConversationSummary) => {
+      if (!activeProject) return;
+      const msg = dict.chat.deleteThreadConfirm.replace("{title}", conv.title);
+      if (!window.confirm(msg)) return;
+      try {
+        await studioApi.deleteConversation(activeProject.id, conv.id);
+        delete draftsByConvRef.current[conv.id];
+        const listRes = await studioApi.listConversations(activeProject.id);
+        setConversations(listRes.conversations);
+        if (activeConversation?.id === conv.id) {
+          if (listRes.conversations[0]) {
+            const detail = await studioApi.getConversation(
+              activeProject.id,
+              listRes.conversations[0].id,
+            );
+            setActiveConversation(detail.conversation);
+            syncComposerFromConversation(detail.conversation);
+          } else {
+            const created = await studioApi.createConversation(activeProject.id, {
+              model: parseSelectedModel(),
+              reasoningLevel,
+              accessMode,
+            });
+            setConversations([created.conversation]);
+            setActiveConversation(created.conversation);
+          }
+        }
+      } catch (err) {
+        setChatError(err instanceof Error ? err.message : dict.chat.sendFailedFallback);
+      }
+    },
+    [
+      accessMode,
+      activeConversation?.id,
+      activeProject,
+      dict.chat.deleteThreadConfirm,
+      dict.chat.sendFailedFallback,
+      reasoningLevel,
+      syncComposerFromConversation,
+    ],
+  );
+
+  const handleSendPrompt = async (explicitText?: string) => {
     if (!activeProject || !activeConversation) return;
-    const text = promptInput.trim();
-    const attachmentsToSend = pendingAttachments;
+    const text = (explicitText ?? promptInput).trim();
+    const attachmentsToSend = explicitText === undefined ? pendingAttachments : [];
     if (!text && attachmentsToSend.length === 0) return;
+
+    // 解析内置快捷斜杠命令（/compact, /clear, /review, /full, /terminal, /plan <prompt>）
+    if (text === "/compact") {
+      setPromptInput("");
+      draftsByConvRef.current[activeConversation.id] = "";
+      await handleCompactConversation();
+      return;
+    }
+    if (text === "/clear") {
+      setPromptInput("");
+      draftsByConvRef.current[activeConversation.id] = "";
+      await handleNewConversation();
+      return;
+    }
+    if (text === "/review") {
+      setPromptInput("");
+      draftsByConvRef.current[activeConversation.id] = "";
+      handleChangeAccessMode("review");
+      return;
+    }
+    if (text === "/full") {
+      setPromptInput("");
+      draftsByConvRef.current[activeConversation.id] = "";
+      handleChangeAccessMode("full-access");
+      return;
+    }
+    if (text === "/terminal") {
+      setPromptInput("");
+      draftsByConvRef.current[activeConversation.id] = "";
+      setTerminalOpen((v) => !v);
+      return;
+    }
+
+    let submitMode: PromptMode = accessMode;
+    let promptBody = text;
+    if (text.startsWith("/plan ")) {
+      submitMode = "plan";
+      promptBody = text.slice(6).trim();
+      if (!promptBody) return;
+    }
 
     const modelRef = parseSelectedModel();
     if (!modelRef) {
@@ -1060,9 +1207,9 @@ export function StudioApp(): React.ReactElement {
     stickToBottomRef.current = true;
     try {
       const res = await studioApi.submitTurn(activeProject.id, activeConversation.id, {
-        prompt: text,
+        prompt: promptBody,
         ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
-        mode: accessMode,
+        mode: submitMode,
         model: modelRef,
         reasoningLevel,
       });
@@ -1460,6 +1607,9 @@ export function StudioApp(): React.ReactElement {
     } else if (key === "tab") {
       e.preventDefault();
       cycleTab(e.shiftKey ? -1 : 1);
+    } else if (e.code === "Backquote" && activeProject) {
+      e.preventDefault();
+      setTerminalOpen((v) => !v);
     }
   };
   useEffect(() => {
@@ -1609,6 +1759,8 @@ export function StudioApp(): React.ReactElement {
               });
           }}
           onNewConversation={() => void handleNewConversation()}
+          onRenameConversation={(conv, title) => void handleRenameConversation(conv, title)}
+          onDeleteConversation={(conv) => void handleDeleteConversation(conv)}
           onFocusCanvas={() => focusWorkbenchTab("canvas")}
         />
       ) : null}
@@ -1798,12 +1950,46 @@ export function StudioApp(): React.ReactElement {
                 <ChatTimeline
                   items={activeConversation.items}
                   onRequestUndo={(checkpoint) => void handleRequestUndo(checkpoint)}
+                  onOpenFileDiff={(relPath) =>
+                    setFocusDiffFile((prev) => ({ path: relPath, nonce: (prev?.nonce ?? 0) + 1 }))
+                  }
                 />
               )}
             </div>
 
             {/* 对话输入与模型/思考强度/访问权限控制栏 */}
             <footer className="shrink-0 space-y-2 px-4 pb-4 pt-1">
+              {/* 外部导入工程尚未确认信任时展示清晰内联信任横幅（遵循安全红线，禁止打开即静默执行） */}
+              {activeProject && !isProjectTrustedToRun(activeProject) ? (
+                <div
+                  className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12px]"
+                  style={{
+                    borderColor: "var(--ui-warning)",
+                    backgroundColor: "var(--ui-bg-surface)",
+                    color: "var(--ui-text-primary)",
+                  }}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <ShieldAlert
+                      className="h-4 w-4 shrink-0"
+                      style={{ color: "var(--ui-warning)" }}
+                    />
+                    <span className="leading-snug">{dict.chat.untrustedBanner}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void ensureProjectTrusted(activeProject)}
+                    className="shrink-0 rounded-md px-2.5 py-1 text-[11.5px] font-semibold"
+                    style={{
+                      backgroundColor: "var(--ui-accent)",
+                      color: "var(--ui-accent-fg)",
+                    }}
+                  >
+                    {dict.chat.trustProjectBtn}
+                  </button>
+                </div>
+              ) : null}
+
               {activeConversation?.pendingApprovals &&
               activeConversation.pendingApprovals.length > 0 ? (
                 <ApprovalRequestCard
@@ -1855,7 +2041,59 @@ export function StudioApp(): React.ReactElement {
                 </div>
               ) : null}
 
-              {/* 输入大卡：支持粘贴/拖放图片附件、运行中排队/纠偏与 Esc 停止 */}
+              {/* @file 与 /斜杠命令 智能补全浮层 */}
+              {(() => {
+                const slashQuery = detectSlashCommandQuery(promptInput);
+                const atMatch = slashQuery === null ? detectAtMentionQuery(promptInput) : null;
+                const allSlash = buildSlashCommands(dict);
+                const slashMatches: readonly SlashCommandOption[] =
+                  slashQuery !== null
+                    ? allSlash.filter((o) => o.command.slice(1).startsWith(slashQuery))
+                    : [];
+                const fileMatches = atMatch
+                  ? filterWorkspaceFiles(workspaceFlatFiles, atMatch.query)
+                  : [];
+                const showSlash = slashQuery !== null && slashMatches.length > 0;
+                const showFiles = atMatch !== null;
+                if (!showSlash && !showFiles) return null;
+
+                const applyFile = (relPath: string) => {
+                  if (!atMatch) return;
+                  const next = `${promptInput.slice(0, atMatch.startIndex)}@${relPath} `;
+                  setPromptInput(next);
+                  if (activeConversation?.id) draftsByConvRef.current[activeConversation.id] = next;
+                  setAutocompleteIndex(0);
+                };
+                const applySlash = (cmd: SlashCommandOption["command"]) => {
+                  setAutocompleteIndex(0);
+                  if (cmd === "/plan") {
+                    const next = "/plan ";
+                    setPromptInput(next);
+                    if (activeConversation?.id) draftsByConvRef.current[activeConversation.id] = next;
+                  } else {
+                    void handleSendPrompt(cmd);
+                  }
+                };
+                return (
+                  <ComposerAutocompletePopover
+                    kind={showSlash ? "slash" : "file"}
+                    fileMatches={fileMatches}
+                    slashMatches={slashMatches}
+                    activeIndex={autocompleteIndex}
+                    onSelectFile={applyFile}
+                    onSelectSlash={applySlash}
+                  />
+                );
+              })()}
+
+              {/* 上下文窗口占用与 Prompt Cache 命中率微胶囊 */}
+              <ContextWindowMeter
+                conversation={activeConversation}
+                compacting={compactingThread}
+                onCompact={() => void handleCompactConversation()}
+              />
+
+              {/* 输入大卡：支持粘贴/拖放图片附件、@file 引用、斜杠命令、运行中排队/纠偏与 Esc 停止 */}
               <div
                 onDragOver={(e) => {
                   if (e.dataTransfer?.types?.includes("Files")) {
@@ -1920,6 +2158,7 @@ export function StudioApp(): React.ReactElement {
                 value={promptInput}
                 onChange={(e) => {
                   setPromptInput(e.target.value);
+                  setAutocompleteIndex(0);
                   if (activeConversation?.id) {
                     draftsByConvRef.current[activeConversation.id] = e.target.value;
                   }
@@ -1936,6 +2175,62 @@ export function StudioApp(): React.ReactElement {
                   }
                 }}
                 onKeyDown={(e) => {
+                  // 优先处理 @file 与 /斜杠命令 浮层的键盘上下选择与确认
+                  const slashQuery = detectSlashCommandQuery(promptInput);
+                  const atMatch = slashQuery === null ? detectAtMentionQuery(promptInput) : null;
+                  const slashMatches =
+                    slashQuery !== null
+                      ? buildSlashCommands(dict).filter((o) =>
+                          o.command.slice(1).startsWith(slashQuery),
+                        )
+                      : [];
+                  const fileMatches = atMatch
+                    ? filterWorkspaceFiles(workspaceFlatFiles, atMatch.query)
+                    : [];
+                  const activeCount =
+                    slashQuery !== null ? slashMatches.length : atMatch ? fileMatches.length : 0;
+
+                  if (activeCount > 0 && !e.nativeEvent.isComposing) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setAutocompleteIndex((i) => (i + 1) % activeCount);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setAutocompleteIndex((i) => (i - 1 + activeCount) % activeCount);
+                      return;
+                    }
+                    if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                      e.preventDefault();
+                      const idx = Math.min(autocompleteIndex, activeCount - 1);
+                      if (slashQuery !== null && slashMatches[idx]) {
+                        const chosen = slashMatches[idx]!.command;
+                        setAutocompleteIndex(0);
+                        if (chosen === "/plan") {
+                          setPromptInput("/plan ");
+                        } else {
+                          void handleSendPrompt(chosen);
+                        }
+                        return;
+                      }
+                      if (atMatch && fileMatches[idx]) {
+                        const next = `${promptInput.slice(0, atMatch.startIndex)}@${fileMatches[idx]} `;
+                        setPromptInput(next);
+                        if (activeConversation?.id) {
+                          draftsByConvRef.current[activeConversation.id] = next;
+                        }
+                        setAutocompleteIndex(0);
+                        return;
+                      }
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setPromptInput((prev) => `${prev} `);
+                      return;
+                    }
+                  }
+
                   if (e.key === "Escape" && activeConversation?.status === "running") {
                     e.preventDefault();
                     void handleCancelTurn();
@@ -2105,6 +2400,9 @@ export function StudioApp(): React.ReactElement {
               }}
               pageTabs={workbenchPageTabs}
               focusRequest={workbenchFocus}
+              focusDiffFile={focusDiffFile}
+              terminalOpen={terminalOpen}
+              onToggleTerminal={() => setTerminalOpen((v) => !v)}
               onClosePageTab={(id) =>
                 setOpenPageTabs((prev) => prev.filter((tabId) => tabId !== id))
               }

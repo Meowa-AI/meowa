@@ -1,6 +1,6 @@
 // 项目内中栏双轨会话面板：正交切换「研发对话」（本地 BYOS/BYOK Coding Agent）与「云画布记录」（只读镜像云项目 ChatThread 创作记录与结果缩略图）
 import React, { useCallback, useEffect, useState } from "react";
-import { Cloud, ExternalLink, Loader2, Plus, RefreshCw, Volume2 } from "lucide-react";
+import { Check, Cloud, ExternalLink, Loader2, Pencil, Plus, RefreshCw, Trash2, Volume2, X } from "lucide-react";
 import type {
   CloudCreativeMessageView,
   CloudCreativeThreadSummary,
@@ -25,6 +25,8 @@ export interface ProjectConversationListProps {
   readonly activeConversationId: string | null;
   readonly onSelectConversation: (conversation: ConversationSummary) => void;
   readonly onNewConversation: () => void;
+  readonly onRenameConversation?: (conversation: ConversationSummary, nextTitle: string) => void;
+  readonly onDeleteConversation?: (conversation: ConversationSummary) => void;
   readonly onFocusCanvas?: () => void;
 }
 
@@ -38,6 +40,8 @@ export function ProjectConversationList(props: ProjectConversationListProps): Re
   const [selectedThreadId, setSelectedThreadId] = useState<string>("");
   const [messages, setMessages] = useState<readonly CloudCreativeMessageView[]>([]);
   const [cloudLoading, setCloudLoading] = useState(false);
+  const [editingConvId, setEditingConvId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
 
   // 切换到未绑定云项目的本地工程时自动回到「研发对话」轨
   useEffect(() => {
@@ -179,29 +183,113 @@ export function ProjectConversationList(props: ProjectConversationListProps): Re
             <div className="space-y-0.5">
               {props.conversations.map((conv) => {
                 const isCurrent = conv.id === props.activeConversationId;
+                const isEditing = editingConvId === conv.id;
+                if (isEditing) {
+                  return (
+                    <form
+                      key={conv.id}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const next = editingTitle.trim();
+                        if (next && next !== conv.title) {
+                          props.onRenameConversation?.(conv, next);
+                        }
+                        setEditingConvId(null);
+                      }}
+                      className="flex h-8 items-center gap-1 rounded-md px-1.5"
+                      style={{ backgroundColor: "var(--ui-bg-hover)" }}
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={editingTitle}
+                        onChange={(e) => setEditingTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") setEditingConvId(null);
+                        }}
+                        className="min-w-0 flex-1 rounded border px-1.5 py-0.5 text-[12px] outline-none"
+                        style={{
+                          backgroundColor: "var(--ui-bg-surface)",
+                          borderColor: "var(--ui-border-strong)",
+                          color: "var(--ui-text-primary)",
+                        }}
+                      />
+                      <button
+                        type="submit"
+                        className="inline-grid h-5 w-5 shrink-0 place-items-center rounded hover:bg-[var(--ui-bg-elevated)]"
+                        style={{ color: "var(--ui-success)" }}
+                      >
+                        <Check className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingConvId(null)}
+                        className="inline-grid h-5 w-5 shrink-0 place-items-center rounded hover:bg-[var(--ui-bg-elevated)]"
+                        style={{ color: "var(--ui-text-muted)" }}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </form>
+                  );
+                }
                 return (
-                  <button
+                  <div
                     key={conv.id}
-                    type="button"
-                    onClick={() => props.onSelectConversation(conv)}
-                    className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] hover:bg-[var(--ui-bg-hover)]"
+                    className="group flex h-8 w-full items-center gap-1.5 rounded-md px-2 text-[13px] hover:bg-[var(--ui-bg-hover)]"
                     style={{
                       backgroundColor: isCurrent ? "var(--ui-bg-hover)" : undefined,
                       color: isCurrent ? "var(--ui-text-primary)" : "var(--ui-text-secondary)",
                       fontWeight: isCurrent ? 500 : 400,
                     }}
                   >
-                    {conv.status === "running" ? (
-                      <span
-                        className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
-                        style={{ backgroundColor: "var(--ui-accent)" }}
-                      />
-                    ) : null}
-                    <span className="flex-1 truncate">{conv.title}</span>
-                    <span className="shrink-0 text-[11px] tabular-nums" style={{ color: "var(--ui-text-muted)" }}>
+                    <button
+                      type="button"
+                      onClick={() => props.onSelectConversation(conv)}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      {conv.status === "running" ? (
+                        <span
+                          className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
+                          style={{ backgroundColor: "var(--ui-accent)" }}
+                        />
+                      ) : null}
+                      <span className="flex-1 truncate">{conv.title}</span>
+                    </button>
+                    <span className="shrink-0 text-[11px] tabular-nums group-hover:hidden" style={{ color: "var(--ui-text-muted)" }}>
                       {formatRelative(conv.updatedAt)}
                     </span>
-                  </button>
+                    <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                      {props.onRenameConversation ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingConvId(conv.id);
+                            setEditingTitle(conv.title);
+                          }}
+                          title={dict.chat.renameThread}
+                          className="inline-grid h-5 w-5 place-items-center rounded hover:bg-[var(--ui-bg-elevated)]"
+                          style={{ color: "var(--ui-text-muted)" }}
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                      ) : null}
+                      {props.onDeleteConversation ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onDeleteConversation?.(conv);
+                          }}
+                          title={dict.chat.deleteThread}
+                          className="inline-grid h-5 w-5 place-items-center rounded hover:bg-[var(--ui-bg-elevated)]"
+                          style={{ color: "var(--ui-danger)" }}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
                 );
               })}
             </div>
