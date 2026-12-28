@@ -1,4 +1,5 @@
 // Electron 主进程入口：管理主窗口生命周期、meowa-app 安全协议托管、顶层 Frame 权限校验、加密凭证库、Godot 原生 HWND 宿主与本地守护进程监督
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -234,6 +235,217 @@ function registerIpcHandlers(): void {
       );
     }
   });
+
+  // 在操作系统外部终端中打开当前工程目录（严禁使用 shell: true，防止路径注入）
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.openExternalTerminal, async (event, dirPath: string) => {
+    assertTrustedMainFrame(event);
+    if (typeof dirPath !== "string" || !dirPath.trim()) {
+      return { launched: false, error: "Invalid directory path" };
+    }
+    const resolved = path.resolve(dirPath.trim());
+    try {
+      const info = statSync(resolved);
+      const targetDir = info.isDirectory() ? resolved : path.dirname(resolved);
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.ELECTRON_RUN_AS_NODE;
+
+      if (process.platform === "win32") {
+        // 优先使用 Windows Terminal (wt.exe)，否则回退系统 PowerShell
+        const localAppData = process.env.LOCALAPPDATA ?? "";
+        const wtCandidate = localAppData
+          ? path.join(localAppData, "Microsoft", "WindowsApps", "wt.exe")
+          : "";
+        if (wtCandidate && existsSync(wtCandidate)) {
+          const child = spawn(wtCandidate, ["-d", targetDir], {
+            detached: true,
+            stdio: "ignore",
+            env: cleanEnv,
+          });
+          child.unref();
+          return { launched: true };
+        }
+        const psExe = path.join(
+          process.env.SystemRoot || "C:\\Windows",
+          "System32",
+          "WindowsPowerShell",
+          "v1.0",
+          "powershell.exe",
+        );
+        const child = spawn(psExe, ["-NoExit"], {
+          cwd: targetDir,
+          detached: true,
+          stdio: "ignore",
+          env: cleanEnv,
+        });
+        child.unref();
+        return { launched: true };
+      }
+
+      if (process.platform === "darwin") {
+        const child = spawn("open", ["-a", "Terminal", targetDir], {
+          detached: true,
+          stdio: "ignore",
+          env: cleanEnv,
+        });
+        child.unref();
+        return { launched: true };
+      }
+
+      const linuxTerms: ReadonlyArray<readonly [string, readonly string[]]> = [
+        ["x-terminal-emulator", ["--working-directory", targetDir]],
+        ["gnome-terminal", ["--working-directory", targetDir]],
+        ["konsole", ["--workdir", targetDir]],
+      ];
+      for (const [cmd, args] of linuxTerms) {
+        const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+        const found = pathDirs.map((d) => path.join(d, cmd)).find((p) => existsSync(p));
+        if (found) {
+          const child = spawn(found, [...args], {
+            cwd: targetDir,
+            detached: true,
+            stdio: "ignore",
+            env: cleanEnv,
+          });
+          child.unref();
+          return { launched: true };
+        }
+      }
+      return { launched: false, error: "No supported external terminal found" };
+    } catch (err) {
+      return { launched: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  // 在本机已安装的外部 IDE（VS Code / Cursor / Antigravity）中打开工程目录或文件
+  ipcMain.handle(
+    DESKTOP_IPC_CHANNELS.openInExternalEditor,
+    async (
+      event,
+      targetPath: string,
+      preferred?: "auto" | "vscode" | "cursor" | "antigravity",
+    ) => {
+      assertTrustedMainFrame(event);
+      if (typeof targetPath !== "string" || !targetPath.trim()) {
+        return { launched: false, error: "Invalid path" };
+      }
+      const resolved = path.resolve(targetPath.trim());
+      if (!existsSync(resolved)) {
+        return { launched: false, error: "Path does not exist" };
+      }
+
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.ELECTRON_RUN_AS_NODE;
+
+      const resolveEditorCandidates = (): ReadonlyArray<{
+        readonly id: "cursor" | "vscode" | "antigravity";
+        readonly name: string;
+        readonly paths: readonly string[];
+      }> => {
+        const localAppData = process.env.LOCALAPPDATA ?? "";
+        const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
+        const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+        const findInPath = (names: readonly string[]): string[] =>
+          pathDirs.flatMap((d) =>
+            names.map((n) => path.join(d, n)).filter((p) => existsSync(p)),
+          );
+
+        if (process.platform === "win32") {
+          return [
+            {
+              id: "cursor",
+              name: "Cursor",
+              paths: [
+                ...(localAppData
+                  ? [path.join(localAppData, "Programs", "cursor", "Cursor.exe")]
+                  : []),
+                ...findInPath(["Cursor.exe"]),
+              ],
+            },
+            {
+              id: "vscode",
+              name: "VS Code",
+              paths: [
+                ...(localAppData
+                  ? [path.join(localAppData, "Programs", "Microsoft VS Code", "Code.exe")]
+                  : []),
+                path.join(programFiles, "Microsoft VS Code", "Code.exe"),
+                ...findInPath(["Code.exe"]),
+              ],
+            },
+            {
+              id: "antigravity",
+              name: "Antigravity",
+              paths: [
+                ...(localAppData
+                  ? [path.join(localAppData, "Programs", "Antigravity", "Antigravity.exe")]
+                  : []),
+                ...findInPath(["Antigravity.exe"]),
+              ],
+            },
+          ];
+        }
+
+        if (process.platform === "darwin") {
+          return [
+            {
+              id: "cursor",
+              name: "Cursor",
+              paths: ["/Applications/Cursor.app", ...findInPath(["cursor"])],
+            },
+            {
+              id: "vscode",
+              name: "VS Code",
+              paths: ["/Applications/Visual Studio Code.app", ...findInPath(["code"])],
+            },
+            {
+              id: "antigravity",
+              name: "Antigravity",
+              paths: ["/Applications/Antigravity.app", ...findInPath(["antigravity", "agy"])],
+            },
+          ];
+        }
+
+        return [
+          { id: "cursor", name: "Cursor", paths: findInPath(["cursor"]) },
+          { id: "vscode", name: "VS Code", paths: findInPath(["code"]) },
+          { id: "antigravity", name: "Antigravity", paths: findInPath(["antigravity", "agy"]) },
+        ];
+      };
+
+      const allCandidates = resolveEditorCandidates();
+      const ordered =
+        preferred && preferred !== "auto"
+          ? allCandidates.filter((c) => c.id === preferred)
+          : allCandidates;
+
+      for (const candidate of ordered) {
+        const bin = candidate.paths.find((p) => existsSync(p));
+        if (!bin) continue;
+        try {
+          if (process.platform === "darwin" && bin.endsWith(".app")) {
+            const child = spawn("open", ["-a", bin, resolved], {
+              detached: true,
+              stdio: "ignore",
+              env: cleanEnv,
+            });
+            child.unref();
+          } else {
+            const child = spawn(bin, [resolved], {
+              detached: true,
+              stdio: "ignore",
+              env: cleanEnv,
+            });
+            child.unref();
+          }
+          return { launched: true, editorName: candidate.name };
+        } catch {
+          // 尝试下一个可用编辑器
+        }
+      }
+
+      return { launched: false, error: "未检测到已安装的 VS Code / Cursor / Antigravity" };
+    },
+  );
 
   ipcMain.handle(DESKTOP_IPC_CHANNELS.setGameKeyboardLock, (event, locked: boolean) => {
     assertTrustedMainFrame(event);

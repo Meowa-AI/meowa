@@ -24,6 +24,13 @@ export interface MeowaDesktopBridge {
   pickExecutable(): Promise<string | null>;
   openExternalPath(targetPath: string): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
+  /** 在系统外部终端中打开指定目录 */
+  openExternalTerminal(dirPath: string): Promise<{ readonly launched: boolean; readonly error?: string }>;
+  /** 在本机外部 IDE（VS Code / Cursor / Antigravity）中打开目录或文件 */
+  openInExternalEditor(
+    targetPath: string,
+    preferred?: "auto" | "vscode" | "cursor" | "antigravity",
+  ): Promise<{ readonly launched: boolean; readonly editorName?: string; readonly error?: string }>;
   /** 在系统文件管理器中打开本地日志目录（desktop.log / daemon.log） */
   openLogsFolder(): Promise<void>;
   setGameKeyboardLock(locked: boolean): Promise<void>;
@@ -160,6 +167,24 @@ if (process.isMainFrame) {
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalPath, targetPath) as Promise<void>,
     openExternalUrl: (url: string) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalUrl, url) as Promise<void>,
+    openExternalTerminal: (dirPath: string) =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalTerminal, dirPath) as Promise<{
+        readonly launched: boolean;
+        readonly error?: string;
+      }>,
+    openInExternalEditor: (
+      targetPath: string,
+      preferred?: "auto" | "vscode" | "cursor" | "antigravity",
+    ) =>
+      ipcRenderer.invoke(
+        DESKTOP_IPC_CHANNELS.openInExternalEditor,
+        targetPath,
+        preferred,
+      ) as Promise<{
+        readonly launched: boolean;
+        readonly editorName?: string;
+        readonly error?: string;
+      }>,
     openLogsFolder: () =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openLogsFolder) as Promise<void>,
     setGameKeyboardLock: (locked: boolean) =>

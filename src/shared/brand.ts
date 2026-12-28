@@ -46,6 +46,10 @@ export const DESKTOP_IPC_CHANNELS = {
   pickExecutable: "meowa:pick-executable",
   openExternalPath: "meowa:open-external-path",
   openExternalUrl: "meowa:open-external-url",
+  /** 在系统外部终端（Windows Terminal / PowerShell / Terminal.app）中打开指定目录 */
+  openExternalTerminal: "meowa:open-external-terminal",
+  /** 在已安装的外部代码编辑器（VS Code / Cursor / Antigravity）中打开项目目录或文件 */
+  openInExternalEditor: "meowa:open-in-external-editor",
   /** 在系统文件管理器中打开本地桌面与守护进程滚动日志目录 */
   openLogsFolder: "meowa:open-logs-folder",
   saveSecret: "meowa:save-secret",
