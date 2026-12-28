@@ -371,6 +371,8 @@ export interface ConversationDetail extends ConversationSummary {
     readonly text: string;
     readonly timestamp: number;
   }>;
+  /** 当前选用模型的上下文窗口上限（token），供前端展示上下文占用条 */
+  readonly contextWindow?: number;
 }
 
 /**
@@ -454,8 +456,24 @@ export type RuntimeSseEvent =
   | {
       readonly type: "workspace.changed";
       readonly projectId: string;
-      readonly reason: "agent-turn" | "undo" | "coordinator-write";
+      readonly reason: "agent-turn" | "undo" | "coordinator-write" | "external-watch";
       readonly paths: readonly string[];
+      readonly timestamp: number;
+    }
+  | {
+      readonly type: "terminal.output";
+      readonly projectId: string;
+      readonly sessionId: string;
+      readonly stream: "stdout" | "stderr" | "system";
+      readonly chunk: string;
+      readonly timestamp: number;
+    }
+  | {
+      readonly type: "terminal.status";
+      readonly projectId: string;
+      readonly sessionId: string;
+      readonly status: "running" | "exited";
+      readonly exitCode: number | null;
       readonly timestamp: number;
     }
   | {
