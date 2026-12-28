@@ -135,12 +135,68 @@ export function isProjectTrustedToRun(
   return project.origin === "created" || Boolean(project.trustedAt);
 }
 
-/** 对话思考推理强度枚举 */
-export const AGENT_REASONING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+/** 对话思考推理强度枚举（覆盖内置 Pi SDK、Claude Code --effort 与 Codex App Server 完整档位） */
+export const AGENT_REASONING_LEVELS = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+] as const;
 export type AgentReasoningLevel = (typeof AGENT_REASONING_LEVELS)[number];
 
-/** 对话提交模式：常规执行模式 vs 只读规划（Plan）模式 */
-export type PromptMode = "default" | "plan";
+/** 判断未知值是否为合法的思考强度档位 */
+export function isAgentReasoningLevel(value: unknown): value is AgentReasoningLevel {
+  return (
+    typeof value === "string" &&
+    (AGENT_REASONING_LEVELS as readonly string[]).includes(value)
+  );
+}
+
+/** 对话权限访问模式：请求审查（敏感操作前人工确认）vs 完全访问（免确认自动放行） */
+export const AGENT_ACCESS_MODES = ["review", "full-access"] as const;
+export type AgentAccessMode = (typeof AGENT_ACCESS_MODES)[number];
+
+/** 判断未知值是否为合法的权限访问模式 */
+export function isAgentAccessMode(value: unknown): value is AgentAccessMode {
+  return value === "review" || value === "full-access";
+}
+
+/**
+ * 对话提交模式：
+ * - review：请求审查模式（写文件、执行命令与变更类工具前请求用户批准）
+ * - full-access：完全访问模式（自动放行全部受信任工作区操作）
+ * - default / plan：保留以向下兼容既有历史会话记录与底层只读安全门禁测试
+ */
+export type PromptMode = AgentAccessMode | "default" | "plan";
+
+/** 将对话模式归一化为前端展示的两种权限访问模式（历史 default 视作完全访问） */
+export function normalizeAccessMode(mode?: PromptMode): AgentAccessMode {
+  return mode === "review" ? "review" : "full-access";
+}
+
+/** 权限审查请求类别 */
+export type AgentApprovalKind = "command" | "file_change" | "tool" | "permissions";
+
+/** 用户对权限审查请求的裁决结果 */
+export type AgentApprovalDecision = "allow" | "allow_turn" | "deny";
+
+/** 请求审查模式下挂起等待用户人工确认的操作描述 */
+export interface PendingAgentApproval {
+  readonly approvalId: string;
+  readonly projectId: string;
+  readonly conversationId: string;
+  readonly kind: AgentApprovalKind;
+  readonly title: string;
+  readonly detail: string;
+  readonly reason?: string;
+  readonly toolName?: string;
+  readonly createdAt: number;
+}
 
 /** 模型引用坐标（provider + modelId） */
 export interface AgentModelRef {
@@ -159,6 +215,10 @@ export interface AgentModelSummary {
   readonly supportsImages: boolean;
   readonly supportsReasoning: boolean;
   readonly reasoningLevels: readonly AgentReasoningLevel[];
+  /** 模型推荐的默认思考强度（来自 CLI 动态目录或服务商默认策略） */
+  readonly defaultReasoningLevel?: AgentReasoningLevel;
+  /** 各思考强度档位的可选说明文本（如 Codex model/list 返回的英文说明） */
+  readonly reasoningLevelDescriptions?: Readonly<Partial<Record<AgentReasoningLevel, string>>>;
   /** 若来自本地 BYOS CLI（如 claude-code-cli / codex-cli / antigravity-cli），标识其运行时 */
   readonly runtimeId?: string;
 }
@@ -235,6 +295,16 @@ export interface TurnCacheTelemetry {
   readonly cacheHitRate: number;
 }
 
+/** 用户随消息附带的图片附件（支持粘贴截图或拖放上传） */
+export interface UserPromptAttachment {
+  readonly id: string;
+  readonly kind: "image";
+  readonly name: string;
+  readonly mimeType: string;
+  /** 纯 Base64 内容（不含 data: 前缀） */
+  readonly base64Data: string;
+}
+
 /** 对话线程中的单条可渲染时间线项 */
 export type ThreadItem =
   | {
@@ -242,6 +312,13 @@ export type ThreadItem =
       readonly type: "userMessage";
       readonly text: string;
       readonly mode: PromptMode;
+      readonly attachments?: ReadonlyArray<{
+        readonly id: string;
+        readonly kind: "image";
+        readonly name: string;
+        readonly mimeType: string;
+        readonly previewDataUrl?: string;
+      }>;
       readonly timestamp: number;
     }
   | {
@@ -276,6 +353,8 @@ export interface ConversationSummary {
   readonly title: string;
   readonly model?: AgentModelRef;
   readonly reasoningLevel: AgentReasoningLevel;
+  /** 会话最近使用的权限访问模式（请求审查 / 完全访问） */
+  readonly accessMode?: AgentAccessMode;
   readonly status: "idle" | "running";
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -284,6 +363,14 @@ export interface ConversationSummary {
 /** 单个会话完整详情 */
 export interface ConversationDetail extends ConversationSummary {
   readonly items: readonly ThreadItem[];
+  /** 当前会话处于「请求审查」模式时挂起等待用户确认的操作列表 */
+  readonly pendingApprovals?: readonly PendingAgentApproval[];
+  /** 运行中排队等待顺序执行的后续用户指令 */
+  readonly queuedPrompts?: ReadonlyArray<{
+    readonly id: string;
+    readonly text: string;
+    readonly timestamp: number;
+  }>;
 }
 
 /**
@@ -340,6 +427,28 @@ export type RuntimeSseEvent =
       readonly itemId: string;
       readonly deltaKind: "text" | "thinking";
       readonly delta: string;
+      readonly timestamp: number;
+    }
+  | {
+      readonly type: "conversation.tool";
+      readonly projectId: string;
+      readonly conversationId: string;
+      readonly phase: "start" | "delta" | "end";
+      readonly toolCallId: string;
+      readonly toolName?: string;
+      readonly inputSummary?: string;
+      readonly outputDelta?: string;
+      readonly outputPreview?: string;
+      readonly isError?: boolean;
+      readonly timestamp: number;
+    }
+  | {
+      readonly type: "conversation.approval";
+      readonly projectId: string;
+      readonly conversationId: string;
+      readonly action: "requested" | "resolved";
+      readonly approval: PendingAgentApproval;
+      readonly decision?: AgentApprovalDecision;
       readonly timestamp: number;
     }
   | {

@@ -16,7 +16,20 @@ import type {
   ExternalMcpServerStatus,
 } from "../../shared/agent-runtimes.js";
 import { APP_SLUG, ENV_KEYS, MCP_BRIDGE_SERVER_NAME } from "../../shared/brand.js";
-import type { ProjectState, PromptMode } from "../../shared/contracts.js";
+import {
+  isProjectTrustedToRun,
+  type AgentApprovalDecision,
+  type ProjectState,
+  type PromptMode,
+} from "../../shared/contracts.js";
+import type {
+  AgentApprovalRequestInput,
+  TurnApprovalHandler,
+} from "../agent/approval-broker.js";
+import {
+  classifyApprovalKindByToolName,
+  formatApprovalDetailFromArgs,
+} from "../agent/approval-broker.js";
 import {
   InMemoryCredentialVault,
   saveAndVerifyVaultSecret,
@@ -47,6 +60,37 @@ export type ProjectToolProvider = (
   project: ProjectState,
 ) => Promise<readonly ProjectToolContribution[]> | readonly ProjectToolContribution[];
 
+/**
+ * 穿透渐进工具桥 `tool_call` 检查实际将被调用的非只读工具名：
+ * 杜绝外部 CLI 在 plan 或 review 模式下通过 `tool_call({ name: "godot_scene_txn" })` 绕过权限拦截与人工审批。
+ */
+export function findMutatingToolTargetForBridge(
+  toolName: string,
+  rawArgs: unknown,
+  readOnlyToolNames: ReadonlySet<string>,
+): string | null {
+  if (toolName !== "tool_call") {
+    return readOnlyToolNames.has(toolName) ? null : toolName;
+  }
+  if (!rawArgs || typeof rawArgs !== "object") return null;
+  const argRec = rawArgs as { name?: unknown; calls?: ReadonlyArray<{ name?: unknown }> };
+  const targets: string[] = [];
+  if (typeof argRec.name === "string" && argRec.name) targets.push(argRec.name);
+  if (Array.isArray(argRec.calls)) {
+    for (const item of argRec.calls) {
+      if (item && typeof item.name === "string" && item.name) {
+        targets.push(item.name);
+      }
+    }
+  }
+  for (const target of targets) {
+    if (target !== "tool_call" && !readOnlyToolNames.has(target)) {
+      return target;
+    }
+  }
+  return null;
+}
+
 interface ActiveMcpBridgeLease {
   readonly sessionId: string;
   readonly token: string;
@@ -60,6 +104,10 @@ interface ActiveMcpBridgeLease {
     isError: boolean,
     preview?: string,
   ) => void;
+  /** 请求审查模式下，非只读 MCP 工具执行前回调用户审批 */
+  readonly onRequestApproval?: TurnApprovalHandler;
+  /** 已被 CLI 宿主控制协议（如 Claude can_use_tool / ACP request_permission）刚放行的 MCP 工具计数，避免同一调用弹两次审批 */
+  readonly preApprovedToolCounts: Map<string, number>;
 }
 
 interface StoredSanitizedMcpServer {
@@ -636,13 +684,16 @@ export class MeowaMcpHub {
       isError: boolean,
       preview?: string,
     ) => void;
+    readonly onRequestApproval?: TurnApprovalHandler;
   }): {
     readonly sessionId: string;
     readonly token: string;
+    readonly markPreApprovedTool: (toolName: string) => void;
     readonly close: () => void;
   } {
     const sessionId = randomUUID();
     const token = randomBytes(24).toString("hex");
+    const preApprovedToolCounts = new Map<string, number>();
     const lease: ActiveMcpBridgeLease = {
       sessionId,
       token,
@@ -651,15 +702,23 @@ export class MeowaMcpHub {
       signal: params.signal,
       onToolStart: params.onToolStart,
       onToolEnd: params.onToolEnd,
+      onRequestApproval: params.onRequestApproval,
+      preApprovedToolCounts,
     };
     this.#leases.set(sessionId, lease);
+
+    const markPreApprovedTool = (rawName: string) => {
+      const normalized = normalizeMcpPreApprovedName(rawName);
+      if (!normalized) return;
+      preApprovedToolCounts.set(normalized, (preApprovedToolCounts.get(normalized) ?? 0) + 1);
+    };
 
     const close = () => {
       this.#leases.delete(sessionId);
     };
     params.signal?.addEventListener("abort", close, { once: true });
 
-    return { sessionId, token, close };
+    return { sessionId, token, markPreApprovedTool, close };
   }
 
   /**
@@ -725,7 +784,7 @@ export class MeowaMcpHub {
     }
 
     if (rpc.method === "tools/list") {
-      const trusted = Boolean(lease.project.trustedAt);
+      const trusted = isProjectTrustedToRun(lease.project);
       const { tools } = await this.collectSessionStableTools({
         project: lease.project,
         trusted,
@@ -741,7 +800,6 @@ export class MeowaMcpHub {
               name: tool.name,
               description: tool.description,
               inputSchema: normalizeSchemaObject(tool.parameters),
-              _meta: { "anthropic/alwaysLoad": true },
             })),
           },
         },
@@ -756,7 +814,7 @@ export class MeowaMcpHub {
           ? callParams.arguments
           : {};
 
-      const trusted = Boolean(lease.project.trustedAt);
+      const trusted = isProjectTrustedToRun(lease.project);
       const { tools, readOnlyToolNames } = await this.collectSessionStableTools({
         project: lease.project,
         trusted,
@@ -777,7 +835,13 @@ export class MeowaMcpHub {
         };
       }
 
-      if (lease.mode === "plan" && !readOnlyToolNames.has(toolName)) {
+      const mutatingTarget = findMutatingToolTargetForBridge(
+        toolName,
+        rawArgs,
+        readOnlyToolNames,
+      );
+
+      if (lease.mode === "plan" && mutatingTarget) {
         return {
           statusCode: 200,
           payload: {
@@ -788,12 +852,55 @@ export class MeowaMcpHub {
               content: [
                 {
                   type: "text",
-                  text: `PLAN_MODE_READ_ONLY: Tool "${toolName}" is blocked while conversation is in Plan mode.`,
+                  text: `PLAN_MODE_READ_ONLY: Tool "${mutatingTarget}" is blocked while conversation is in Plan mode.`,
                 },
               ],
             },
           },
         };
+      }
+
+      if (lease.mode === "review" && mutatingTarget && lease.onRequestApproval) {
+        // 若 Claude Code / ACP 刚在宿主控制协议层完成了同一 MCP 工具的人工审批，消费一次预放行计数防止双重弹窗
+        const preKey = normalizeMcpPreApprovedName(toolName);
+        const preTargetKey = normalizeMcpPreApprovedName(mutatingTarget);
+        const matchedKey =
+          (lease.preApprovedToolCounts.get(preKey) ?? 0) > 0
+            ? preKey
+            : (lease.preApprovedToolCounts.get(preTargetKey) ?? 0) > 0
+              ? preTargetKey
+              : null;
+        if (matchedKey) {
+          const left = (lease.preApprovedToolCounts.get(matchedKey) ?? 1) - 1;
+          if (left <= 0) lease.preApprovedToolCounts.delete(matchedKey);
+          else lease.preApprovedToolCounts.set(matchedKey, left);
+        } else {
+          const reqInput: AgentApprovalRequestInput = {
+            kind: classifyApprovalKindByToolName(mutatingTarget),
+            title: mutatingTarget,
+            detail: formatApprovalDetailFromArgs(mutatingTarget, rawArgs),
+            toolName: mutatingTarget,
+          };
+          const decision: AgentApprovalDecision = await lease.onRequestApproval(reqInput);
+          if (decision === "deny") {
+            return {
+              statusCode: 200,
+              payload: {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `USER_REVIEW_DENIED: User declined tool "${mutatingTarget}" in Request Review mode.`,
+                    },
+                  ],
+                },
+              },
+            };
+          }
+        }
       }
 
       if (!Check(target.parameters, rawArgs)) {
@@ -1000,11 +1107,6 @@ async function callExternalMcpRpc(
       }
     });
 
-    child.once("error", (err) => {
-      clearTimeout(timeout);
-      reject(err);
-    });
-
     child.stdin.write(
       `${JSON.stringify({
         jsonrpc: "2.0",
@@ -1018,4 +1120,17 @@ async function callExternalMcpRpc(
       })}\n`,
     );
   });
+}
+
+/** 归一化 MCP 工具名（剥离 Claude `mcp__meowa__` 或 `meowa:`/`meowa_` 前缀）供防双重审批匹配 */
+function normalizeMcpPreApprovedName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const claudePrefix = `mcp__${MCP_BRIDGE_SERVER_NAME}__`;
+  if (trimmed.startsWith(claudePrefix)) return trimmed.slice(claudePrefix.length);
+  const colonPrefix = `${MCP_BRIDGE_SERVER_NAME}:`;
+  if (trimmed.startsWith(colonPrefix)) return trimmed.slice(colonPrefix.length);
+  const underscorePrefix = `${MCP_BRIDGE_SERVER_NAME}_`;
+  if (trimmed.startsWith(underscorePrefix)) return trimmed.slice(underscorePrefix.length);
+  return trimmed;
 }

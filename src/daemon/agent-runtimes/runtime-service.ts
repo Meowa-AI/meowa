@@ -142,11 +142,20 @@ export class AgentRuntimeManager {
     };
   }
 
-  /** 解析已启用且可用的本地 CLI 可执行描述（供 ConversationService 启动对话回合时调用） */
+  /** 解析已启用且可用的本地 CLI 可执行描述（复用探测缓存，消除每轮对话重复全盘扫描与 --version 进程开销） */
   async requireReadyExecutable(id: AgentRuntimeId): Promise<DiscoveredExecutable> {
     const status = await this.getStatus(id);
     if (!status.enabled) {
       throw new Error(`本地编程 Agent (${RUNTIME_METADATA[id].name}) 尚未在设置中启用`);
+    }
+    if (status.authStatus === "signed-out") {
+      throw new Error(
+        `${RUNTIME_METADATA[id].name} 当前处于未登录状态，请先运行 \`${RUNTIME_METADATA[id].loginHintCommand}\` 登录账号。`,
+      );
+    }
+    const cachedExecutable = this.#probeCache.get(id)?.executable;
+    if (cachedExecutable) {
+      return cachedExecutable;
     }
     const saved = this.#prefs.settings[id];
     const discovered = await discoverRuntimeExecutable(id, saved?.manualPathOverride);
@@ -154,11 +163,6 @@ export class AgentRuntimeManager {
       throw new Error(
         discovered.diagnosticMessage ||
           `本机未检测到可用的 ${RUNTIME_METADATA[id].name} 可执行文件，请检查安装或指定路径`,
-      );
-    }
-    if (status.authStatus === "signed-out") {
-      throw new Error(
-        `${RUNTIME_METADATA[id].name} 当前处于未登录状态，请先运行 \`${RUNTIME_METADATA[id].loginHintCommand}\` 登录账号。`,
       );
     }
     return discovered.executable;
@@ -194,21 +198,30 @@ export class AgentRuntimeManager {
   }
 
   /** 向对话模型选择器输出当前所有已启用且本机已安装就绪的 BYOS CLI 模型列表 */
-  async listEnabledModels(): Promise<readonly AgentModelSummary[]> {
-    const statuses = await this.listStatuses(false);
+  async listEnabledModels(forceRescan = false): Promise<readonly AgentModelSummary[]> {
+    const statuses = await this.listStatuses(forceRescan);
     const items: AgentModelSummary[] = [];
 
     for (const status of statuses) {
       if (!status.enabled || !status.detected || status.authStatus === "signed-out") continue;
       for (const m of status.models) {
+        const levels =
+          m.reasoningLevels && m.reasoningLevels.length > 0
+            ? m.reasoningLevels
+            : (["low", "medium", "high"] as const);
+        const supportsReasoning = levels.some((level) => level !== "off");
         items.push({
           provider: status.id,
           providerName: status.name,
           id: m.id,
           name: m.name,
           supportsImages: true,
-          supportsReasoning: true,
-          reasoningLevels: ["low", "medium", "high"],
+          supportsReasoning,
+          reasoningLevels: levels,
+          ...(m.defaultReasoningLevel ? { defaultReasoningLevel: m.defaultReasoningLevel } : {}),
+          ...(m.reasoningLevelDescriptions
+            ? { reasoningLevelDescriptions: m.reasoningLevelDescriptions }
+            : {}),
           runtimeId: status.id,
         });
       }

@@ -19,24 +19,40 @@ import {
 import { isAgentRuntimeId, type AgentRuntimeId } from "../../shared/agent-runtimes.js";
 import { ENV_KEYS } from "../../shared/brand.js";
 import {
+  isAgentAccessMode,
   isProjectTrustedToRun,
+  type AgentAccessMode,
+  type AgentApprovalDecision,
   type AgentModelRef,
   type AgentReasoningLevel,
   type ConversationDetail,
   type ConversationSummary,
+  type PendingAgentApproval,
   type ProjectState,
   type PromptMode,
   type ThreadItem,
   type TurnCacheTelemetry,
+  type UserPromptAttachment,
 } from "../../shared/contracts.js";
 import type { RuntimeEventBus } from "../../shared/events.js";
-import { formatToolPreviewWithMedia, runNativeCliTurn } from "../agent-runtimes/drivers.js";
+import {
+  AgentApprovalBroker,
+  classifyApprovalKindByToolName,
+  formatApprovalDetailFromArgs,
+  type TurnApprovalHandler,
+} from "./approval-broker.js";
+import type { DiscoveredExecutable } from "../agent-runtimes/discovery.js";
+import {
+  disposeAllWarmCodexSessions,
+  disposeWarmCodexSession,
+  formatToolPreviewWithMedia,
+  runNativeCliTurn,
+  steerActiveCodexTurn,
+} from "../agent-runtimes/drivers.js";
+import { logDaemonError, logDaemonInfo, logDaemonWarn } from "../infra/daemon-log.js";
 import { writeStoredAsync } from "../infra/stored.js";
 import type { AgentRuntimeManager } from "../agent-runtimes/runtime-service.js";
-import type {
-  ActiveCandidateTurnHandle,
-  GameTurnOrchestrator,
-} from "../harness/game-turn-orchestrator.js";
+import type { GameTurnOrchestrator } from "../harness/game-turn-orchestrator.js";
 import type { GodotPreviewManager } from "../godot/godot-service.js";
 import {
   analyzePngBlankFrame,
@@ -69,6 +85,8 @@ interface StoredConversationRecord {
   title: string;
   model?: AgentModelRef;
   reasoningLevel: AgentReasoningLevel;
+  /** 最近选择的权限访问模式（请求审查 / 完全访问） */
+  accessMode?: AgentAccessMode;
   /** 按 CLI 运行时记录的外部原生会话续接 ID（用于 Claude --resume / Codex resume / ACP session/load） */
   cliResumeIds?: Partial<Record<AgentRuntimeId, string>>;
   /** 上一轮实际执行的运行时标识（用于检测 Pi <-> CLI 切换并注入零 LLM 成本 <conversation-handoff>） */
@@ -94,6 +112,7 @@ interface WarmPiSessionEntry {
   readonly readOnlyToolNames: ReadonlySet<string>;
   currentMode: PromptMode;
   currentCandidateRunId?: string;
+  currentApprovalHandler?: TurnApprovalHandler;
   loopBreaker: RepeatToolLoopBreaker;
   idleTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -107,13 +126,26 @@ export interface StaticPromptSurfaceSnapshot {
   readonly readOnlyToolNames: readonly string[];
 }
 
+interface QueuedPromptEntry {
+  readonly id: string;
+  readonly projectId: string;
+  readonly prompt: string;
+  readonly attachments?: readonly UserPromptAttachment[];
+  readonly mode?: PromptMode;
+  readonly modelOverride?: AgentModelRef;
+  readonly reasoningLevel?: AgentReasoningLevel;
+  readonly timestamp: number;
+}
+
 export class ConversationService {
   readonly #piAgentDir: string;
   readonly #repositoryRoot: string | undefined;
   readonly #activeAbortControllers = new Map<string, AbortController>();
+  readonly #queuedPromptsByConversation = new Map<string, QueuedPromptEntry[]>();
   readonly #conversationsByProject = new Map<string, Map<string, StoredConversationRecord>>();
   readonly #warmPiSessions = new Map<string, WarmPiSessionEntry>();
   readonly #spillManager = new ToolOutputSpillManager();
+  readonly #approvals: AgentApprovalBroker;
   #imageOffloader: HysteresisImageOffloader | null = null;
   #daemonLoopbackOrigin = "http://127.0.0.1:43210";
   #turnOrchestrator: GameTurnOrchestrator | null = null;
@@ -137,6 +169,22 @@ export class ConversationService {
   ) {
     this.#piAgentDir = piAgentDir;
     this.#repositoryRoot = repositoryRoot;
+    this.#approvals = new AgentApprovalBroker(eventBus);
+  }
+
+  /** 响应「请求审查」模式下挂起的审批卡片 */
+  resolveApproval(params: {
+    readonly projectId: string;
+    readonly conversationId: string;
+    readonly approvalId: string;
+    readonly decision: AgentApprovalDecision;
+  }): PendingAgentApproval {
+    return this.#approvals.resolveApproval(params);
+  }
+
+  /** 查询指定会话当前挂起的权限审查请求 */
+  listPendingApprovals(conversationId: string): readonly PendingAgentApproval[] {
+    return this.#approvals.listPending(conversationId);
   }
 
   get spillManager(): ToolOutputSpillManager {
@@ -189,8 +237,9 @@ export class ConversationService {
     return this.#warmPiSessions.has(conversationId);
   }
 
-  /** 立即销毁指定会话的内置 Pi 热驻留实例（用于 Undo、模型切换、信任变更或关闭服务） */
+  /** 立即销毁指定会话的内置 Pi 与常驻 Codex 热驻留实例（用于 Undo、模型切换、信任变更或关闭服务） */
   disposeWarmPiSession(conversationId: string): void {
+    void disposeWarmCodexSession(conversationId).catch(() => undefined);
     const entry = this.#warmPiSessions.get(conversationId);
     if (!entry) return;
     this.#warmPiSessions.delete(conversationId);
@@ -205,8 +254,9 @@ export class ConversationService {
     }
   }
 
-  /** 释放全部热驻留会话实例 */
+  /** 释放全部热驻留会话实例（含内置 Pi 与常驻 Codex App Server） */
   disposeAllWarmSessions(): void {
+    void disposeAllWarmCodexSessions().catch(() => undefined);
     for (const convId of [...this.#warmPiSessions.keys()]) {
       this.disposeWarmPiSession(convId);
     }
@@ -390,19 +440,35 @@ export class ConversationService {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  /** 获取单个会话的完整消息与快照时间线 */
+  /** 获取单个会话的完整消息、挂起审批与快照时间线 */
   async getConversation(projectId: string, conversationId: string): Promise<ConversationDetail> {
     const rec = await this.#requireRecord(projectId, conversationId);
+    const queued = this.#queuedPromptsByConversation.get(rec.id) ?? [];
     return {
       ...this.#toSummary(rec),
       items: rec.items,
+      pendingApprovals: this.#approvals.listPending(rec.id),
+      ...(queued.length > 0
+        ? {
+            queuedPrompts: queued.map((q) => ({
+              id: q.id,
+              text: q.prompt,
+              timestamp: q.timestamp,
+            })),
+          }
+        : {}),
     };
   }
 
   /** 在项目下创建新对话会话 */
   async createConversation(
     projectId: string,
-    input?: { readonly title?: string; readonly model?: AgentModelRef },
+    input?: {
+      readonly title?: string;
+      readonly model?: AgentModelRef;
+      readonly reasoningLevel?: AgentReasoningLevel;
+      readonly accessMode?: AgentAccessMode;
+    },
   ): Promise<ConversationDetail> {
     this.projects.require(projectId);
     const projectMap = await this.#ensureProjectLoaded(projectId);
@@ -415,7 +481,8 @@ export class ConversationService {
       projectId,
       title: input?.title?.trim() || "New Conversation",
       ...(defaultModel ? { model: defaultModel } : {}),
-      reasoningLevel: "medium",
+      reasoningLevel: input?.reasoningLevel ?? "medium",
+      accessMode: input?.accessMode ?? "review",
       branchEpoch: 1,
       createdAt: now,
       updatedAt: now,
@@ -427,11 +494,15 @@ export class ConversationService {
     return this.getConversation(projectId, id);
   }
 
-  /** 更新会话绑定的模型或推理思考强度（若当前回合正在运行，禁止中途切换模型以免破坏上下文一致性） */
+  /** 更新会话绑定的模型、思考强度或访问权限模式（若当前回合正在运行，禁止中途切换模型以免破坏上下文一致性） */
   async updateConversationSettings(
     projectId: string,
     conversationId: string,
-    patch: { readonly model?: AgentModelRef; readonly reasoningLevel?: AgentReasoningLevel },
+    patch: {
+      readonly model?: AgentModelRef;
+      readonly reasoningLevel?: AgentReasoningLevel;
+      readonly accessMode?: AgentAccessMode;
+    },
   ): Promise<ConversationDetail> {
     if (this.#isRunning(conversationId)) {
       throw new Error("当前会话正在运行中，禁止中途切换模型或会话配置");
@@ -449,13 +520,17 @@ export class ConversationService {
     if (patch.reasoningLevel) {
       rec.reasoningLevel = patch.reasoningLevel;
     }
+    if (patch.accessMode && isAgentAccessMode(patch.accessMode)) {
+      rec.accessMode = patch.accessMode;
+    }
     rec.updatedAt = new Date().toISOString();
     await this.#persistRecord(projectId, rec);
     return this.getConversation(projectId, conversationId);
   }
 
-  /** 中止正在运行中的会话回合 */
+  /** 中止正在运行中的会话回合（同时清空待发队列） */
   cancelTurn(conversationId: string): boolean {
+    this.#queuedPromptsByConversation.delete(conversationId);
     const controller = this.#activeAbortControllers.get(conversationId);
     if (!controller) return false;
     controller.abort();
@@ -463,21 +538,69 @@ export class ConversationService {
   }
 
   /**
-   * 提交用户提示词并执行流式 Agent 回合（自动路由至内置 Pi BYOK 或四大本地 BYOS CLI 驱动）
+   * 提交用户提示词并执行流式 Agent 回合（自动路由至内置 Pi BYOK 或四大本地 BYOS CLI 驱动）：
+   * - 若当前会话正在运行中：优先尝试通过 Codex `turn/steer` 中途纠偏，否则自动入队等待当前回合结束后无缝续跑；
+   * - 支持图片附件（粘贴截图/拖放）随本轮消息透传给模型。
    */
   async submitPrompt(input: {
     readonly projectId: string;
     readonly conversationId: string;
     readonly prompt: string;
+    readonly attachments?: readonly UserPromptAttachment[];
     readonly mode?: PromptMode;
     readonly modelOverride?: AgentModelRef;
+    readonly reasoningLevel?: AgentReasoningLevel;
   }): Promise<ConversationDetail> {
     const trimmedPrompt = input.prompt.trim();
-    if (!trimmedPrompt) {
+    const attachments = (input.attachments ?? []).filter(
+      (att) =>
+        att &&
+        att.kind === "image" &&
+        typeof att.base64Data === "string" &&
+        att.base64Data.length > 0 &&
+        att.base64Data.length <= 16 * 1024 * 1024,
+    );
+    if (!trimmedPrompt && attachments.length === 0) {
       throw new Error("提示词内容不能为空");
     }
+    const effectiveUserText = trimmedPrompt || "[图片附件]";
+
+    // 运行中发送消息：支持 Codex 原生 turn/steer 中途纠偏或自动排队续跑，不再直接报错中断体验
     if (this.#activeAbortControllers.has(input.conversationId)) {
-      throw new Error("当前会话已有正在运行的任务，禁止并发提交或中途切换模式");
+      const rec = await this.#requireRecord(input.projectId, input.conversationId);
+      if (attachments.length === 0 && trimmedPrompt) {
+        const steered = await steerActiveCodexTurn(input.conversationId, trimmedPrompt);
+        if (steered) {
+          rec.items.push({
+            id: randomUUID(),
+            type: "userMessage",
+            text: trimmedPrompt,
+            mode: input.mode ?? rec.accessMode ?? "review",
+            timestamp: Date.now(),
+          });
+          rec.updatedAt = new Date().toISOString();
+          await this.#persistRecord(input.projectId, rec).catch(() => undefined);
+          this.#publishStatus(input.projectId, rec.id, "running");
+          return this.getConversation(input.projectId, rec.id);
+        }
+      }
+      const list = this.#queuedPromptsByConversation.get(input.conversationId) ?? [];
+      if (list.length >= 8) {
+        throw new Error("当前排队指令已达上限（最多 8 条），请等待当前任务完成或点击停止");
+      }
+      list.push({
+        id: randomUUID(),
+        projectId: input.projectId,
+        prompt: effectiveUserText,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(input.mode ? { mode: input.mode } : {}),
+        ...(input.modelOverride ? { modelOverride: input.modelOverride } : {}),
+        ...(input.reasoningLevel ? { reasoningLevel: input.reasoningLevel } : {}),
+        timestamp: Date.now(),
+      });
+      this.#queuedPromptsByConversation.set(input.conversationId, list);
+      this.#publishStatus(input.projectId, rec.id, "running");
+      return this.getConversation(input.projectId, rec.id);
     }
 
     // 首次异步 I/O 前同步登记活跃占位锁，消除并发请求穿透竞态
@@ -487,7 +610,8 @@ export class ConversationService {
     try {
       const project = this.projects.require(input.projectId);
       const rec = await this.#requireRecord(input.projectId, input.conversationId);
-      const mode: PromptMode = input.mode ?? "default";
+      // 未显式传 mode 时严格沿用会话持久化的 accessMode（默认 review），严禁静默提权为 full-access
+      const mode: PromptMode = input.mode ?? rec.accessMode ?? "review";
       const trusted = isProjectTrustedToRun(project);
 
       // 安全守卫：未信任工程严禁执行非 Plan 写操作，严禁自动解锁信任门禁
@@ -510,13 +634,17 @@ export class ConversationService {
         throw new Error("尚未启用可用的模型或本地编程 Agent，请先在设置中完成连接");
       }
 
+      let resolvedCliExecutable: DiscoveredExecutable | undefined;
       if (isAgentRuntimeId(selectedModelRef.provider)) {
         if (!trusted) {
           throw new Error(
             "安全保护：未确认信任的外部工程禁止启动本地 CLI Agent（防自动执行工程内 .claude / .codex 钩子配置）；请先确认信任该工程，或使用内置模型在只读 Plan 模式下审阅。",
           );
         }
-        await this.runtimes.requireReadyExecutable(selectedModelRef.provider);
+        // 单次解析并复用可执行文件句柄，消除每轮重复两次 PATH/注册表探测
+        resolvedCliExecutable = await this.runtimes.requireReadyExecutable(
+          selectedModelRef.provider,
+        );
       } else {
         const modelRuntime = await this.models.getRuntime();
         if (!modelRuntime.getModel(selectedModelRef.provider, selectedModelRef.id)) {
@@ -524,25 +652,45 @@ export class ConversationService {
         }
       }
 
-      // 在压入本轮占位消息前提取历史条目，用于需要跨运行时切换时生成确定性 <conversation-handoff>
+      // 在压入本轮占位消息前提取历史条目，用于需要跨运行时切换或外部 CLI 线程过期时生成确定性 <conversation-handoff>
       const priorItemsSnapshot = [...rec.items];
       const previousProvider = rec.lastExecutedProvider;
       const previousMode = rec.lastMode;
       const restoreNoticeSeq = rec.pendingRestoreNoticeCommitSeq;
       rec.pendingRestoreNoticeCommitSeq = undefined;
       rec.lastMode = mode;
+      if (isAgentAccessMode(mode)) {
+        rec.accessMode = mode;
+      }
       rec.model = selectedModelRef;
+      if (input.reasoningLevel) {
+        rec.reasoningLevel = input.reasoningLevel;
+      }
 
       if (rec.items.length === 0 && rec.title === "New Conversation") {
-        rec.title = trimmedPrompt.slice(0, 36);
+        rec.title = effectiveUserText.slice(0, 36);
       }
 
       const nowTs = Date.now();
       const userItem: ThreadItem = {
         id: randomUUID(),
         type: "userMessage",
-        text: trimmedPrompt,
+        text: effectiveUserText,
         mode,
+        ...(attachments.length > 0
+          ? {
+              attachments: attachments.map((att) => ({
+                id: att.id,
+                kind: att.kind,
+                name: att.name,
+                mimeType: att.mimeType,
+                // 仅在数据适中时内联缩略预览，避免会话 JSON 体积爆炸
+                ...(att.base64Data.length <= 2 * 1024 * 1024
+                  ? { previewDataUrl: `data:${att.mimeType};base64,${att.base64Data}` }
+                  : {}),
+              })),
+            }
+          : {}),
         timestamp: nowTs,
       };
       const assistantItemId = randomUUID();
@@ -584,76 +732,83 @@ export class ConversationService {
       // 若用户在输入框中通过跨项目「资产库」插入了 @cloud-asset:<cloudProjectId>/<elementId> 引用，
       // 在发给模型的本轮用户提示词后附加精确检索/物化坐标（不改动静态系统提示词，100% 保持 KV Cache 恒定）
       const cloudAssetMentions = [
-        ...trimmedPrompt.matchAll(/@cloud-asset:([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)/gu),
+        ...effectiveUserText.matchAll(/@cloud-asset:([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)/gu),
       ];
       const promptWithCloudAssetHints =
         cloudAssetMentions.length > 0
-          ? `${trimmedPrompt}\n\n<referenced-cloud-assets>\n${cloudAssetMentions
+          ? `${effectiveUserText}\n\n<referenced-cloud-assets>\n${cloudAssetMentions
               .map(
                 (m) =>
                   `- cloudProjectId="${m[1]}", elementId="${m[2]}" (call meowa_import_cloud_assets_to_game to materialize directly into workspace assets/)`,
               )
               .join("\n")}\n</referenced-cloud-assets>`
-          : trimmedPrompt;
+          : effectiveUserText;
 
-      void this.#executeUnifiedTurn({
-        project,
-        rec,
-        assistantItemId,
-        rawPrompt: promptWithCloudAssetHints,
-        priorItemsSnapshot,
-        previousProvider,
-        previousMode,
-        restoreNoticeSeq,
-        mode,
-        selectedModelRef,
-        abortController,
-        didDegenerate: () => degeneratedByLoop,
-        onTextDelta: (delta) => {
-          if (degeneratedByLoop) return;
-          if (textStreamWatch.feed(delta)) {
-            triggerRunawaySanitization();
-            return;
-          }
-          assistantText += delta;
-          this.#patchAssistantItem(rec, assistantItemId, {
-            text: assistantText,
-            ...(assistantThinking ? { thinking: assistantThinking } : {}),
-          });
-          this.eventBus.publish({
-            type: "conversation.delta",
-            projectId: project.id,
-            conversationId: rec.id,
-            itemId: assistantItemId,
-            deltaKind: "text",
-            delta,
-            timestamp: Date.now(),
-          });
-        },
-        onThinkingDelta: (delta) => {
-          if (degeneratedByLoop) return;
-          if (thinkingStreamWatch.feed(delta)) {
-            triggerRunawaySanitization();
-            return;
-          }
-          assistantThinking += delta;
-          this.#patchAssistantItem(rec, assistantItemId, {
-            text: assistantText,
-            thinking: assistantThinking,
-          });
-          this.eventBus.publish({
-            type: "conversation.delta",
-            projectId: project.id,
-            conversationId: rec.id,
-            itemId: assistantItemId,
-            deltaKind: "thinking",
-            delta,
-            timestamp: Date.now(),
-          });
-        },
+      const snapshotBeforeStart = await this.getConversation(project.id, rec.id);
+
+      // 延迟到微任务队列启动回合执行，确保 HTTP 响应先拿到新 assistantItemId，彻底消除首包 SSE 竞态丢字
+      queueMicrotask(() => {
+        void this.#executeUnifiedTurn({
+          project,
+          rec,
+          assistantItemId,
+          rawPrompt: promptWithCloudAssetHints,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          ...(resolvedCliExecutable ? { cliExecutable: resolvedCliExecutable } : {}),
+          priorItemsSnapshot,
+          previousProvider,
+          previousMode,
+          restoreNoticeSeq,
+          mode,
+          selectedModelRef,
+          abortController,
+          didDegenerate: () => degeneratedByLoop,
+          onTextDelta: (delta) => {
+            if (degeneratedByLoop) return;
+            if (textStreamWatch.feed(delta)) {
+              triggerRunawaySanitization();
+              return;
+            }
+            assistantText += delta;
+            this.#patchAssistantItem(rec, assistantItemId, {
+              text: assistantText,
+              ...(assistantThinking ? { thinking: assistantThinking } : {}),
+            });
+            this.eventBus.publish({
+              type: "conversation.delta",
+              projectId: project.id,
+              conversationId: rec.id,
+              itemId: assistantItemId,
+              deltaKind: "text",
+              delta,
+              timestamp: Date.now(),
+            });
+          },
+          onThinkingDelta: (delta) => {
+            if (degeneratedByLoop) return;
+            if (thinkingStreamWatch.feed(delta)) {
+              triggerRunawaySanitization();
+              return;
+            }
+            assistantThinking += delta;
+            this.#patchAssistantItem(rec, assistantItemId, {
+              text: assistantText,
+              thinking: assistantThinking,
+            });
+            this.eventBus.publish({
+              type: "conversation.delta",
+              projectId: project.id,
+              conversationId: rec.id,
+              itemId: assistantItemId,
+              deltaKind: "thinking",
+              delta,
+              timestamp: Date.now(),
+            });
+          },
+        });
       });
 
-      return this.getConversation(project.id, rec.id);
+      return snapshotBeforeStart;
     } catch (err) {
       this.#activeAbortControllers.delete(input.conversationId);
       throw err;
@@ -742,6 +897,8 @@ export class ConversationService {
     readonly rec: StoredConversationRecord;
     readonly assistantItemId: string;
     readonly rawPrompt: string;
+    readonly attachments?: readonly UserPromptAttachment[];
+    readonly cliExecutable?: DiscoveredExecutable;
     readonly priorItemsSnapshot: readonly ThreadItem[];
     readonly previousProvider?: string;
     readonly previousMode?: PromptMode;
@@ -754,27 +911,33 @@ export class ConversationService {
     readonly onThinkingDelta: (delta: string) => void;
   }): Promise<void> {
     const { project, rec, assistantItemId, mode, selectedModelRef, abortController } = params;
+    logDaemonInfo(
+      "turn",
+      `start project=${project.id} conv=${rec.id} model=${selectedModelRef.provider}/${selectedModelRef.id} mode=${mode}`,
+    );
 
     const trusted = isProjectTrustedToRun(project);
     const shouldCaptureCheckpoint = trusted && mode !== "plan";
     let beforeCommitId: string | undefined;
-    let candidateTurn: ActiveCandidateTurnHandle | undefined;
-    let committedProjectSeq: number | undefined;
+    let agentStarted = false;
     let turnUsage: TurnCacheTelemetry | undefined;
 
     const finalizeCheckpointIfChanged = async () => {
-      if (!beforeCommitId) return undefined;
+      if (!beforeCommitId || !agentStarted) return undefined;
       try {
-        const afterCommitId = await this.checkpoints.createSnapshot(
+        // 回合后快照同样受预算上限保护，防止单轮生成大体积构建产物导致收尾阻塞，并后台回收历史快照
+        const afterCommitId = await this.checkpoints.createTurnSnapshotIfWithinBudget(
           project.storagePath,
           project.workspacePath,
         );
+        if (!afterCommitId) return undefined;
         const changedFiles = await this.checkpoints.diffSnapshots(
           project.storagePath,
           beforeCommitId,
           afterCommitId,
         );
-        if (changedFiles.length === 0 && committedProjectSeq === undefined) return undefined;
+        void this.checkpoints.pruneOldSnapshots(project.storagePath, 20).catch(() => undefined);
+        if (changedFiles.length === 0) return undefined;
         this.eventBus.publish({
           type: "workspace.changed",
           projectId: project.id,
@@ -787,7 +950,6 @@ export class ConversationService {
           afterCommitId,
           undone: false,
           files: changedFiles,
-          ...(committedProjectSeq !== undefined ? { projectCommitSeq: committedProjectSeq } : {}),
         };
       } catch {
         return undefined;
@@ -795,37 +957,28 @@ export class ConversationService {
     };
 
     try {
-      // 在任意外网模型/CLI 回合启动前按需刷新自动系统代理，确保子进程与全局 fetch 拿到最新系统代理配置
+      // 在任意外网模型/CLI 回合启动前按需刷新自动系统代理（支持 AbortSignal 立即中断）
       if (this.#beforeNetworkTurn) {
-        await this.#beforeNetworkTurn().catch(() => undefined);
-      }
-      if (shouldCaptureCheckpoint) {
-        beforeCommitId = await this.checkpoints.createSnapshot(
-          project.storagePath,
-          project.workspacePath,
+        await raceWithAbort(
+          this.#beforeNetworkTurn().catch(() => undefined),
+          abortController.signal,
         );
       }
+      abortController.signal.throwIfAborted();
 
-      // 已信任工程统一使用稳定会话槽位 conv_<conversationId>，确保内置 Pi 热会话跨轮次（含 Plan <-> Default 切换）cwd 100% 恒定！
-      const useCandidateSlot = this.#turnOrchestrator !== null && trusted;
-      if (useCandidateSlot && this.#turnOrchestrator) {
-        candidateTurn = await this.#turnOrchestrator.beginCandidateTurn({
-          project,
-          conversationId: rec.id,
-          stableSlotId: `conv_${rec.id}`,
-          mode,
-          driverKind: isAgentRuntimeId(selectedModelRef.provider)
-            ? selectedModelRef.provider
-            : "pi-builtin",
-        });
-        if (mode === "plan") {
-          await this.#turnOrchestrator.setTurnCandidateReadOnly(candidateTurn.runId, true);
-        }
+      // 交互式对话采用预算感知轻量快照：中小型工程保留一键撤回卡片，大型外部仓库毫秒级跳过全盘拷贝直达 Agent
+      if (shouldCaptureCheckpoint) {
+        beforeCommitId =
+          (await this.checkpoints.createTurnSnapshotIfWithinBudget(
+            project.storagePath,
+            project.workspacePath,
+            { signal: abortController.signal },
+          )) ?? undefined;
+        abortController.signal.throwIfAborted();
       }
 
-      const executionProject: ProjectState = candidateTurn
-        ? { ...project, workspacePath: candidateTurn.candidate.candidateRoot }
-        : project;
+      // 对齐 Codex / Claude Code / Antigravity 交互式体验：直接在真实项目工作区运行，零工程外全量目录拷贝开销
+      const executionProject: ProjectState = project;
 
       const currentProviderId = isAgentRuntimeId(selectedModelRef.provider)
         ? selectedModelRef.provider
@@ -836,6 +989,7 @@ export class ConversationService {
         ? buildDeterministicConversationHandoff(params.priorItemsSnapshot)
         : null;
       const gameDesignIndex = await buildGameDesignUserMessageIndex(project.workspacePath);
+      abortController.signal.throwIfAborted();
 
       const envelopedUserPrompt = wrapUserPromptWithTurnEnvelope({
         rawUserPrompt: params.rawPrompt,
@@ -847,18 +1001,35 @@ export class ConversationService {
       });
 
       this.#deferredMainPreviewByProject.delete(project.id);
+      // 仅在「请求审查」模式下创建回合审批处理器，完全访问模式免审批直通
+      const approvalHandler =
+        mode === "review"
+          ? this.#approvals.createTurnHandler({
+              projectId: project.id,
+              conversationId: rec.id,
+              signal: abortController.signal,
+            })
+          : undefined;
 
+      agentStarted = true;
+      const expiredResumeHandoff =
+        params.priorItemsSnapshot.length > 0
+          ? buildDeterministicConversationHandoff(params.priorItemsSnapshot) ?? undefined
+          : undefined;
       if (isAgentRuntimeId(selectedModelRef.provider)) {
         turnUsage = await this.#runViaNativeCli({
           runtimeId: selectedModelRef.provider,
+          executable: params.cliExecutable,
           modelId: selectedModelRef.id,
           project: executionProject,
           authProject: project,
           cwdOverride: executionProject.workspacePath,
-          envOverrides: candidateTurn?.driverEnvOverrides,
           rec,
           prompt: envelopedUserPrompt,
+          ...(params.attachments ? { attachments: params.attachments } : {}),
+          ...(expiredResumeHandoff ? { expiredResumeHandoff } : {}),
           mode,
+          approvalHandler,
           abortController,
           onTextDelta: params.onTextDelta,
           onThinkingDelta: params.onThinkingDelta,
@@ -868,10 +1039,11 @@ export class ConversationService {
           selectedModelRef,
           project: executionProject,
           mainProject: project,
-          candidateRunId: candidateTurn?.runId,
           rec,
           prompt: envelopedUserPrompt,
+          ...(params.attachments ? { attachments: params.attachments } : {}),
           mode,
+          approvalHandler,
           abortController,
           onTextDelta: params.onTextDelta,
           onThinkingDelta: params.onThinkingDelta,
@@ -882,62 +1054,54 @@ export class ConversationService {
       const deferredPreviewReq = this.#deferredMainPreviewByProject.get(project.id);
       this.#deferredMainPreviewByProject.delete(project.id);
 
-      if (candidateTurn && this.#turnOrchestrator) {
-        if (mode === "plan" || abortController.signal.aborted || params.didDegenerate()) {
-          await this.#turnOrchestrator.discardCandidateTurn(
-            candidateTurn.runId,
-            params.didDegenerate() ? "failed" : "cancelled",
-          );
-          candidateTurn = undefined;
-        } else {
-          const committed = await this.#turnOrchestrator.freezeVerifyAndCommitTurn({
-            project,
-            runId: candidateTurn.runId,
-            cleanupCandidateAfter: !this.hasWarmPiSession(rec.id),
-            reconcileDirectAgentWrites: true,
-          });
-          candidateTurn = undefined;
-          if (committed.status === "conflict") {
-            throw new Error(
-              `候选回合合回冲突拦截 (${committed.stage}): ${committed.reason}`,
-            );
-          }
-          committedProjectSeq = committed.commitOutcome.projectCommitSeq;
-
-          // 若 AI 在本轮调用了 godot_run_preview，或右侧主预览正处于运行态且本轮更新了可执行游戏代码，合回后自动在主工作区启动/重启预览
-          if (this.#godotPreviews && existsSync(path.join(project.workspacePath, "project.godot"))) {
-            const currentGodotStatus = await this.#godotPreviews.getStatus(project.id).catch(() => null);
-            const wasRunning =
-              currentGodotStatus?.lifecycleState === "embedded-active" ||
-              currentGodotStatus?.lifecycleState === "embedded-hwnd" ||
-              currentGodotStatus?.lifecycleState === "detached-floating";
-            const shouldStartOrRestart =
-              Boolean(deferredPreviewReq) ||
-              (wasRunning && committed.category === "executable_game_code");
-            if (shouldStartOrRestart && currentGodotStatus?.godotBinaryAvailable) {
-              await this.#godotPreviews
-                .startPreview({
-                  projectId: project.id,
-                  workspaceRoot: project.workspacePath,
-                  ...(deferredPreviewReq?.projectRoot
-                    ? { projectRoot: deferredPreviewReq.projectRoot }
-                    : {}),
-                  ...(deferredPreviewReq?.scenePath
-                    ? { scenePath: deferredPreviewReq.scenePath }
-                    : {}),
-                  ...(deferredPreviewReq?.detached !== undefined
-                    ? { detached: deferredPreviewReq.detached }
-                    : currentGodotStatus?.previewMode
-                      ? { mode: currentGodotStatus.previewMode }
-                      : {}),
-                })
-                .catch(() => undefined);
-            }
-          }
+      // 若存在延迟主预览请求且当前回合正常完成，同步启动或热刷新 Godot 主预览
+      if (
+        deferredPreviewReq &&
+        !abortController.signal.aborted &&
+        !params.didDegenerate() &&
+        this.#godotPreviews &&
+        existsSync(path.join(project.workspacePath, "project.godot"))
+      ) {
+        const currentGodotStatus = await this.#godotPreviews.getStatus(project.id).catch(() => null);
+        if (currentGodotStatus?.godotBinaryAvailable) {
+          await this.#godotPreviews
+            .startPreview({
+              projectId: project.id,
+              workspaceRoot: project.workspacePath,
+              ...(deferredPreviewReq.projectRoot
+                ? { projectRoot: deferredPreviewReq.projectRoot }
+                : {}),
+              ...(deferredPreviewReq.scenePath
+                ? { scenePath: deferredPreviewReq.scenePath }
+                : {}),
+              ...(deferredPreviewReq.detached !== undefined
+                ? { detached: deferredPreviewReq.detached }
+                : currentGodotStatus.previewMode
+                  ? { mode: currentGodotStatus.previewMode }
+                  : {}),
+            })
+            .catch(() => undefined);
         }
       }
 
       const checkpoint = await finalizeCheckpointIfChanged();
+      // 大型仓库跳过全量快照时，回合正常结束后主动通知前端刷新文件树与工作台视图
+      if (
+        !checkpoint &&
+        !beforeCommitId &&
+        mode !== "plan" &&
+        !abortController.signal.aborted &&
+        !params.didDegenerate()
+      ) {
+        this.eventBus.publish({
+          type: "workspace.changed",
+          projectId: project.id,
+          reason: "agent-turn",
+          paths: [],
+          timestamp: Date.now(),
+        });
+      }
+
       if (params.didDegenerate()) {
         this.#patchAssistantItem(rec, assistantItemId, {
           text: DEGENERATE_STREAM_PLACEHOLDER,
@@ -956,18 +1120,18 @@ export class ConversationService {
         });
       }
     } catch (err) {
-      if (candidateTurn && this.#turnOrchestrator) {
-        await this.#turnOrchestrator
-          .discardCandidateTurn(
-            candidateTurn.runId,
-            abortController.signal.aborted && !params.didDegenerate() ? "cancelled" : "failed",
-            err instanceof Error ? err.message : String(err),
-          )
-          .catch(() => undefined);
-      }
       const checkpoint = await finalizeCheckpointIfChanged();
       const cancelled = abortController.signal.aborted && !params.didDegenerate();
       const message = err instanceof Error ? err.message : String(err);
+      if (!cancelled) {
+        logDaemonError(
+          "turn",
+          `failed project=${project.id} conv=${rec.id} model=${selectedModelRef.provider}/${selectedModelRef.id}`,
+          err,
+        );
+      } else {
+        logDaemonInfo("turn", `cancelled project=${project.id} conv=${rec.id}`);
+      }
       this.#patchAssistantItem(rec, assistantItemId, {
         ...(params.didDegenerate() ? { text: DEGENERATE_STREAM_PLACEHOLDER } : {}),
         status: cancelled ? "cancelled" : "error",
@@ -976,16 +1140,44 @@ export class ConversationService {
         ...(checkpoint ? { checkpoint } : {}),
       });
     } finally {
+      this.#approvals.clearConversationPending(rec.id);
       this.#activeAbortControllers.delete(rec.id);
       rec.updatedAt = new Date().toISOString();
-      await this.#persistRecord(project.id, rec).catch(() => undefined);
+      await this.#persistRecord(project.id, rec).catch((persistErr) => {
+        logDaemonError("turn", `persistRecord failed conv=${rec.id}`, persistErr);
+      });
       await this.projects.touch(project.id).catch(() => undefined);
       this.#publishStatus(project.id, rec.id, "idle");
+
+      // 若本轮正常结束且存在排队指令，自动取出下一条无缝接续执行
+      if (!abortController.signal.aborted && !params.didDegenerate()) {
+        const queue = this.#queuedPromptsByConversation.get(rec.id);
+        const nextQueued = queue?.shift();
+        if (queue && queue.length === 0) {
+          this.#queuedPromptsByConversation.delete(rec.id);
+        }
+        if (nextQueued) {
+          queueMicrotask(() => {
+            void this.submitPrompt({
+              projectId: nextQueued.projectId,
+              conversationId: rec.id,
+              prompt: nextQueued.prompt,
+              ...(nextQueued.attachments ? { attachments: nextQueued.attachments } : {}),
+              ...(nextQueued.mode ? { mode: nextQueued.mode } : {}),
+              ...(nextQueued.modelOverride ? { modelOverride: nextQueued.modelOverride } : {}),
+              ...(nextQueued.reasoningLevel ? { reasoningLevel: nextQueued.reasoningLevel } : {}),
+            }).catch((qErr) => {
+              logDaemonError("turn-queue", `failed to dispatch queued prompt conv=${rec.id}`, qErr);
+            });
+          });
+        }
+      }
     }
   }
 
   async #runViaNativeCli(params: {
     readonly runtimeId: AgentRuntimeId;
+    readonly executable?: DiscoveredExecutable;
     readonly modelId: string;
     readonly project: ProjectState;
     readonly authProject: ProjectState;
@@ -993,12 +1185,16 @@ export class ConversationService {
     readonly envOverrides?: Readonly<Record<string, string>>;
     readonly rec: StoredConversationRecord;
     readonly prompt: string;
+    readonly attachments?: readonly UserPromptAttachment[];
+    readonly expiredResumeHandoff?: string;
     readonly mode: PromptMode;
+    readonly approvalHandler?: TurnApprovalHandler;
     readonly abortController: AbortController;
     readonly onTextDelta: (delta: string) => void;
     readonly onThinkingDelta: (delta: string) => void;
   }): Promise<TurnCacheTelemetry | undefined> {
-    const executable = await this.runtimes.requireReadyExecutable(params.runtimeId);
+    const executable =
+      params.executable ?? (await this.runtimes.requireReadyExecutable(params.runtimeId));
     const trusted = isProjectTrustedToRun(params.authProject);
     const dynamicTools =
       params.runtimeId === "codex-cli"
@@ -1009,33 +1205,88 @@ export class ConversationService {
           })
         : undefined;
 
+    const emitToolStart = (toolCallId: string, toolName: string, inputSummary: string) => {
+      const existing = params.rec.items.find(
+        (item) => item.type === "toolCall" && item.toolCallId === toolCallId,
+      );
+      if (!existing) {
+        params.rec.items.push({
+          id: `${toolCallId}-item`,
+          type: "toolCall",
+          toolCallId,
+          toolName,
+          status: "running",
+          inputSummary,
+          timestamp: Date.now(),
+        });
+      }
+      this.eventBus.publish({
+        type: "conversation.tool",
+        projectId: params.authProject.id,
+        conversationId: params.rec.id,
+        phase: "start",
+        toolCallId,
+        toolName,
+        inputSummary,
+        timestamp: Date.now(),
+      });
+    };
+
+    const emitToolDelta = (toolCallId: string, delta: string) => {
+      if (!delta) return;
+      params.rec.items = params.rec.items.map((item) => {
+        if (item.type === "toolCall" && item.toolCallId === toolCallId) {
+          const nextOut = `${item.outputPreview ?? ""}${delta}`.slice(-12_000);
+          return { ...item, outputPreview: nextOut };
+        }
+        return item;
+      });
+      this.eventBus.publish({
+        type: "conversation.tool",
+        projectId: params.authProject.id,
+        conversationId: params.rec.id,
+        phase: "delta",
+        toolCallId,
+        outputDelta: delta,
+        timestamp: Date.now(),
+      });
+    };
+
+    const emitToolEnd = (toolCallId: string, isError: boolean, preview?: string) => {
+      let finalPreview = preview;
+      params.rec.items = params.rec.items.map((item) => {
+        if (item.type === "toolCall" && item.toolCallId === toolCallId) {
+          finalPreview = preview ?? item.outputPreview;
+          return {
+            ...item,
+            status: isError ? "error" : "completed",
+            ...(finalPreview ? { outputPreview: finalPreview } : {}),
+          };
+        }
+        return item;
+      });
+      this.eventBus.publish({
+        type: "conversation.tool",
+        projectId: params.authProject.id,
+        conversationId: params.rec.id,
+        phase: "end",
+        toolCallId,
+        isError,
+        ...(finalPreview ? { outputPreview: finalPreview } : {}),
+        timestamp: Date.now(),
+      });
+    };
+
     const lease = this.mcpHub.openCliSessionLease({
       project: params.project,
       mode: params.mode,
       signal: params.abortController.signal,
+      onRequestApproval: params.approvalHandler,
       onToolStart: (callId, toolName, args) => {
-        params.rec.items.push({
-          id: `${callId}-mcp`,
-          type: "toolCall",
-          toolCallId: callId,
-          toolName: `mcp:${toolName}`,
-          status: "running",
-          inputSummary: summarizeToolArgs(args),
-          timestamp: Date.now(),
-        });
-        this.#publishStatus(params.authProject.id, params.rec.id, "running");
+        emitToolStart(callId, `mcp:${toolName}`, summarizeToolArgs(args));
       },
       onToolEnd: (callId, _toolName, isError, preview) => {
-        params.rec.items = params.rec.items.map((item) =>
-          item.type === "toolCall" && item.toolCallId === callId
-            ? {
-                ...item,
-                status: isError ? "error" : "completed",
-                ...(preview ? { outputPreview: preview } : {}),
-              }
-            : item,
-        );
-        this.#publishStatus(params.authProject.id, params.rec.id, "running");
+        emitToolEnd(callId, isError, preview);
       },
     });
 
@@ -1060,9 +1311,12 @@ export class ConversationService {
         runtimeId: params.runtimeId,
         executable,
         project: params.project,
+        conversationId: params.rec.id,
         cwdOverride: params.cwdOverride,
         envOverrides: safeEnvOverrides,
         prompt: params.prompt,
+        ...(params.attachments ? { attachments: params.attachments } : {}),
+        ...(params.expiredResumeHandoff ? { expiredResumeHandoff: params.expiredResumeHandoff } : {}),
         developerInstructions,
         reasoningLevel: params.rec.reasoningLevel,
         mode: params.mode,
@@ -1071,32 +1325,16 @@ export class ConversationService {
         mcpHttpEndpoint: mcpEndpoint,
         mcpSessionToken: lease.token,
         ...(dynamicTools ? { dynamicTools } : {}),
+        ...(params.approvalHandler ? { requestApproval: params.approvalHandler } : {}),
+        markCliPreApprovedTool: lease.markPreApprovedTool,
         signal: params.abortController.signal,
         onTextDelta: params.onTextDelta,
         onThinkingDelta: params.onThinkingDelta,
-        onToolStart: (toolCallId, toolName, summary) => {
-          params.rec.items.push({
-            id: `${toolCallId}-item`,
-            type: "toolCall",
-            toolCallId,
-            toolName,
-            status: "running",
-            inputSummary: summary,
-            timestamp: Date.now(),
-          });
-          this.#publishStatus(params.authProject.id, params.rec.id, "running");
-        },
-        onToolEnd: (toolCallId, isError, preview) => {
-          params.rec.items = params.rec.items.map((item) =>
-            item.type === "toolCall" && item.toolCallId === toolCallId
-              ? {
-                  ...item,
-                  status: isError ? "error" : "completed",
-                  ...(preview ? { outputPreview: preview } : {}),
-                }
-              : item,
-          );
-          this.#publishStatus(params.authProject.id, params.rec.id, "running");
+        onToolStart: emitToolStart,
+        onToolOutputDelta: emitToolDelta,
+        onToolEnd: emitToolEnd,
+        onStderrLine: (rtId, line) => {
+          logDaemonWarn(`cli:${rtId}`, line);
         },
       });
 
@@ -1122,9 +1360,11 @@ export class ConversationService {
     readonly rec: StoredConversationRecord;
     readonly mode: PromptMode;
     readonly candidateRunId?: string;
+    readonly approvalHandler?: TurnApprovalHandler;
   }): Promise<WarmPiSessionEntry> {
     const trusted = isProjectTrustedToRun(params.authProject);
     const modelKey = `${params.selectedModelRef.provider}/${params.selectedModelRef.id}`;
+    const targetThinkingLevel = clampToPiThinkingLevel(params.rec.reasoningLevel);
     const existing = this.#warmPiSessions.get(params.rec.id);
 
     if (
@@ -1139,7 +1379,10 @@ export class ConversationService {
       }
       existing.currentMode = params.mode;
       existing.currentCandidateRunId = params.candidateRunId;
+      existing.currentApprovalHandler = params.approvalHandler;
       existing.loopBreaker = new RepeatToolLoopBreaker();
+      // 同步最新思考强度到热驻留 Pi 会话，确保用户切换档位立即生效
+      existing.session.setThinkingLevel(targetThinkingLevel);
       return existing;
     }
 
@@ -1183,17 +1426,51 @@ export class ConversationService {
       ...(dynamicSkillPrompt ? [dynamicSkillPrompt] : []),
     ];
 
-    // 注册内置 Pi 扩展拦截器：双层阻断 Plan/未信任非只读调用、重复调用循环熔断、工具超长输出 Spill 与空白截图像素方差预检
+    // 注册内置 Pi 扩展拦截器：双层阻断 Plan/未信任非只读调用、请求审查人工审批、重复调用循环熔断、工具超长输出 Spill 与空白截图像素方差预检
     const harnessGuardExtension: ExtensionFactory = (pi) => {
       pi.on("tool_call", async (event) => {
-        return this.evaluatePiToolCallGuard({
-          mode: liveEntryRef?.currentMode ?? params.mode,
+        const activeMode = liveEntryRef?.currentMode ?? params.mode;
+        const guard = this.evaluatePiToolCallGuard({
+          mode: activeMode,
           trusted,
           toolName: event.toolName,
           args: event.input,
           readOnlyToolNames,
           loopBreaker: liveEntryRef?.loopBreaker,
         });
+        if (guard.block) {
+          return guard;
+        }
+        // 请求审查模式：对非只读工具（含经渐进桥 tool_call 间接调用的变更工具）发起人工确认
+        if (activeMode === "review") {
+          const mutatingTarget = findMutatingToolTarget(
+            event.toolName,
+            event.input,
+            readOnlyToolNames,
+          );
+          if (mutatingTarget) {
+            const handler = liveEntryRef?.currentApprovalHandler ?? params.approvalHandler;
+            if (!handler) {
+              return {
+                block: true,
+                reason: `USER_REVIEW_DENIED: No approval handler for tool "${mutatingTarget.toolName}".`,
+              };
+            }
+            const decision = await handler({
+              kind: classifyApprovalKindByToolName(mutatingTarget.toolName),
+              title: mutatingTarget.toolName,
+              detail: formatApprovalDetailFromArgs(mutatingTarget.toolName, mutatingTarget.args),
+              toolName: mutatingTarget.toolName,
+            });
+            if (decision === "deny") {
+              return {
+                block: true,
+                reason: `USER_REVIEW_DENIED: User declined tool "${mutatingTarget.toolName}" in Request Review mode.`,
+              };
+            }
+          }
+        }
+        return {};
       });
 
       pi.on("tool_result", async (event) => {
@@ -1299,6 +1576,7 @@ export class ConversationService {
       tools: allowedToolNames,
       customTools,
       model: runtimeModel,
+      thinkingLevel: targetThinkingLevel,
       modelRuntime,
       resourceLoader,
       sessionManager,
@@ -1315,6 +1593,7 @@ export class ConversationService {
       readOnlyToolNames,
       currentMode: params.mode,
       currentCandidateRunId: params.candidateRunId,
+      currentApprovalHandler: params.approvalHandler,
       loopBreaker: new RepeatToolLoopBreaker(),
       idleTimer: null,
     };
@@ -1341,7 +1620,9 @@ export class ConversationService {
     readonly candidateRunId?: string;
     readonly rec: StoredConversationRecord;
     readonly prompt: string;
+    readonly attachments?: readonly UserPromptAttachment[];
     readonly mode: PromptMode;
+    readonly approvalHandler?: TurnApprovalHandler;
     readonly abortController: AbortController;
     readonly onTextDelta: (delta: string) => void;
     readonly onThinkingDelta: (delta: string) => void;
@@ -1354,6 +1635,7 @@ export class ConversationService {
       rec: params.rec,
       mode: params.mode,
       candidateRunId: params.candidateRunId,
+      approvalHandler: params.approvalHandler,
     });
 
     const onAbort = () => {
@@ -1367,7 +1649,18 @@ export class ConversationService {
     });
 
     try {
-      await entry.session.prompt(params.prompt);
+      const piImages =
+        params.attachments && params.attachments.length > 0
+          ? params.attachments.map((att) => ({
+              type: "image" as const,
+              data: att.base64Data,
+              mimeType: att.mimeType,
+            }))
+          : undefined;
+      await entry.session.prompt(
+        params.prompt,
+        piImages ? { images: piImages } : undefined,
+      );
       if (usageTotals.count === 0) return undefined;
       return buildTurnCacheTelemetry({
         inputTokens: usageTotals.input,
@@ -1379,6 +1672,7 @@ export class ConversationService {
       params.abortController.signal.removeEventListener("abort", onAbort);
       unsubscribe();
       entry.currentCandidateRunId = undefined;
+      entry.currentApprovalHandler = undefined;
       if (this.#warmPiSessions.get(params.rec.id) === entry) {
         this.#scheduleWarmSessionExpiry(entry);
       }
@@ -1425,13 +1719,45 @@ export class ConversationService {
         inputSummary: summary,
         timestamp: Date.now(),
       });
-      this.#publishStatus(rec.projectId, rec.id, "running");
+      this.eventBus.publish({
+        type: "conversation.tool",
+        projectId: rec.projectId,
+        conversationId: rec.id,
+        phase: "start",
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        inputSummary: summary,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    if (event.type === "tool_execution_update") {
+      const partial = (event as unknown as { partialResult?: unknown }).partialResult;
+      const proj = this.projects.get(rec.projectId);
+      const preview = extractToolOutputPreview(partial, proj?.workspacePath, 4000);
+      if (preview) {
+        rec.items = rec.items.map((item) =>
+          item.type === "toolCall" && item.toolCallId === event.toolCallId
+            ? { ...item, outputPreview: preview }
+            : item,
+        );
+        this.eventBus.publish({
+          type: "conversation.tool",
+          projectId: rec.projectId,
+          conversationId: rec.id,
+          phase: "delta",
+          toolCallId: event.toolCallId,
+          outputPreview: preview,
+          timestamp: Date.now(),
+        });
+      }
       return;
     }
 
     if (event.type === "tool_execution_end") {
       const proj = this.projects.get(rec.projectId);
-      const preview = extractToolOutputPreview(event.result, proj?.workspacePath);
+      const preview = extractToolOutputPreview(event.result, proj?.workspacePath, 4000);
       rec.items = rec.items.map((item) => {
         if (item.type === "toolCall" && item.toolCallId === event.toolCallId) {
           return {
@@ -1442,7 +1768,16 @@ export class ConversationService {
         }
         return item;
       });
-      this.#publishStatus(rec.projectId, rec.id, "running");
+      this.eventBus.publish({
+        type: "conversation.tool",
+        projectId: rec.projectId,
+        conversationId: rec.id,
+        phase: "end",
+        toolCallId: event.toolCallId,
+        isError: event.isError,
+        ...(preview ? { outputPreview: preview } : {}),
+        timestamp: Date.now(),
+      });
     }
   }
 
@@ -1470,6 +1805,7 @@ export class ConversationService {
       title: rec.title,
       ...(rec.model ? { model: rec.model } : {}),
       reasoningLevel: rec.reasoningLevel,
+      ...(rec.accessMode ? { accessMode: rec.accessMode } : {}),
       status: this.#isRunning(rec.id) ? "running" : "idle",
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
@@ -1509,9 +1845,38 @@ export class ConversationService {
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       try {
-        const raw = await readFile(path.join(convDir, entry.name), "utf8");
+        const filePath = path.join(convDir, entry.name);
+        const raw = await readFile(filePath, "utf8");
         const parsed = JSON.parse(raw) as StoredConversationRecord;
         if (parsed.id && parsed.projectId === projectId) {
+          // 启动恢复：若上次进程异常强退导致历史会话遗留 streaming / running 项，自动归位防界面永久卡在「思考与执行中...」
+          if (!this.#isRunning(parsed.id) && Array.isArray(parsed.items)) {
+            let repaired = false;
+            const nowTs = Date.now();
+            parsed.items = parsed.items.map((item) => {
+              if (item.type === "assistantMessage" && item.status === "streaming") {
+                repaired = true;
+                return {
+                  ...item,
+                  status: "cancelled",
+                  completedAt: item.completedAt ?? nowTs,
+                };
+              }
+              if (item.type === "toolCall" && item.status === "running") {
+                repaired = true;
+                return {
+                  ...item,
+                  status: "error",
+                  outputPreview: item.outputPreview ?? "Interrupted by previous session shutdown",
+                };
+              }
+              return item;
+            });
+            if (repaired) {
+              parsed.updatedAt = new Date().toISOString();
+              void writeStoredAsync(filePath, parsed).catch(() => undefined);
+            }
+          }
           map.set(parsed.id, parsed);
         }
       } catch {
@@ -1562,6 +1927,31 @@ export class ConversationService {
   }
 }
 
+/** 让前置异步准备工作（如代理探测）可随 AbortSignal 立即中断，避免停止按钮卡死 */
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error("Turn aborted"),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("Turn aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 function buildTurnCacheTelemetry(input: {
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -1588,6 +1978,56 @@ function sanitizeChildProcessEnv(
   return copy;
 }
 
+/** 将统一思考强度收敛到内置 Pi SDK 支持的 6 个 ThinkingLevel 档位 */
+export function clampToPiThinkingLevel(
+  level: AgentReasoningLevel,
+): "off" | "minimal" | "low" | "medium" | "high" | "xhigh" {
+  switch (level) {
+    case "off":
+    case "minimal":
+    case "low":
+    case "medium":
+    case "high":
+    case "xhigh":
+      return level;
+    case "max":
+    case "ultra":
+    case "persistent":
+      return "xhigh";
+  }
+}
+
+/**
+ * 识别需要「请求审查」人工确认的变更类工具目标（同时穿透检查 BM25 渐进桥 tool_call 的内部目标）
+ */
+export function findMutatingToolTarget(
+  toolName: string,
+  args: unknown,
+  readOnlyToolNames: ReadonlySet<string>,
+): { readonly toolName: string; readonly args: unknown } | null {
+  if (!readOnlyToolNames.has(toolName)) {
+    return { toolName, args };
+  }
+  if (toolName === "tool_call" && args && typeof args === "object") {
+    const argRec = args as {
+      name?: unknown;
+      arguments?: unknown;
+      calls?: ReadonlyArray<{ name?: unknown; arguments?: unknown }>;
+    };
+    if (typeof argRec.name === "string" && !readOnlyToolNames.has(argRec.name)) {
+      return { toolName: argRec.name, args: argRec.arguments };
+    }
+    if (Array.isArray(argRec.calls)) {
+      for (const item of argRec.calls) {
+        if (item && typeof item.name === "string" && !readOnlyToolNames.has(item.name)) {
+          return { toolName: item.name, args: item.arguments };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function summarizeToolArgs(args: unknown): string {
   if (!args || typeof args !== "object") return "";
   const obj = args as Record<string, unknown>;
@@ -1597,7 +2037,11 @@ function summarizeToolArgs(args: unknown): string {
   return JSON.stringify(obj).slice(0, 80);
 }
 
-function extractToolOutputPreview(result: unknown, workspacePath?: string): string | undefined {
+function extractToolOutputPreview(
+  result: unknown,
+  workspacePath?: string,
+  maxChars = 4000,
+): string | undefined {
   if (!result || typeof result !== "object") return undefined;
   const content = (result as { content?: unknown }).content;
   if (!Array.isArray(content)) return undefined;
@@ -1607,7 +2051,7 @@ function extractToolOutputPreview(result: unknown, workspacePath?: string): stri
   );
   if (!firstText?.text) return undefined;
   if (workspacePath) {
-    return formatToolPreviewWithMedia(workspacePath, firstText.text, 300);
+    return formatToolPreviewWithMedia(workspacePath, firstText.text, maxChars);
   }
-  return firstText.text.slice(0, 300);
+  return firstText.text.slice(0, maxChars);
 }

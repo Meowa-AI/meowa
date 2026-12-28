@@ -17,6 +17,10 @@ import type {
   BinaryDiscoverySource,
 } from "../../shared/agent-runtimes.js";
 import { APP_DISPLAY_NAME, APP_SLUG, ENV_KEYS } from "../../shared/brand.js";
+import {
+  isAgentReasoningLevel,
+  type AgentReasoningLevel,
+} from "../../shared/contracts.js";
 import { resolveAdaptiveWaitSeconds } from "../mcp/output-media-extractor.js";
 
 const execFileAsync = promisify(execFile);
@@ -192,6 +196,14 @@ export async function refreshWindowsRegistryPath(
   return windowsRegistryPathInFlight;
 }
 
+export interface RuntimeDiscoveredModel {
+  readonly id: string;
+  readonly name: string;
+  readonly reasoningLevels?: readonly AgentReasoningLevel[];
+  readonly defaultReasoningLevel?: AgentReasoningLevel;
+  readonly reasoningLevelDescriptions?: Readonly<Partial<Record<AgentReasoningLevel, string>>>;
+}
+
 export interface RuntimeCatalogMetadata {
   readonly id: AgentRuntimeId;
   readonly name: string;
@@ -200,8 +212,23 @@ export interface RuntimeCatalogMetadata {
   readonly versionArgs: readonly string[];
   readonly installHintUrl: string;
   readonly loginHintCommand: string;
-  readonly defaultModels: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  readonly defaultModels: readonly RuntimeDiscoveredModel[];
 }
+
+const CLAUDE_CODE_EFFORT_LEVELS: readonly AgentReasoningLevel[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+const CODEX_FALLBACK_EFFORT_LEVELS: readonly AgentReasoningLevel[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+];
 
 export const RUNTIME_METADATA: Readonly<Record<AgentRuntimeId, RuntimeCatalogMetadata>> = {
   "claude-code-cli": {
@@ -213,8 +240,18 @@ export const RUNTIME_METADATA: Readonly<Record<AgentRuntimeId, RuntimeCatalogMet
     installHintUrl: "https://docs.anthropic.com/en/docs/claude-code/setup",
     loginHintCommand: "claude auth login",
     defaultModels: [
-      { id: "sonnet", name: "Claude Sonnet (CLI)" },
-      { id: "opus", name: "Claude Opus (CLI)" },
+      {
+        id: "sonnet",
+        name: "Claude Sonnet (CLI)",
+        reasoningLevels: CLAUDE_CODE_EFFORT_LEVELS,
+        defaultReasoningLevel: "medium",
+      },
+      {
+        id: "opus",
+        name: "Claude Opus (CLI)",
+        reasoningLevels: CLAUDE_CODE_EFFORT_LEVELS,
+        defaultReasoningLevel: "high",
+      },
     ],
   },
   "codex-cli": {
@@ -226,8 +263,18 @@ export const RUNTIME_METADATA: Readonly<Record<AgentRuntimeId, RuntimeCatalogMet
     installHintUrl: "https://github.com/openai/codex",
     loginHintCommand: "codex login",
     defaultModels: [
-      { id: "gpt-6.2-sol", name: "GPT-6.2-Sol" },
-      { id: "default", name: "Codex Default (config.toml)" },
+      {
+        id: "gpt-6.2-sol",
+        name: "GPT-6.2-Sol",
+        reasoningLevels: CODEX_FALLBACK_EFFORT_LEVELS,
+        defaultReasoningLevel: "medium",
+      },
+      {
+        id: "default",
+        name: "Codex Default (config.toml)",
+        reasoningLevels: CODEX_FALLBACK_EFFORT_LEVELS,
+        defaultReasoningLevel: "medium",
+      },
     ],
   },
   "antigravity-cli": {
@@ -238,7 +285,14 @@ export const RUNTIME_METADATA: Readonly<Record<AgentRuntimeId, RuntimeCatalogMet
     versionArgs: ["--version"],
     installHintUrl: "https://antigravity.google/docs/getting-started",
     loginHintCommand: "agy",
-    defaultModels: [{ id: "default", name: "Antigravity Default (ACP)" }],
+    defaultModels: [
+      {
+        id: "default",
+        name: "Antigravity Default (ACP)",
+        reasoningLevels: ["low", "medium", "high"],
+        defaultReasoningLevel: "medium",
+      },
+    ],
   },
   "opencode-cli": {
     id: "opencode-cli",
@@ -248,7 +302,14 @@ export const RUNTIME_METADATA: Readonly<Record<AgentRuntimeId, RuntimeCatalogMet
     versionArgs: ["--version"],
     installHintUrl: "https://opencode.ai",
     loginHintCommand: "opencode auth login",
-    defaultModels: [{ id: "default", name: "OpenCode Default" }],
+    defaultModels: [
+      {
+        id: "default",
+        name: "OpenCode Default",
+        reasoningLevels: ["low", "medium", "high"],
+        defaultReasoningLevel: "medium",
+      },
+    ],
   },
 };
 
@@ -266,7 +327,7 @@ export interface DiscoveredExecutable {
 export interface RuntimeAuthAndModelProbe {
   readonly authStatus: "signed-in" | "signed-out" | "unknown";
   readonly accountLabel?: string;
-  readonly models: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  readonly models: readonly RuntimeDiscoveredModel[];
 }
 
 interface CandidateEntry {
@@ -519,14 +580,14 @@ export async function probeRuntimeAuthAndModels(
   };
 }
 
-/** 通过 `codex app-server` 短命连接拉取用户真实订阅模型清单与账号层级 */
+/** 通过 `codex app-server` 短命连接拉取用户真实订阅模型清单、思考强度档位与账号层级 */
 async function probeCodexAppServerCatalog(
   executable: DiscoveredExecutable,
   env: NodeJS.ProcessEnv,
 ): Promise<{
   readonly signedIn: boolean;
   readonly accountLabel?: string;
-  readonly models: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  readonly models: readonly RuntimeDiscoveredModel[];
 } | null> {
   return new Promise((resolve) => {
     let settled = false;
@@ -534,7 +595,7 @@ async function probeCodexAppServerCatalog(
       val: {
         readonly signedIn: boolean;
         readonly accountLabel?: string;
-        readonly models: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+        readonly models: readonly RuntimeDiscoveredModel[];
       } | null,
     ) => {
       if (settled) return;
@@ -564,7 +625,7 @@ async function probeCodexAppServerCatalog(
     const timer = setTimeout(() => finish(null), 8_000);
     timer.unref?.();
 
-    let gotModels: ReadonlyArray<{ readonly id: string; readonly name: string }> | null = null;
+    let gotModels: readonly RuntimeDiscoveredModel[] | null = null;
     let gotAccount: { signedIn: boolean; label?: string } | null = null;
 
     const sendRpc = (payload: Record<string, unknown>) => {
@@ -614,13 +675,7 @@ async function probeCodexAppServerCatalog(
             : [];
           gotModels = data
             .filter((entry) => entry.hidden !== true && typeof entry.id === "string")
-            .map((entry) => ({
-              id: String(entry.id),
-              name:
-                typeof entry.displayName === "string" && entry.displayName.trim()
-                  ? entry.displayName.trim()
-                  : String(entry.id),
-            }));
+            .map((entry) => parseCodexModelCatalogEntry(entry));
           maybeDone();
         } else if (msg.id === 3) {
           const account =
@@ -654,6 +709,66 @@ async function probeCodexAppServerCatalog(
       },
     });
   });
+}
+
+/** 解析 Codex App Server `model/list` 返回的单个模型条目（含真实思考强度档位与推荐默认值） */
+export function parseCodexModelCatalogEntry(
+  entry: Record<string, unknown>,
+): RuntimeDiscoveredModel {
+  const id = String(entry.id ?? "");
+  const name =
+    typeof entry.displayName === "string" && entry.displayName.trim()
+      ? entry.displayName.trim()
+      : id;
+
+  const rawEfforts = Array.isArray(entry.supportedReasoningEfforts)
+    ? entry.supportedReasoningEfforts
+    : [];
+  const levels: AgentReasoningLevel[] = [];
+  const descriptions: Partial<Record<AgentReasoningLevel, string>> = {};
+
+  for (const rawItem of rawEfforts) {
+    const rawLevel =
+      typeof rawItem === "string"
+        ? rawItem
+        : rawItem && typeof rawItem === "object"
+          ? (rawItem as { reasoningEffort?: unknown }).reasoningEffort
+          : undefined;
+    const normalized = typeof rawLevel === "string" ? rawLevel.trim().toLowerCase() : "";
+    if (!isAgentReasoningLevel(normalized)) continue;
+    if (!levels.includes(normalized)) {
+      levels.push(normalized);
+    }
+    if (
+      rawItem &&
+      typeof rawItem === "object" &&
+      typeof (rawItem as { description?: unknown }).description === "string"
+    ) {
+      const desc = (rawItem as { description: string }).description.trim();
+      if (desc) descriptions[normalized] = desc;
+    }
+  }
+
+  const rawDefault =
+    typeof entry.defaultReasoningEffort === "string"
+      ? entry.defaultReasoningEffort.trim().toLowerCase()
+      : "";
+  const defaultReasoningLevel = isAgentReasoningLevel(rawDefault)
+    ? rawDefault
+    : levels.includes("medium")
+      ? "medium"
+      : levels[0];
+
+  const finalLevels = levels.length > 0 ? levels : CODEX_FALLBACK_EFFORT_LEVELS;
+  const hasDescriptions = Object.keys(descriptions).length > 0;
+
+  return {
+    id,
+    name,
+    reasoningLevels: finalLevels,
+    ...(defaultReasoningLevel ? { defaultReasoningLevel } : {}),
+    ...(hasDescriptions ? { reasoningLevelDescriptions: descriptions } : {}),
+  };
 }
 
 async function inspectCandidate(

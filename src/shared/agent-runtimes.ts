@@ -1,5 +1,6 @@
 // 四大本地 BYOS 编程 Agent 运行时与外部标准 MCP 连接共享契约（M1b）
 // 修复三方评审 P1-1 / P1-3：将 Antigravity CLI (agy acp) 提升为一级内置运行时，并保留轻量 ExternalMcpHost 契约
+import type { AgentReasoningLevel } from "./contracts.js";
 
 /** 内置支持的四大本地 CLI 编程 Agent 标识符 */
 export const BUILTIN_AGENT_RUNTIME_IDS = [
@@ -47,6 +48,9 @@ export interface AgentRuntimeStatus {
   readonly models: ReadonlyArray<{
     readonly id: string;
     readonly name: string;
+    readonly reasoningLevels?: readonly AgentReasoningLevel[];
+    readonly defaultReasoningLevel?: AgentReasoningLevel;
+    readonly reasoningLevelDescriptions?: Readonly<Partial<Record<AgentReasoningLevel, string>>>;
   }>;
 }
 

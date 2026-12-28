@@ -311,8 +311,9 @@ export class ModelCatalogService {
       for (const model of runtime.getModels(provider.id)) {
         const supportsImages = Array.isArray(model.input) && model.input.includes("image");
         const supportsReasoning = Boolean(model.reasoning);
+        // 内置 Pi 推理模型支持 关闭 / 低 / 中 / 高 / 极高 档位，非推理模型仅保留 off
         const reasoningLevels: AgentReasoningLevel[] = supportsReasoning
-          ? ["low", "medium", "high"]
+          ? ["off", "low", "medium", "high", "xhigh"]
           : ["off"];
 
         items.push({
@@ -325,6 +326,7 @@ export class ModelCatalogService {
           supportsImages,
           supportsReasoning,
           reasoningLevels,
+          ...(supportsReasoning ? { defaultReasoningLevel: "medium" as const } : {}),
         });
       }
     }
