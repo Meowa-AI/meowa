@@ -36,6 +36,7 @@ export class DaemonSupervisor {
   #child?: ChildProcess;
   #generation = 0;
   #stopping = false;
+  #startInFlight?: Promise<SupervisedDaemonState>;
   #deleteTicketSecret = "";
   #state: SupervisedDaemonState = {
     status: "stopped",
@@ -99,8 +100,27 @@ export class DaemonSupervisor {
     };
   }
 
-  /** 启动或重启本地守护进程，动态分配回环空闲端口并等待 IPC 就绪回报 */
+  /** 启动或重启本地守护进程，动态分配回环空闲端口并等待 IPC 就绪回报（并发调用自动串行排队） */
   async start(): Promise<SupervisedDaemonState> {
+    const previous = this.#startInFlight;
+    const current = (async () => {
+      if (previous) {
+        await previous.catch(() => undefined);
+      }
+      return this.#startInternal();
+    })();
+    this.#startInFlight = current;
+    try {
+      return await current;
+    } finally {
+      if (this.#startInFlight === current) {
+        this.#startInFlight = undefined;
+      }
+    }
+  }
+
+  /** 内部启动实现：先回收旧实例再拉起新守护进程，超时或提前退出时保证回收子进程树 */
+  async #startInternal(): Promise<SupervisedDaemonState> {
     await this.stop();
     this.#stopping = false;
     const generation = ++this.#generation;
@@ -122,6 +142,11 @@ export class DaemonSupervisor {
     const dynamicExtraEnv = this.options.resolveExtraEnv
       ? await this.options.resolveExtraEnv()
       : {};
+
+    // 若等待环境解析期间外部已调用 stop()，立刻中止拉起避免泄露孤儿进程
+    if (this.#stopping) {
+      throw new Error("守护进程启动已被取消");
+    }
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -218,35 +243,60 @@ export class DaemonSupervisor {
       }
     });
 
-    const boundUrl = await new Promise<string>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error("等待本地守护进程启动超时 (15s)"));
-      }, 15_000);
+    let boundUrl: string;
+    try {
+      boundUrl = await new Promise<string>((resolve, reject) => {
+        const onMessage = (msg: unknown) => {
+          if (
+            msg &&
+            typeof msg === "object" &&
+            (msg as { channel?: unknown }).channel === "meowa:daemon-listening" &&
+            typeof (msg as { url?: unknown }).url === "string"
+          ) {
+            clearTimeout(timeout);
+            // 就绪后及时摘除一次性监听，避免常驻驻留内存
+            child.off("message", onMessage);
+            child.off("exit", onExitBeforeReady);
+            resolve((msg as { url: string }).url);
+          }
+        };
 
-      const onMessage = (msg: unknown) => {
-        if (
-          msg &&
-          typeof msg === "object" &&
-          (msg as { channel?: unknown }).channel === "meowa:daemon-listening" &&
-          typeof (msg as { url?: unknown }).url === "string"
-        ) {
+        const onExitBeforeReady = (code: number | null) => {
           clearTimeout(timeout);
+          child.off("message", onMessage);
+          reject(new Error(`守护进程在就绪前退出 (code=${String(code)})`));
+        };
+
+        const timeout = setTimeout(() => {
+          child.off("message", onMessage);
           child.off("exit", onExitBeforeReady);
-          resolve((msg as { url: string }).url);
+          reject(new Error("等待本地守护进程启动超时 (15s)"));
+        }, 15_000);
+
+        child.on("message", onMessage);
+        child.once("exit", onExitBeforeReady);
+      });
+    } catch (error) {
+      // 启动超时或异常失败时立即强杀并回收子进程树，杜绝孤儿 Daemon 残留
+      if (this.#child === child) {
+        this.#child = undefined;
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        if (child.pid) {
+          await signalProcessTree(child.pid, true).catch(() => {
+            child.kill("SIGKILL");
+          });
+        } else {
+          child.kill("SIGKILL");
         }
-      };
-
-      const onExitBeforeReady = (code: number | null) => {
-        clearTimeout(timeout);
-        child.off("message", onMessage);
-        reject(new Error(`守护进程在就绪前退出 (code=${String(code)})`));
-      };
-
-      child.on("message", onMessage);
-      child.once("exit", onExitBeforeReady);
-    });
+      }
+      this.options.logger?.flushRaw();
+      await this.#reapTrackedProjectProcesses();
+      throw error;
+    }
 
     child.once("exit", (code) => {
+      this.options.logger?.flushRaw();
       void this.#reapTrackedProjectProcesses();
       if (this.#stopping || this.#child !== child) return;
       this.#updateState({
@@ -268,23 +318,42 @@ export class DaemonSupervisor {
     return readyState;
   }
 
-  /** 优雅通知本地守护进程退出并回收子进程 */
+  /** 优雅通知本地守护进程退出并回收整个子进程树 */
   async stop(): Promise<void> {
     this.#stopping = true;
     const child = this.#child;
     this.#child = undefined;
-    if (!child || child.exitCode !== null) return;
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      this.options.logger?.flushRaw();
+      await this.#reapTrackedProjectProcesses();
+      return;
+    }
 
     await new Promise<void>((resolve) => {
-      const forceKillTimer = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, 4_000);
-
-      child.once("exit", () => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(forceKillTimer);
         resolve();
-      });
+      };
+
+      const forceKillTimer = setTimeout(() => {
+        // 超时后强杀整棵子进程树并短暂等待句柄释放，避免直接 resolve 留存孤儿进程
+        const killPromise = child.pid
+          ? signalProcessTree(child.pid, true).catch(() => {
+              child.kill("SIGKILL");
+            })
+          : Promise.resolve().then(() => {
+              child.kill("SIGKILL");
+            });
+        void killPromise.finally(() => {
+          const finalGuard = setTimeout(done, 800);
+          finalGuard.unref?.();
+        });
+      }, 4_000);
+
+      child.once("exit", done);
 
       if (child.connected) {
         child.send({ channel: "meowa:shutdown" });
@@ -292,6 +361,7 @@ export class DaemonSupervisor {
         child.kill("SIGTERM");
       }
     });
+    this.options.logger?.flushRaw();
     await this.#reapTrackedProjectProcesses();
   }
 

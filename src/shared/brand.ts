@@ -46,6 +46,8 @@ export const DESKTOP_IPC_CHANNELS = {
   pickExecutable: "meowa:pick-executable",
   openExternalPath: "meowa:open-external-path",
   openExternalUrl: "meowa:open-external-url",
+  /** 在系统文件管理器中打开本地桌面与守护进程滚动日志目录 */
+  openLogsFolder: "meowa:open-logs-folder",
   saveSecret: "meowa:save-secret",
   readSecret: "meowa:read-secret",
   deleteSecret: "meowa:delete-secret",

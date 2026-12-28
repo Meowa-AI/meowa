@@ -1,5 +1,5 @@
 // Electron 主进程入口：管理主窗口生命周期、meowa-app 安全协议托管、顶层 Frame 权限校验、加密凭证库、Godot 原生 HWND 宿主与本地守护进程监督
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -109,6 +109,7 @@ let supervisor: DaemonSupervisor | null = null;
 let vault: DesktopSafeCredentialVault | null = null;
 let godotWindowHost: GodotNativeWindowHost | null = null;
 let desktopLogger: DesktopRollingLogger | null = null;
+let logsDirectoryPath: string | null = null;
 let gameKeyboardLocked = false;
 
 /** 记录主进程致命错误日志，防止后台静默挂死 */
@@ -217,6 +218,20 @@ function registerIpcHandlers(): void {
     assertTrustedMainFrame(event);
     if (typeof url === "string" && /^https?:\/\//iu.test(url.trim())) {
       await shell.openExternal(url.trim());
+    }
+  });
+
+  ipcMain.handle(DESKTOP_IPC_CHANNELS.openLogsFolder, async (event) => {
+    assertTrustedMainFrame(event);
+    const dir = logsDirectoryPath ?? path.join(app.getPath("userData"), "logs");
+    try {
+      mkdirSync(dir, { recursive: true });
+      await shell.openPath(dir);
+    } catch (err) {
+      desktopLogger?.write(
+        "WARN",
+        `打开日志目录失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   });
 
@@ -531,10 +546,27 @@ async function createStudioWindow(): Promise<BrowserWindow> {
   win.webContents.on("did-create-window", (childWin, details) => {
     if (details.frameName === "meowa-workbench-popout") {
       trustedStudioChildWindows.add(childWin);
+      childWin.webContents.on("render-process-gone", (_e, goneDetails) => {
+        desktopLogger?.write(
+          "ERROR",
+          `弹出副屏渲染进程异常退出: reason=${goneDetails.reason}, exitCode=${String(goneDetails.exitCode)}`,
+        );
+      });
       childWin.once("closed", () => {
         trustedStudioChildWindows.delete(childWin);
       });
     }
+  });
+
+  // 记录主窗口渲染进程崩溃或卡死事件，便于事后从 desktop.log 排障
+  win.webContents.on("render-process-gone", (_e, details) => {
+    desktopLogger?.write(
+      "ERROR",
+      `主窗口渲染进程异常退出: reason=${details.reason}, exitCode=${String(details.exitCode)}`,
+    );
+  });
+  win.on("unresponsive", () => {
+    desktopLogger?.write("WARN", "主窗口渲染进程暂时无响应 (unresponsive)");
   });
 
   // 菜单栏不显示（快捷键仍生效），且不会因按 Alt 弹出
@@ -594,11 +626,14 @@ app.on("window-all-closed", () => {
 
 app.on("before-quit", (event) => {
   godotWindowHost?.shutdown();
-  if (supervisor && supervisor.getState().status === "ready") {
+  desktopLogger?.flushRaw();
+  // 无论守护进程处于 ready、starting 还是 crashed，退出前均执行优雅停止与孙进程树回收
+  if (supervisor && supervisor.getState().status !== "stopped") {
     event.preventDefault();
     const currentSupervisor = supervisor;
     supervisor = null;
     void currentSupervisor.stop().finally(() => {
+      desktopLogger?.flushRaw();
       app.exit(0);
     });
   }
@@ -608,6 +643,7 @@ void app.whenReady().then(async () => {
   const userDataDir = app.getPath("userData");
   const studioDataDir = path.join(userDataDir, "studio-data");
   const logsDir = path.join(userDataDir, "logs");
+  logsDirectoryPath = logsDir;
   desktopLogger = new DesktopRollingLogger(logsDir, "desktop.log");
   const daemonLogger = new DesktopRollingLogger(logsDir, "daemon.log");
   desktopLogger.write("INFO", `Meowa Desktop 启动 (packaged=${String(app.isPackaged)})`);
@@ -669,6 +705,8 @@ void app.whenReady().then(async () => {
     },
   });
   await applyDesktopProxy(initialNetwork.active);
+  // 首启复用本次探测结果避免连续探测两次系统代理；后续手动重启仍会重新探测最新代理
+  let pendingInitialNetwork: typeof initialNetwork | null = initialNetwork;
 
   vault = new DesktopSafeCredentialVault(userDataDir);
   godotWindowHost = new GodotNativeWindowHost();
@@ -676,8 +714,13 @@ void app.whenReady().then(async () => {
     daemonEntryJs: path.join(desktopDir, "..", "daemon", "server.js"),
     dataDirectory: studioDataDir,
     allowedOrigins: [studioOrigin],
-    // 每次启动/重启守护进程时重新探测操作系统代理，避免用户开启代理后重启仍拿到旧快照
+    // 每次重启守护进程时重新探测操作系统代理，首启直接消费初始快照避免重复探测
     resolveExtraEnv: async () => {
+      if (pendingInitialNetwork) {
+        const reused = pendingInitialNetwork;
+        pendingInitialNetwork = null;
+        return reused.extraEnv;
+      }
       const prepared = await prepareDesktopNetwork({
         dataDirectory: studioDataDir,
         environment: process.env,
@@ -692,7 +735,14 @@ void app.whenReady().then(async () => {
     resolveSystemProxy,
     onNetworkProxyApplied: applyDesktopProxy,
     vault,
-    offscreenPlaytestRunner: (params) => runElectronOffscreenWebPlaytest(params),
+    offscreenPlaytestRunner: (params) =>
+      runElectronOffscreenWebPlaytest({
+        ...params,
+        // 离屏试玩结束后立即移出一次性 Session 引用，防止 managedSessions 随试玩次数无限增长
+        onSessionDisposed: (ephemeralSession) => {
+          managedSessions.delete(ephemeralSession);
+        },
+      }),
     trashDirectory: async (realDirPath) => {
       const managedRoot = realpathSync(path.join(studioDataDir, "workspaces"));
       const targetReal = realpathSync(realDirPath);
@@ -712,10 +762,20 @@ void app.whenReady().then(async () => {
   });
 
   supervisor.onStateChanged((state) => {
-    if (state.status === "crashed") {
+    if (state.status === "ready") {
+      desktopLogger?.write("INFO", `本地守护进程就绪: ${state.url} (gen=${String(state.generation)})`);
+    } else if (state.status === "crashed") {
       desktopLogger?.write("ERROR", `本地守护进程异常退出: ${state.error ?? "unknown"}`);
     }
-    mainWindow?.webContents.send(DESKTOP_IPC_CHANNELS.runtimeStateChanged, state);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(DESKTOP_IPC_CHANNELS.runtimeStateChanged, state);
+    }
+    // 同步广播给所有受信任的弹出副屏窗口，避免 Daemon 重启后副屏仍持有过期端口与令牌
+    for (const childWin of trustedStudioChildWindows) {
+      if (!childWin.isDestroyed()) {
+        childWin.webContents.send(DESKTOP_IPC_CHANNELS.runtimeStateChanged, state);
+      }
+    }
   });
 
   registerIpcHandlers();
@@ -737,8 +797,15 @@ void app.whenReady().then(async () => {
     }, 8_000);
     updateTimer.unref?.();
   }
-}).catch((err) => {
+}).catch(async (err) => {
   recordFatalDesktopError("startup", err);
+  // 启动阶段异常退出前先停止可能已拉起的守护进程，避免留下后台孤儿进程
+  const currentSupervisor = supervisor;
+  supervisor = null;
+  if (currentSupervisor) {
+    await currentSupervisor.stop().catch(() => undefined);
+  }
+  desktopLogger?.flushRaw();
   dialog.showErrorBox(
     `${APP_DISPLAY_NAME} 启动失败`,
     `本地工作台服务启动异常，请查看日志目录后重试：\n\n${err instanceof Error ? err.message : String(err)}`,

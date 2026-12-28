@@ -24,6 +24,8 @@ export interface MeowaDesktopBridge {
   pickExecutable(): Promise<string | null>;
   openExternalPath(targetPath: string): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
+  /** 在系统文件管理器中打开本地日志目录（desktop.log / daemon.log） */
+  openLogsFolder(): Promise<void>;
   setGameKeyboardLock(locked: boolean): Promise<void>;
   /** 弹出 Meowa 网页账号登录窗口；登录成功返回本机专属 API Key，用户关闭窗口返回 null */
   signInMeowaAccount(options: {
@@ -158,6 +160,8 @@ if (process.isMainFrame) {
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalPath, targetPath) as Promise<void>,
     openExternalUrl: (url: string) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openExternalUrl, url) as Promise<void>,
+    openLogsFolder: () =>
+      ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.openLogsFolder) as Promise<void>,
     setGameKeyboardLock: (locked: boolean) =>
       ipcRenderer.invoke(DESKTOP_IPC_CHANNELS.setGameKeyboardLock, locked) as Promise<void>,
     signInMeowaAccount: (options: { readonly cloudBaseUrl: string; readonly locale?: string }) =>
