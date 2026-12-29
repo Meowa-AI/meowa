@@ -80,6 +80,8 @@ import { PersonalLibraryStore } from "./library/library-store.js";
 import { createPersonalLibraryRegisteredTools } from "./library/library-tools.js";
 import { MeowaMcpHub } from "./mcp/mcp-hub.js";
 import { AssetMaterializer } from "./meowa-cloud/asset-materializer.js";
+import { registerCanvasAgentRoutes } from "./meowa-cloud/canvas-agent-routes.js";
+import { CanvasAgentService } from "./meowa-cloud/canvas-agent-service.js";
 import { CanvasV2TaskCoordinator } from "./meowa-cloud/canvas-v2-task-coordinator.js";
 import { registerMeowaCloudRoutes } from "./meowa-cloud/cloud-routes.js";
 import { registerGameDesignerRoutes } from "./meowa-cloud/game-designer-routes.js";
@@ -98,6 +100,12 @@ import { registerMeowaSkillsRoutes } from "./skills/meowa-skills-routes.js";
 import { MeowaSkillsService } from "./skills/meowa-skills-service.js";
 import { registerTerminalRoutes } from "./terminal/terminal-routes.js";
 import { TerminalSessionManager } from "./terminal/terminal-service.js";
+import { VideoJobScheduler } from "./video/job-scheduler.js";
+import { ProjectMediaCatalog } from "./video/media-catalog.js";
+import { VideoProjectService } from "./video/project-service.js";
+import { findFfmpegBinary, findVideoBrowserExecutable } from "./video/runtime-resolver.js";
+import { registerVideoRoutes } from "./video/video-routes.js";
+import { createVideoRegisteredTools } from "./video/video-tools.js";
 import { WebPreviewManager } from "./web-preview/web-preview-service.js";
 import { createWebPreviewRegisteredTools } from "./web-preview/web-preview-tools.js";
 import { WorkspaceCheckpointStore } from "./workspace/checkpoints.js";
@@ -151,6 +159,7 @@ export interface MeowaDaemonApp {
   readonly cloudClient: MeowaCloudV2Client;
   readonly localFirstSync: LocalFirstCloudSyncEngine;
   readonly canvasV2Coordinator: CanvasV2TaskCoordinator;
+  readonly canvasAgent: CanvasAgentService;
   readonly projectLifecycle: ProjectLifecycleService;
   readonly materializer: AssetMaterializer;
   readonly imageRouter: MultiSourceImageRouter;
@@ -172,6 +181,9 @@ export interface MeowaDaemonApp {
   readonly rolePipeline: RolePipelineOrchestrator;
   readonly libraryStore: PersonalLibraryStore;
   readonly libraryService: PersonalLibraryService;
+  readonly videoMediaCatalog: ProjectMediaCatalog;
+  readonly videoProjects: VideoProjectService;
+  readonly videoJobScheduler: VideoJobScheduler;
   listen(opts: { readonly host: string; readonly port: number }): Promise<string>;
   close(): Promise<void>;
 }
@@ -236,6 +248,12 @@ export async function createMeowaDaemonApp(
       if (moduleId === "godot-engine") {
         // 同时纳入用户在 godot-settings.json 配置的自定义路径与系统安装路径，但不传 managedDirs 防止自我误判
         return findGodotBinary(godotPreviewsRef?.getConfiguredGodotPath() ?? undefined);
+      }
+      if (moduleId === "ffmpeg-runtime") {
+        return findFfmpegBinary() ?? undefined;
+      }
+      if (moduleId === "video-render-runtime") {
+        return findVideoBrowserExecutable() ?? undefined;
       }
       return undefined;
     },
@@ -453,6 +471,36 @@ export async function createMeowaDaemonApp(
       });
     },
   });
+  const canvasAgent = new CanvasAgentService({
+    dataDirectory: options.dataDirectory,
+    projects,
+    auth: cloudAuth,
+    cloudClient,
+    localFirstSync,
+    canvasService,
+    coordinator,
+    onWorkspaceMutated: async (projectId, changedPaths, writtenWorkspacePath) => {
+      const proj = projects.list().find((p) => p.id === projectId);
+      if (proj && path.resolve(writtenWorkspacePath) === path.resolve(proj.workspacePath)) {
+        await commitUndoCoordinator
+          .recordDirectWorkspaceSaveRevision({
+            projectId,
+            workspaceRoot: proj.workspacePath,
+            sourceKind: "cloud_materialize",
+            onlyIfInitialized: true,
+            changedPaths: [...changedPaths],
+          })
+          .catch(() => undefined);
+      }
+      events.publish({
+        type: "workspace.changed",
+        projectId,
+        reason: "coordinator-write",
+        paths: [...changedPaths],
+        timestamp: Date.now(),
+      });
+    },
+  });
   cloudAuth.onStatusChanged((account) => {
     void localFirstSync.handleAccountStatusChanged().catch(() => undefined);
     if (account.connected) {
@@ -506,6 +554,43 @@ export async function createMeowaDaemonApp(
     exporter,
     cloudAuth,
   );
+  const videoMediaCatalog = new ProjectMediaCatalog(canvasService, contextGraph, cas);
+  const videoProjects = new VideoProjectService(
+    coordinator,
+    canvasService,
+    cas,
+    async (proj, changedPaths) => {
+      await commitUndoCoordinator
+        .recordDirectWorkspaceSaveRevision({
+          projectId: proj.id,
+          workspaceRoot: proj.workspacePath,
+          sourceKind: "workshop_save",
+          onlyIfInitialized: true,
+          changedPaths: [...changedPaths],
+        })
+        .catch(() => undefined);
+      events.publish({
+        type: "workspace.changed",
+        projectId: proj.id,
+        reason: "coordinator-write",
+        paths: [...changedPaths],
+        timestamp: Date.now(),
+      });
+    },
+  );
+  const videoJobScheduler = new VideoJobScheduler({
+    dataDirectory: options.dataDirectory,
+    repositoryRoot,
+    videoProjects,
+    canvasService,
+    cas,
+    modules,
+    events,
+    getProjectCommitSeq: async (projectId) => {
+      const latest = await ledger.getLatestProjectRevision(projectId).catch(() => null);
+      return latest?.commit_seq ?? 0;
+    },
+  });
 
   // 注册外部 Godot 编辑器未保存脏场景与画布/子工坊草稿检查探针，参与三方安全 Undo 协商
   checkpoints.registerDirtyInspector((projectId, affectedPaths) =>
@@ -629,6 +714,11 @@ export async function createMeowaDaemonApp(
     }),
     ...createCanvasRegisteredTools(project, canvasService, coordinator),
     ...createPersonalLibraryRegisteredTools(project, libraryService),
+    ...createVideoRegisteredTools(project, {
+      mediaCatalog: videoMediaCatalog,
+      videoProjects,
+      jobScheduler: videoJobScheduler,
+    }),
     ...createPublishAndSdkRegisteredTools(project, {
       repositoryRoot,
       coordinator,
@@ -651,6 +741,7 @@ export async function createMeowaDaemonApp(
     libraryStore.load(),
     materializer.load(),
     gameData.load(),
+    videoJobScheduler.load(),
   ]);
   await localFirstSync.handleAccountStatusChanged();
   materializer.recoverPendingJobsInBackground();
@@ -718,7 +809,8 @@ export async function createMeowaDaemonApp(
       urlPath.startsWith("/cloud-media/") ||
       urlPath.startsWith("/cas-media/") ||
       urlPath.startsWith("/library/blobs/") ||
-      urlPath.startsWith("/workspace-media/");
+      urlPath.startsWith("/workspace-media/") ||
+      urlPath.startsWith("/video-media/");
     const check = verifyIncomingRequestAuth(request.raw, authPolicy, {
       allowQueryToken,
     });
@@ -1028,7 +1120,14 @@ export async function createMeowaDaemonApp(
   });
   registerGameDesignerRoutes(fastify, { projects, gameDesigner, canvasService });
   registerCanvasRoutes(fastify, { projects, canvasService, localFirstSync });
+  registerCanvasAgentRoutes(fastify, { projects, canvasAgent });
   registerPersonalLibraryRoutes(fastify, { libraryService });
+  registerVideoRoutes(fastify, {
+    projects,
+    mediaCatalog: videoMediaCatalog,
+    videoProjects,
+    jobScheduler: videoJobScheduler,
+  });
   registerTemplateRoutes(fastify, { templates, projects, conversations });
   registerPublishRoutes(fastify, {
     projects,
@@ -1443,6 +1542,7 @@ export async function createMeowaDaemonApp(
     cloudClient,
     localFirstSync,
     canvasV2Coordinator,
+    canvasAgent,
     projectLifecycle,
     materializer,
     imageRouter,
@@ -1464,6 +1564,9 @@ export async function createMeowaDaemonApp(
     rolePipeline,
     libraryStore,
     libraryService,
+    videoMediaCatalog,
+    videoProjects,
+    videoJobScheduler,
     listen: async ({ host, port }) => {
       const bound = await fastify.listen({ host, port });
       const addr = fastify.server.address();
@@ -1482,6 +1585,7 @@ export async function createMeowaDaemonApp(
         godotPreviews.dispose(),
         webPreviews.dispose(),
         terminals.dispose(),
+        videoJobScheduler.dispose(),
       ]);
       await fastify.close();
       await ledger.close();

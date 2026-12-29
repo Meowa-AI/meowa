@@ -831,6 +831,8 @@ function commonUserBinaryDirs(home = os.homedir()): string[] {
       ...(process.env.LOCALAPPDATA
         ? [
             path.join(process.env.LOCALAPPDATA, "Programs", "claude"),
+            // Antigravity CLI 官方 Windows 安装脚本默认目录（%LOCALAPPDATA%\agy\bin）
+            path.join(process.env.LOCALAPPDATA, "agy", "bin"),
             path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links"),
           ]
         : []),
@@ -932,6 +934,38 @@ function queryRegistryLines(args: readonly string[], extractStringValue: boolean
   });
 }
 
+/** 返回 Antigravity CLI 各平台官方默认与内置兜底候选路径（纯函数，便于跨平台单测覆盖） */
+export function resolveAntigravityFallbackCandidates(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): readonly CandidateEntry[] {
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (!localAppData) return [];
+    const joinFn = path.win32.join;
+    return [
+      // 官方 Windows CLI 安装脚本（install.ps1 / install.cmd）默认路径：%LOCALAPPDATA%\agy\bin\agy.exe
+      {
+        filePath: joinFn(localAppData, "agy", "bin", "agy.exe"),
+        source: "user-local",
+      },
+      {
+        filePath: joinFn(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
+        source: "bundled-app",
+      },
+    ];
+  }
+  if (platform === "darwin") {
+    return [
+      {
+        filePath: "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+        source: "bundled-app",
+      },
+    ];
+  }
+  return [];
+}
+
 async function collectCandidates(
   id: AgentRuntimeId,
   binaryNames: readonly string[],
@@ -1021,13 +1055,8 @@ async function collectCandidates(
   }
 
   if (id === "antigravity-cli") {
-    if (isWin && process.env.LOCALAPPDATA) {
-      pushUnique(
-        path.join(process.env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe"),
-        "bundled-app",
-      );
-    } else if (process.platform === "darwin") {
-      pushUnique("/Applications/Antigravity.app/Contents/Resources/app/bin/agy", "bundled-app");
+    for (const fallback of resolveAntigravityFallbackCandidates(process.platform, process.env)) {
+      pushUnique(fallback.filePath, fallback.source);
     }
   }
 

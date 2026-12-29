@@ -1,11 +1,10 @@
-// 对话输入框辅助浮层与上下文计量组件：
+// 对话输入框辅助浮层组件：
 // - @file 工程文件模糊补全菜单
 // - /compact /clear /plan /review /full /terminal 斜杠命令菜单
-// - 上下文窗口占用与 Prompt Cache 命中率微胶囊
 
 import React from "react";
-import { FileText, Minimize2, Sparkles, Terminal as TerminalIcon } from "lucide-react";
-import type { ConversationDetail, WorkspaceFileNode } from "../../shared/contracts.js";
+import { FileText, Sparkles, Terminal as TerminalIcon } from "lucide-react";
+import type { WorkspaceFileNode } from "../../shared/contracts.js";
 import { useStudioPreferences } from "../i18n.js";
 
 /** 将工作区文件树扁平化为相对路径数组（上限 1500 个文件，供 @file 毫秒级模糊检索） */
@@ -180,95 +179,6 @@ export function ComposerAutocompletePopover(
           </button>
         ))
       )}
-    </div>
-  );
-}
-
-/** 格式化 Token 数量（例如 18420 -> 18.4k） */
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
-  return String(tokens);
-}
-
-export interface ContextWindowMeterProps {
-  readonly conversation: ConversationDetail | null;
-  readonly compacting: boolean;
-  readonly onCompact: () => void;
-}
-
-/** 上下文窗口占用与 Prompt Cache 命中率指示条（含一键 /compact 按钮） */
-export function ContextWindowMeter(
-  props: ContextWindowMeterProps,
-): React.ReactElement | null {
-  const { dict } = useStudioPreferences();
-  const { conversation, compacting, onCompact } = props;
-  if (!conversation || conversation.items.length === 0) return null;
-
-  // 读取最近一轮带遥测的助手消息统计，若暂无则根据对话文本粗估 token 数
-  const latestTelemetry = [...conversation.items]
-    .reverse()
-    .find((i) => i.type === "assistantMessage" && i.usageTelemetry);
-  const telemetry =
-    latestTelemetry?.type === "assistantMessage" ? latestTelemetry.usageTelemetry : undefined;
-
-  const estimatedChars = conversation.items.reduce((sum, item) => {
-    if (item.type === "userMessage" || item.type === "assistantMessage") {
-      return sum + item.text.length;
-    }
-    return sum + (item.inputSummary?.length ?? 0) + (item.outputPreview?.length ?? 0);
-  }, 0);
-
-  const usedTokens = telemetry
-    ? telemetry.inputTokens + telemetry.cacheReadTokens + telemetry.outputTokens
-    : Math.max(1, Math.round(estimatedChars / 3.6));
-  const limitTokens = conversation.contextWindow ?? 200_000;
-  const ratio = Math.min(1, usedTokens / Math.max(1, limitTokens));
-  const pct = Math.round(ratio * 100);
-  const barColor =
-    pct >= 80
-      ? "var(--ui-danger)"
-      : pct >= 55
-        ? "var(--ui-warning)"
-        : "var(--ui-accent)";
-
-  return (
-    <div
-      className="flex items-center justify-between gap-2 px-1 text-[11px]"
-      style={{ color: "var(--ui-text-muted)" }}
-    >
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="shrink-0">{dict.chat.contextLabel}</span>
-        <div
-          className="h-1.5 w-16 overflow-hidden rounded-full"
-          style={{ backgroundColor: "var(--ui-bg-elevated)" }}
-        >
-          <div
-            className="h-full rounded-full transition-all"
-            style={{ width: `${String(Math.max(4, pct))}%`, backgroundColor: barColor }}
-          />
-        </div>
-        <span className="font-mono tabular-nums">
-          {formatCompactTokens(usedTokens)} / {formatCompactTokens(limitTokens)} ({pct}%)
-        </span>
-        {telemetry && telemetry.cacheHitRate > 0 ? (
-          <span className="hidden font-mono sm:inline" style={{ color: "var(--ui-success)" }}>
-            · {dict.chat.cacheHitLabel} {Math.round(telemetry.cacheHitRate * 100)}%
-          </span>
-        ) : null}
-      </div>
-
-      <button
-        type="button"
-        disabled={compacting || conversation.status === "running"}
-        onClick={onCompact}
-        title={dict.chat.slashCompactDesc}
-        className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--ui-bg-elevated)] disabled:opacity-40"
-        style={{ color: "var(--ui-text-secondary)" }}
-      >
-        <Minimize2 className="h-3 w-3" />
-        <span>{compacting ? dict.chat.compactingLabel : dict.chat.compactBtn}</span>
-      </button>
     </div>
   );
 }

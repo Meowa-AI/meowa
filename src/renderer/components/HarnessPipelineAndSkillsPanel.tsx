@@ -24,16 +24,17 @@ import { useStudioPreferences } from "../i18n.js";
 import { openExternalLink } from "./HelpButton.js";
 
 export interface HarnessPipelineAndSkillsPanelProps {
-  readonly project: ProjectState;
-  readonly activeConversationId: string;
-  readonly workspaceRevision: number;
-  readonly onWorkspaceChanged: () => void;
+  /** 可选当前打开项目；为空时仅展示全局技能安装与标准目录状态 */
+  readonly project?: ProjectState | null;
+  readonly activeConversationId?: string;
+  readonly workspaceRevision?: number;
+  readonly onWorkspaceChanged?: () => void;
 }
 
 export function HarnessPipelineAndSkillsPanel(
   props: HarnessPipelineAndSkillsPanelProps,
 ): React.ReactElement {
-  const { project, workspaceRevision, onWorkspaceChanged } = props;
+  const { project = null, workspaceRevision = 0, onWorkspaceChanged } = props;
   const { dict } = useStudioPreferences();
   const s = dict.meowaSkills;
 
@@ -47,7 +48,7 @@ export function HarnessPipelineAndSkillsPanel(
       setChecking(true);
       if (checkRemote) setBanner(null);
       try {
-        const res = await studioApi.getMeowaSkillsStatus(project.id, checkRemote);
+        const res = await studioApi.getMeowaSkillsStatus(project?.id, checkRemote);
         setStatus(res);
         if (checkRemote && res.installed && !res.updateAvailable && res.remoteCommit) {
           setBanner({ kind: "success", text: `${s.upToDateNotice} (${res.remoteCommit})` });
@@ -58,7 +59,7 @@ export function HarnessPipelineAndSkillsPanel(
         setChecking(false);
       }
     },
-    [project.id, s.upToDateNotice],
+    [project?.id, s.upToDateNotice],
   );
 
   useEffect(() => {
@@ -67,17 +68,18 @@ export function HarnessPipelineAndSkillsPanel(
 
   const handleSync = async (scope: MeowaSkillsInstallScope) => {
     if (syncingScope) return;
+    if (scope === "project" && !project) return;
     setSyncingScope(scope);
     setBanner(null);
     try {
-      const res = await studioApi.syncMeowaSkills(scope, project.id);
+      const res = await studioApi.syncMeowaSkills(scope, project?.id);
       setStatus(res.status);
       setBanner({
         kind: "success",
         text: s.syncSuccessNotice.replace("{skills}", res.syncedSkills.join(", ")),
       });
       if (scope === "project") {
-        onWorkspaceChanged();
+        onWorkspaceChanged?.();
       }
     } catch (err) {
       setBanner({ kind: "error", text: err instanceof Error ? err.message : String(err) });
@@ -88,14 +90,15 @@ export function HarnessPipelineAndSkillsPanel(
 
   const handleUninstall = async (scope: MeowaSkillsInstallScope) => {
     if (syncingScope) return;
+    if (scope === "project" && !project) return;
     setSyncingScope(scope);
     setBanner(null);
     try {
-      const res = await studioApi.uninstallMeowaSkills(scope, project.id);
+      const res = await studioApi.uninstallMeowaSkills(scope, project?.id);
       setStatus(res.status);
       setBanner({ kind: "success", text: s.uninstallSuccessNotice });
       if (scope === "project") {
-        onWorkspaceChanged();
+        onWorkspaceChanged?.();
       }
     } catch (err) {
       setBanner({ kind: "error", text: err instanceof Error ? err.message : String(err) });
@@ -244,26 +247,28 @@ export function HarnessPipelineAndSkillsPanel(
               </span>
             </button>
 
-            <button
-              type="button"
-              disabled={syncingScope !== null}
-              onClick={() => void handleSync("project")}
-              className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] font-medium hover:bg-[var(--ui-bg-hover)] disabled:opacity-50"
-              style={{
-                borderColor: "var(--ui-border-strong)",
-                backgroundColor: "var(--ui-bg-surface)",
-                color: "var(--ui-text-primary)",
-              }}
-            >
-              {syncingScope === "project" ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Download className="h-3.5 w-3.5" />
-              )}
-              <span>
-                {status?.installedProject ? s.updateProjectBtn : s.installProjectBtn}
-              </span>
-            </button>
+            {project ? (
+              <button
+                type="button"
+                disabled={syncingScope !== null}
+                onClick={() => void handleSync("project")}
+                className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] font-medium hover:bg-[var(--ui-bg-hover)] disabled:opacity-50"
+                style={{
+                  borderColor: "var(--ui-border-strong)",
+                  backgroundColor: "var(--ui-bg-surface)",
+                  color: "var(--ui-text-primary)",
+                }}
+              >
+                {syncingScope === "project" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {status?.installedProject ? s.updateProjectBtn : s.installProjectBtn}
+                </span>
+              </button>
+            ) : null}
 
             {status?.installedGlobal ? (
               <button
@@ -278,7 +283,7 @@ export function HarnessPipelineAndSkillsPanel(
               </button>
             ) : null}
 
-            {status?.installedProject ? (
+            {project && status?.installedProject ? (
               <button
                 type="button"
                 disabled={syncingScope !== null}

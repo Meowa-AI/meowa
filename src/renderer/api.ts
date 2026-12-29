@@ -6,6 +6,17 @@ import type {
   PixelArtCheckReport,
 } from "@meowa/godot-exporters";
 import type {
+  VideoJobRecord,
+  VideoMediaDiscoveryResult,
+  VideoProjectDocument,
+  VideoProjectPatchOp,
+  VideoQualityPreset,
+  ShotPlanDocument,
+  SlotRegistryDocument,
+  PerformanceSpecDocument,
+  LocaleOverlayDocument,
+} from "@meowa/video-core";
+import type {
   AgentRuntimeStatus,
   ExternalMcpServerConfig,
   ExternalMcpServerStatus,
@@ -13,7 +24,14 @@ import type {
 } from "../shared/agent-runtimes.js";
 import { LOCAL_DEV_FALLBACK_TOKEN } from "../shared/brand.js";
 import type {
+  CanvasAgentMediaPart,
+  CanvasAgentPollResponse,
+  CanvasAgentState,
+  CanvasAgentSubmitRequest,
+} from "../shared/canvas-agent-contract.js";
+import type {
   CanonicalCanvasBoard,
+  CanonicalCanvasElement,
   GameDataTableDocument,
 } from "../shared/canvas-contract.js";
 import type {
@@ -26,6 +44,8 @@ import type {
   MeowaCloudAccountStatus,
   MeowaV2WorkflowKind,
   TrackedV2JobRecord,
+  V2PricingEstimateResult,
+  V2TemplateCatalogItem,
 } from "../shared/cloud-v2-contract.js";
 import type {
   GitCommitResult,
@@ -103,6 +123,7 @@ import type {
   WebPlaytestStep,
   WebPreviewStatus,
 } from "../shared/web-preview.js";
+import type { ProjectPreviewAnalysis } from "../shared/preview-analysis.js";
 import type { GameTuningStateView } from "../shared/game-tuning.js";
 import type {
   NetworkConnectionTest,
@@ -237,6 +258,17 @@ export function buildWorkspaceMediaUrl(projectId: string, relativePath: string):
 export function buildLibraryBlobMediaUrl(sha256: string): string {
   const { baseUrl, token } = getRuntimeConnection();
   return `${baseUrl}/library/blobs/${encodeURIComponent(sha256)}?token=${encodeURIComponent(token)}`;
+}
+
+/** 拼接已鉴权视频交付媒体流地址（支持 HTTP Range 拖动播放 MP4 / 查看审校九宫格 / 下载 SRT） */
+export function buildVideoMediaUrl(
+  projectId: string,
+  slug: string,
+  revisionId: string,
+  fileName: string,
+): string {
+  const { baseUrl, token } = getRuntimeConnection();
+  return `${baseUrl}/video-media/${encodeURIComponent(projectId)}/${encodeURIComponent(slug)}/${encodeURIComponent(revisionId)}/${encodeURIComponent(fileName)}?token=${encodeURIComponent(token)}`;
 }
 
 export const studioApi = {
@@ -384,6 +416,138 @@ export const studioApi = {
       `/projects/${encodeURIComponent(projectId)}/canvas/boards`,
     ),
 
+  createCanvasBoard: (
+    projectId: string,
+    payload?: { readonly title?: string; readonly syncCloud?: boolean },
+  ) =>
+    daemonFetch<{ readonly board: CanonicalCanvasBoard }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
+
+  renameCanvasBoard: (projectId: string, boardId: string, title: string) =>
+    daemonFetch<{ readonly board: CanonicalCanvasBoard }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ title }),
+      },
+    ),
+
+  reorderCanvasBoards: (projectId: string, boardIds: readonly string[]) =>
+    daemonFetch<{ readonly boards: readonly CanonicalCanvasBoard[] }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards-order`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ boardIds }),
+      },
+    ),
+
+  deleteCanvasBoard: (projectId: string, boardId: string) =>
+    daemonFetch<{
+      readonly deletedBoardId: string;
+      readonly boards: readonly CanonicalCanvasBoard[];
+    }>(`/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}`, {
+      method: "DELETE",
+    }),
+
+  syncGameCanvases: (projectId: string) =>
+    daemonFetch<{
+      readonly gameId: string | null;
+      readonly project: ProjectState;
+      readonly boards: readonly CanonicalCanvasBoard[];
+    }>(`/projects/${encodeURIComponent(projectId)}/canvas/sync-game-canvases`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  importCanvasDroppedMedia: (
+    projectId: string,
+    boardId: string,
+    payload: {
+      readonly filename: string;
+      readonly mimeType: string;
+      readonly base64Data: string;
+      readonly worldX: number;
+      readonly worldY: number;
+      readonly width?: number;
+      readonly height?: number;
+      readonly sampling?: "nearest" | "linear";
+    },
+  ) =>
+    daemonFetch<{
+      readonly board: CanonicalCanvasBoard;
+      readonly addedElement: CanonicalCanvasElement;
+    }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/import-media`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  // 画布内嵌「小美 Agent（asset_creator）」对话、轮询与落画布接口
+  getCanvasAgentState: (projectId: string, boardId: string) =>
+    daemonFetch<{ readonly state: CanvasAgentState }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/agent`,
+    ),
+
+  hydrateCanvasAgent: (
+    projectId: string,
+    boardId: string,
+    payload?: { readonly threadId?: string; readonly newThread?: boolean },
+  ) =>
+    daemonFetch<{ readonly state: CanvasAgentState }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/agent/hydrate`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
+
+  sendCanvasAgentMessage: (
+    projectId: string,
+    boardId: string,
+    payload: CanvasAgentSubmitRequest,
+  ) =>
+    daemonFetch<{ readonly state: CanvasAgentState }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/agent/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  pollCanvasAgent: (projectId: string, boardId: string) =>
+    daemonFetch<CanvasAgentPollResponse>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/agent/poll`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  cancelCanvasAgent: (projectId: string, boardId: string) =>
+    daemonFetch<{ readonly state: CanvasAgentState }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/agent/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  placeCanvasAgentMedia: (projectId: string, boardId: string, media: CanvasAgentMediaPart) =>
+    daemonFetch<{ readonly board: CanonicalCanvasBoard; readonly elementId: string }>(
+      `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}/agent/place-media`,
+      {
+        method: "POST",
+        body: JSON.stringify({ media }),
+      },
+    ),
+
   getCanvasBoard: (projectId: string, boardId: string) =>
     daemonFetch<{ readonly board: CanonicalCanvasBoard }>(
       `/projects/${encodeURIComponent(projectId)}/canvas/boards/${encodeURIComponent(boardId)}`,
@@ -463,6 +627,25 @@ export const studioApi = {
     };
   },
 
+  // 仅保存分层源工程（.meowa/sources/<assetId>/），不烘焙 Godot 资源文件
+  saveSplitSource: (
+    projectId: string,
+    assetId: string,
+    payload: {
+      readonly manifest: MeowaSplitSourceManifest;
+      readonly companionFilesBase64?: Readonly<Record<string, string>>;
+    },
+  ) =>
+    daemonFetch<{
+      readonly assetId: string;
+      readonly sourceDir: string;
+      readonly savedFiles: readonly string[];
+      readonly primaryCasSha256?: string;
+    }>(`/projects/${encodeURIComponent(projectId)}/canvas/sources/${encodeURIComponent(assetId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
   compileSplitSource: (
     projectId: string,
     assetId: string,
@@ -474,6 +657,7 @@ export const studioApi = {
     daemonFetch<{
       readonly assetId: string;
       readonly compiledFiles: readonly string[];
+      readonly primaryCasSha256?: string;
     }>(
       `/projects/${encodeURIComponent(projectId)}/canvas/sources/${encodeURIComponent(assetId)}/compile`,
       {
@@ -558,6 +742,19 @@ export const studioApi = {
       },
     ),
 
+  /** 拉取云端 V2 像素 / 高清 / Spine 官方模板列表 */
+  listV2Templates: (kind: "pixel" | "hd" | "spine") =>
+    daemonFetch<{ readonly templates: readonly V2TemplateCatalogItem[] }>(
+      `/cloud/v2/templates/${encodeURIComponent(kind)}`,
+    ),
+
+  /** 实时估算 V2 创作任务的积分消耗 */
+  estimateV2Pricing: (workflow: MeowaV2WorkflowKind, params?: Record<string, unknown>) =>
+    daemonFetch<V2PricingEstimateResult>("/cloud/v2/pricing/estimate", {
+      method: "POST",
+      body: JSON.stringify({ workflow, ...(params ? { params } : {}) }),
+    }),
+
   /** 从特定画布板发起 V2 AI 生图/加工（main 板同步写云端 ChatThread 与原子闭账本，子画布走本地隔离） */
   runCanvasBoardV2Workflow: (
     projectId: string,
@@ -567,6 +764,7 @@ export const studioApi = {
       readonly promptText?: string;
       readonly operationId?: string;
       readonly localInputPath?: string;
+      readonly referenceElementIds?: readonly string[];
       readonly payload?: Record<string, unknown>;
       readonly targetSubdir?: string;
       readonly baseFilename?: string;
@@ -773,6 +971,11 @@ export const studioApi = {
       reader.readAsDataURL(blob);
     });
   },
+
+  getPreviewAnalysis: (projectId: string) =>
+    daemonFetch<ProjectPreviewAnalysis>(
+      `/projects/${encodeURIComponent(projectId)}/preview-analysis`,
+    ),
 
   getWebPreviewStatus: (projectId: string) =>
     daemonFetch<WebPreviewStatus>(`/projects/${encodeURIComponent(projectId)}/web-preview/status`),
@@ -1699,6 +1902,95 @@ export const studioApi = {
         method: "POST",
         body: JSON.stringify(payload),
       },
+    ),
+
+  discoverVideoMedia: (projectId: string, params?: { readonly boardId?: string; readonly page?: number; readonly pageSize?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.boardId) q.set("boardId", params.boardId);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("pageSize", String(params.pageSize));
+    const suffix = q.toString() ? `?${q.toString()}` : "";
+    return daemonFetch<VideoMediaDiscoveryResult>(
+      `/projects/${encodeURIComponent(projectId)}/videos/media-catalog${suffix}`,
+    );
+  },
+
+  listVideoProjects: (projectId: string) =>
+    daemonFetch<{
+      readonly projects: ReadonlyArray<{
+        readonly slug: string;
+        readonly title: string;
+        readonly revision: number;
+        readonly locales: readonly string[];
+        readonly provenance: VideoProjectDocument["provenance"];
+        readonly updatedAt: string;
+      }>;
+      readonly jobs: readonly VideoJobRecord[];
+    }>(`/projects/${encodeURIComponent(projectId)}/videos`),
+
+  getVideoProject: (projectId: string, slug: string) =>
+    daemonFetch<{
+      readonly project: VideoProjectDocument;
+      readonly shotPlan: ShotPlanDocument;
+      readonly performance: PerformanceSpecDocument;
+      readonly slots: SlotRegistryDocument;
+      readonly overlays: Readonly<Record<string, LocaleOverlayDocument>>;
+      readonly staleAssets: ReadonlyArray<{
+        readonly uri: string;
+        readonly pinnedSha256: string;
+        readonly currentSha256: string;
+      }>;
+      readonly jobs: readonly VideoJobRecord[];
+    }>(`/projects/${encodeURIComponent(projectId)}/videos/${encodeURIComponent(slug)}`),
+
+  patchVideoProject: (
+    projectId: string,
+    slug: string,
+    payload: { readonly expectedRevision: number; readonly ops: readonly VideoProjectPatchOp[] },
+  ) =>
+    daemonFetch<{ readonly project: VideoProjectDocument }>(
+      `/projects/${encodeURIComponent(projectId)}/videos/${encodeURIComponent(slug)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
+
+  startVideoJob: (
+    projectId: string,
+    slug: string,
+    payload?: {
+      readonly kind?: "render" | "audit";
+      readonly locales?: readonly string[];
+      readonly quality?: VideoQualityPreset;
+      readonly audit?: boolean;
+    },
+  ) =>
+    daemonFetch<{ readonly job: VideoJobRecord }>(
+      `/projects/${encodeURIComponent(projectId)}/videos/${encodeURIComponent(slug)}/jobs`,
+      { method: "POST", body: JSON.stringify(payload ?? {}) },
+    ),
+
+  getVideoJob: (projectId: string, jobId: string) =>
+    daemonFetch<{ readonly job: VideoJobRecord }>(
+      `/projects/${encodeURIComponent(projectId)}/videos/jobs/${encodeURIComponent(jobId)}`,
+    ),
+
+  cancelVideoJob: (projectId: string, jobId: string) =>
+    daemonFetch<{ readonly job: VideoJobRecord }>(
+      `/projects/${encodeURIComponent(projectId)}/videos/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST", body: JSON.stringify({}) },
+    ),
+
+  attachVideoToCanvas: (
+    projectId: string,
+    slug: string,
+    payload?: { readonly locale?: string; readonly boardId?: string; readonly revisionId?: string },
+  ) =>
+    daemonFetch<{
+      readonly boardId: string;
+      readonly elementId: string;
+      readonly videoCasSha256: string;
+    }>(
+      `/projects/${encodeURIComponent(projectId)}/videos/${encodeURIComponent(slug)}/attach-to-canvas`,
+      { method: "POST", body: JSON.stringify(payload ?? {}) },
     ),
 
   subscribeEvents(

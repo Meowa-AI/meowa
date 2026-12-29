@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { isProjectTrustedToRun } from "../../shared/contracts.js";
 import type { StartWebPreviewRequest, WebPlaytestStep } from "../../shared/web-preview.js";
 import type { ProjectRegistry } from "../workspace/projects.js";
+import { analyzeProjectPreviewCapabilities } from "./project-preview-analyzer.js";
 import type { WebPreviewManager } from "./web-preview-service.js";
 
 export interface RegisterWebPreviewRoutesOptions {
@@ -15,6 +16,16 @@ export function registerWebPreviewRoutes(
   options: RegisterWebPreviewRoutesOptions,
 ): void {
   const { projects, webPreviews } = options;
+
+  // 纯只读项目预览能力自动分析接口（供游戏预览标签页自动识别 Web / Godot 与候选目录）
+  app.get<{ Params: { projectId: string } }>(
+    "/projects/:projectId/preview-analysis",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      return analyzeProjectPreviewCapabilities(project);
+    },
+  );
 
   app.get<{ Params: { projectId: string } }>(
     "/projects/:projectId/web-preview/status",

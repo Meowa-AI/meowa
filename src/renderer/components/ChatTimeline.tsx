@@ -18,8 +18,10 @@ import {
   Wrench,
 } from "lucide-react";
 import type { ThreadItem, TurnCheckpointInfo } from "../../shared/contracts.js";
+import { formatAttachmentSize } from "../../shared/prompt-attachments.js";
 import { useStudioPreferences } from "../i18n.js";
 import { ChatMarkdown } from "./ChatMarkdown.js";
+import { VideoDeliverableCard } from "./VideoDeliverableCard.js";
 
 type UserItem = Extract<ThreadItem, { type: "userMessage" }>;
 type AssistantItem = Extract<ThreadItem, { type: "assistantMessage" }>;
@@ -164,10 +166,13 @@ function dominantAction(tools: readonly ToolItem[]): ToolAction {
 }
 
 export interface ChatTimelineProps {
+  readonly projectId?: string;
   readonly items: readonly ThreadItem[];
   readonly onRequestUndo: (checkpoint: TurnCheckpointInfo) => void;
   /** 点击变更文件清单中的路径时跳转到右侧 Git Diff 审阅视图 */
   readonly onOpenFileDiff?: (relPath: string) => void;
+  /** 点击视频审片卡快捷修改按钮时回填对话输入框 */
+  readonly onInsertChatPrompt?: (prompt: string) => void;
 }
 
 export function ChatTimeline(props: ChatTimelineProps): React.ReactElement {
@@ -177,21 +182,38 @@ export function ChatTimeline(props: ChatTimelineProps): React.ReactElement {
       {turns.map((turn, index) => (
         <TurnView
           key={turn.key}
+          projectId={props.projectId}
           turn={turn}
           isLast={index === turns.length - 1}
           onRequestUndo={props.onRequestUndo}
           onOpenFileDiff={props.onOpenFileDiff}
+          onInsertChatPrompt={props.onInsertChatPrompt}
         />
       ))}
     </>
   );
 }
 
+/** 从本轮视频工具输出预览中提取持久化任务 ID（vjob_*），自动挂载审片交付卡 */
+function extractVideoJobIdsFromTools(tools: readonly ToolItem[]): readonly string[] {
+  const ids = new Set<string>();
+  for (const t of tools) {
+    if (!t.outputPreview) continue;
+    const matches = t.outputPreview.match(/\bvjob_[a-z0-9]+_[a-f0-9]{8}\b/gu);
+    if (matches) {
+      for (const m of matches) ids.add(m);
+    }
+  }
+  return [...ids];
+}
+
 function TurnView(props: {
+  readonly projectId?: string;
   readonly turn: ChatTurn;
   readonly isLast: boolean;
   readonly onRequestUndo: (checkpoint: TurnCheckpointInfo) => void;
   readonly onOpenFileDiff?: (relPath: string) => void;
+  readonly onInsertChatPrompt?: (prompt: string) => void;
 }): React.ReactElement {
   const { dict } = useStudioPreferences();
   const { turn } = props;
@@ -214,6 +236,7 @@ function TurnView(props: {
 
   const lastAssistant = turn.assistants.at(-1);
   const checkpoint = [...turn.assistants].reverse().find((a) => a.checkpoint)?.checkpoint;
+  const videoJobIds = extractVideoJobIdsFromTools(turn.tools);
 
   return (
     <div className="group/turn space-y-3">
@@ -231,21 +254,36 @@ function TurnView(props: {
             {turn.user.attachments && turn.user.attachments.length > 0 ? (
               <div className="mb-2 flex flex-wrap gap-1.5">
                 {turn.user.attachments.map((att) =>
-                  att.previewDataUrl ? (
+                  att.kind === "image" && att.previewDataUrl ? (
                     <img
                       key={att.id}
                       src={att.previewDataUrl}
                       alt={att.name}
+                      title={att.name}
                       className="max-h-32 max-w-[180px] rounded-lg border object-cover"
                       style={{ borderColor: "var(--ui-border)" }}
                     />
                   ) : (
                     <span
                       key={att.id}
-                      className="rounded border px-2 py-0.5 text-[11px]"
-                      style={{ borderColor: "var(--ui-border)", color: "var(--ui-text-secondary)" }}
+                      title={att.name}
+                      className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px]"
+                      style={{
+                        backgroundColor: "var(--ui-bg-surface)",
+                        borderColor: "var(--ui-border)",
+                        color: "var(--ui-text-secondary)",
+                      }}
                     >
-                      {att.name}
+                      <FileText className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.5} />
+                      <span className="truncate">{att.name}</span>
+                      {att.sizeBytes !== undefined ? (
+                        <span
+                          className="shrink-0 text-[10.5px] tabular-nums"
+                          style={{ color: "var(--ui-text-muted)" }}
+                        >
+                          {formatAttachmentSize(att.sizeBytes)}
+                        </span>
+                      ) : null}
                     </span>
                   ),
                 )}
@@ -318,6 +356,20 @@ function TurnView(props: {
           ) : null}
         </div>
       ))}
+
+      {/* 视频剪辑 Agent 交付审片卡（支持双语播放、四态质检、审校图与一键回写画布） */}
+      {props.projectId && videoJobIds.length > 0 ? (
+        <div className="space-y-2.5">
+          {videoJobIds.map((jobId) => (
+            <VideoDeliverableCard
+              key={jobId}
+              projectId={props.projectId!}
+              jobId={jobId}
+              onInsertChatPrompt={props.onInsertChatPrompt}
+            />
+          ))}
+        </div>
+      ) : null}
 
       {/* 进行中状态行：即使已有部分引导文字，只要仍在流式或执行工具就始终展示当前活动阶段，避免假死错觉 */}
       {running ? (

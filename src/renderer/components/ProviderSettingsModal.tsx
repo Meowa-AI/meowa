@@ -1,6 +1,6 @@
 // 统一设置中心弹窗：涵盖四大本地 BYOS 编程 Agent、BYOK 模型网关以及外部标准 MCP 连接配置
 import React, { useEffect, useState } from "react";
-import { Cloud, Cpu, Download, Gamepad2, Globe, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { BookOpen, Cloud, Cpu, Download, Gamepad2, Globe, KeyRound, Plug, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import type {
   AgentRuntimeStatus,
   ExternalMcpServerStatus,
@@ -9,6 +9,7 @@ import type { MeowaCloudAccountStatus } from "../../shared/cloud-v2-contract.js"
 import type {
   ModelOAuthOperationStatus,
   ModelProviderSummary,
+  ProjectState,
   SaveCustomProviderRequest,
 } from "../../shared/contracts.js";
 import type { GodotEngineSettingsStatus } from "../../shared/godot.js";
@@ -21,12 +22,26 @@ import type {
 import { studioApi } from "../api.js";
 import { useStudioPreferences } from "../i18n.js";
 import { canSignInWithMeowaAccount, signInWithMeowaAccount } from "../meowa-account.js";
+import { HarnessPipelineAndSkillsPanel } from "./HarnessPipelineAndSkillsPanel.js";
 
-type SettingsTab = "cloud" | "agents" | "providers" | "mcp" | "engines" | "network";
+export type ProviderSettingsTab =
+  | "cloud"
+  | "agents"
+  | "providers"
+  | "mcp"
+  | "skills"
+  | "engines"
+  | "network";
 
 interface ProviderSettingsModalProps {
   readonly open: boolean;
   readonly providers: readonly ModelProviderSummary[];
+  /** 可选默认定位的设置页签（例如点击左侧栏「Meowa Skill」时直达 skills 页签） */
+  readonly initialTab?: ProviderSettingsTab;
+  /** 当前打开的游戏项目（供「技能管家」执行项目作用域安装/更新） */
+  readonly activeProject?: ProjectState | null;
+  readonly workspaceRevision?: number;
+  readonly onWorkspaceChanged?: () => void;
   readonly onClose: () => void;
   readonly onUpdated: (nextProviders: readonly ModelProviderSummary[]) => void;
 }
@@ -34,10 +49,26 @@ interface ProviderSettingsModalProps {
 export function ProviderSettingsModal(
   props: ProviderSettingsModalProps,
 ): React.ReactElement | null {
-  const { open, providers, onClose, onUpdated } = props;
+  const {
+    open,
+    providers,
+    initialTab = "agents",
+    activeProject = null,
+    workspaceRevision = 0,
+    onWorkspaceChanged,
+    onClose,
+    onUpdated,
+  } = props;
   const { dict, theme, locale } = useStudioPreferences();
 
-  const [tab, setTab] = useState<SettingsTab>("agents");
+  const [tab, setTab] = useState<ProviderSettingsTab>(initialTab);
+
+  // 每次弹窗打开时对齐外部指定的默认页签
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+    }
+  }, [initialTab, open]);
   const [runtimes, setRuntimes] = useState<readonly AgentRuntimeStatus[]>([]);
   const [pathDrafts, setPathDrafts] = useState<Record<string, string>>({});
   const [mcpServers, setMcpServers] = useState<readonly ExternalMcpServerStatus[]>([]);
@@ -411,6 +442,12 @@ export function ProviderSettingsModal(
             onClick={() => setTab("mcp")}
             icon={<Plug className="h-3.5 w-3.5" />}
             label={dict.providers.tabMcp}
+          />
+          <ModalTabBtn
+            active={tab === "skills"}
+            onClick={() => setTab("skills")}
+            icon={<BookOpen className="h-3.5 w-3.5" />}
+            label={dict.providers.tabSkills}
           />
           <ModalTabBtn
             active={tab === "engines"}
@@ -1531,6 +1568,14 @@ export function ProviderSettingsModal(
                   })}
                 </div>
               </div>
+            </div>
+          ) : tab === "skills" ? (
+            <div className="-m-5 h-[560px]">
+              <HarnessPipelineAndSkillsPanel
+                project={activeProject}
+                workspaceRevision={workspaceRevision}
+                onWorkspaceChanged={onWorkspaceChanged}
+              />
             </div>
           ) : (
             <div className="space-y-3">

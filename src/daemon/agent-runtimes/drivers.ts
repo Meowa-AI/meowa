@@ -30,6 +30,10 @@ import {
   formatApprovalDetailFromArgs,
   type TurnApprovalHandler,
 } from "../agent/approval-broker.js";
+import {
+  formatAttachedFilesPromptBlock,
+  materializePromptAttachments,
+} from "../agent/attachment-materializer.js";
 import { redactSecrets } from "../infra/redact.js";
 import { findMutatingToolTargetForBridge } from "../mcp/mcp-hub.js";
 import { extractMediaAndTruncateOutput } from "../mcp/output-media-extractor.js";
@@ -80,8 +84,12 @@ export interface CliTurnExecutionInput {
   readonly cwdOverride?: string;
   readonly envOverrides?: Readonly<Record<string, string>>;
   readonly prompt: string;
-  /** 用户随本轮指令附带的图片附件 */
+  /** 用户随本轮指令附带的图片与通用文件附件 */
   readonly attachments?: readonly UserPromptAttachment[];
+  /** 是否已由上层 ConversationService 完成附件落盘与 <attached-files> 提示词注入 */
+  readonly attachmentsMaterialized?: boolean;
+  /** 附件 ID 到已落盘绝对路径的映射（供 Codex localImage 直接复用，避免重复写盘） */
+  readonly materializedAttachmentPaths?: ReadonlyMap<string, string>;
   /** 当外部 CLI 历史线程过期重建时注入的上下文交接摘要，防止静默失忆 */
   readonly expiredResumeHandoff?: string;
   readonly developerInstructions?: string;
@@ -213,8 +221,10 @@ async function runClaudeCodeTurn(
 
   try {
     const isReviewMode = input.mode === "review";
-    const hasAttachments = Boolean(input.attachments && input.attachments.length > 0);
-    const useBidirectionalStream = isReviewMode || hasAttachments;
+    const imageAttachments = (input.attachments ?? []).filter((att) => att.kind === "image");
+    const fileAttachments = (input.attachments ?? []).filter((att) => att.kind === "file");
+    const hasImageAttachments = imageAttachments.length > 0;
+    const useBidirectionalStream = isReviewMode || hasImageAttachments;
     const claudeEffort = mapClaudeEffortFlag(input.reasoningLevel);
     const cliArgs: string[] = [
       ...input.executable.prefixArgs,
@@ -265,7 +275,21 @@ async function runClaudeCodeTurn(
       CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
     });
 
-    const fullPrompt = input.prompt;
+    let fullPrompt = input.prompt;
+    // 直接调用驱动（未经过 ConversationService 预落盘）时，将通用文件附件落盘并追加索引区块
+    if (fileAttachments.length > 0 && !input.attachmentsMaterialized) {
+      const materialized = await materializePromptAttachments({
+        attachments: fileAttachments,
+        workspacePath: effectiveCwd,
+        storagePath: input.project.storagePath,
+        conversationId: input.conversationId ?? "standalone",
+        trusted: true,
+      });
+      const attachedBlock = formatAttachedFilesPromptBlock(materialized);
+      if (attachedBlock) {
+        fullPrompt = `${fullPrompt}\n\n${attachedBlock}`;
+      }
+    }
 
     let externalSessionId = input.resumeSessionId;
     let finalResultError: string | undefined;
@@ -435,9 +459,9 @@ async function runClaudeCodeTurn(
     };
 
     if (useBidirectionalStream) {
-      const contentPayload: unknown = hasAttachments
+      const contentPayload: unknown = hasImageAttachments
         ? [
-            ...(input.attachments ?? []).map((att) => ({
+            ...imageAttachments.map((att) => ({
               type: "image",
               source: {
                 type: "base64",
@@ -1430,19 +1454,48 @@ async function runCodexAppServerTurn(
       if (conn.activeTurn) conn.activeTurn.threadId = activeThreadId;
     }
 
-    // 构造多模态输入项（若有图片附件，落盘到 .meowa/local 临时文件后通过 Codex 原生 localImage 传入，回合结束清理）
+    // 构造多模态与文件附件输入项：
+    // - 通用文件（未预落盘时）落盘到 .meowa/local/attachments 并附加 <attached-files> 索引/内联正文；
+    // - 视觉图片通过 Codex 原生 localImage 传入（优先复用上层已落盘路径，否则写临时文件并在回合结束清理）。
+    const codexImageAttachments = (input.attachments ?? []).filter((att) => att.kind === "image");
+    const codexFileAttachments = (input.attachments ?? []).filter((att) => att.kind === "file");
+    if (codexFileAttachments.length > 0 && !input.attachmentsMaterialized) {
+      const materialized = await materializePromptAttachments({
+        attachments: codexFileAttachments,
+        workspacePath: effectiveCwd,
+        storagePath: input.project.storagePath,
+        conversationId: input.conversationId ?? "standalone",
+        trusted: true,
+      });
+      const attachedBlock = formatAttachedFilesPromptBlock(materialized);
+      if (attachedBlock) {
+        effectivePrompt = `${effectivePrompt}\n\n${attachedBlock}`;
+      }
+    }
+
     const turnInputItems: Array<Record<string, unknown>> = [
       { type: "text", text: effectivePrompt, text_elements: [] },
     ];
-    if (input.attachments && input.attachments.length > 0) {
+    if (codexImageAttachments.length > 0) {
       const localDir = path.join(effectiveCwd, PROJECT_PATHS.localTransientDir);
-      await mkdir(localDir, { recursive: true });
-      for (const att of input.attachments) {
+      let createdLocalDir = false;
+      for (const att of codexImageAttachments) {
+        const reusedPath = input.materializedAttachmentPaths?.get(att.id);
+        if (reusedPath) {
+          turnInputItems.push({ type: "localImage", path: reusedPath });
+          continue;
+        }
+        if (!createdLocalDir) {
+          await mkdir(localDir, { recursive: true });
+          createdLocalDir = true;
+        }
         const ext = att.mimeType.includes("jpeg") || att.mimeType.includes("jpg")
           ? "jpg"
           : att.mimeType.includes("webp")
             ? "webp"
-            : "png";
+            : att.mimeType.includes("gif")
+              ? "gif"
+              : "png";
         const filePath = path.join(localDir, `codex-att-${randomUUID()}.${ext}`);
         await writeFile(filePath, Buffer.from(att.base64Data, "base64"));
         tempAttachmentFiles.push(filePath);
@@ -1811,20 +1864,47 @@ async function runAntigravityAcpTurn(
       }
     }
 
-    const basePrompt =
+    let basePrompt =
       input.developerInstructions && !input.resumeSessionId
         ? `${input.developerInstructions}\n\n---\n\n${input.prompt}`
         : input.prompt;
+    if (input.attachments && input.attachments.length > 0 && !input.attachmentsMaterialized) {
+      const materialized = await materializePromptAttachments({
+        attachments: input.attachments,
+        workspacePath: effectiveCwd,
+        storagePath: input.project.storagePath,
+        conversationId: input.conversationId ?? "standalone",
+        trusted: true,
+      });
+      const attachedBlock = formatAttachedFilesPromptBlock(materialized);
+      if (attachedBlock) {
+        basePrompt = `${basePrompt}\n\n${attachedBlock}`;
+      }
+    }
     const promptText =
       input.mode === "plan"
         ? `[PLAN MODE - READ ONLY]\nDo not edit files or run mutating commands.\n\n${basePrompt}`
         : basePrompt;
 
+    const promptCaps = (agentCaps.promptCapabilities ?? {}) as Record<string, unknown>;
+    const acpImages = (input.attachments ?? []).filter((att) => att.kind === "image");
+    const acpPromptBlocks: Array<Record<string, unknown>> =
+      promptCaps.image === true && acpImages.length > 0
+        ? [
+            ...acpImages.map((att) => ({
+              type: "image",
+              data: att.base64Data,
+              mimeType: att.mimeType,
+            })),
+            { type: "text", text: promptText },
+          ]
+        : [{ type: "text", text: promptText }];
+
     await rpcCall(
       "session/prompt",
       {
         sessionId,
-        prompt: [{ type: "text", text: promptText }],
+        prompt: acpPromptBlocks,
       },
       Number.POSITIVE_INFINITY,
     );
@@ -1858,10 +1938,23 @@ async function runOpenCodeTurn(input: CliTurnExecutionInput): Promise<CliTurnExe
     cliArgs.push("--session", input.resumeSessionId);
   }
 
-  const basePrompt =
+  let basePrompt =
     input.developerInstructions && !input.resumeSessionId
       ? `${input.developerInstructions}\n\n---\n\n${input.prompt}`
       : input.prompt;
+  if (input.attachments && input.attachments.length > 0 && !input.attachmentsMaterialized) {
+    const materialized = await materializePromptAttachments({
+      attachments: input.attachments,
+      workspacePath: effectiveCwd,
+      storagePath: input.project.storagePath,
+      conversationId: input.conversationId ?? "standalone",
+      trusted: true,
+    });
+    const attachedBlock = formatAttachedFilesPromptBlock(materialized);
+    if (attachedBlock) {
+      basePrompt = `${basePrompt}\n\n${attachedBlock}`;
+    }
+  }
   const promptText =
     input.mode === "plan"
       ? `[PLAN MODE - READ ONLY] Explore only, do not write files.\n\n${basePrompt}`

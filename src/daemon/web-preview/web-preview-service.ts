@@ -60,6 +60,26 @@ async function allocateFreeLoopbackPort(): Promise<number> {
   });
 }
 
+/** 清洗 ANSI 转义并优先保留错误首行与关键报错信息，避免仅截断出堆栈尾部 */
+function formatDevServerStderrSummary(raw: string, maxLength = 420): string {
+  // eslint-disable-next-line no-control-regex
+  const clean = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/gu, "").trim();
+  if (!clean) return "";
+  const lines = clean
+    .split(/\r?\n/u)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  // 优先提取包含明确错误关键词或非堆栈帧（不以 "at " 开头）的关键行
+  const meaningful = lines.filter(
+    (line) =>
+      !/^at\s+/u.test(line) &&
+      !/^Node\.js v/iu.test(line),
+  );
+  const picked = (meaningful.length > 0 ? meaningful : lines).slice(0, 6).join(" | ");
+  if (picked.length <= maxLength) return picked;
+  return `${picked.slice(0, maxLength - 1)}…`;
+}
+
 async function waitForDevServerReady(params: {
   readonly getCandidateUrls: () => readonly string[];
   readonly child: ChildProcess;
@@ -70,8 +90,8 @@ async function waitForDevServerReady(params: {
   const deadline = Date.now() + timeoutMs;
   let exitReason: string | null = null;
   const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
-    const tail = params.getRecentStderr().trim().slice(-400);
-    exitReason = `Dev server exited prematurely (code=${String(code)}, signal=${String(sig)})${tail ? `: ${tail}` : ""}`;
+    const summary = formatDevServerStderrSummary(params.getRecentStderr());
+    exitReason = `Dev server exited prematurely (code=${String(code)}, signal=${String(sig)})${summary ? `: ${summary}` : ""}`;
   };
   params.child.once("exit", onExit);
 
@@ -90,9 +110,9 @@ async function waitForDevServerReady(params: {
       }
       await new Promise((r) => setTimeout(r, 200));
     }
-    const tail = params.getRecentStderr().trim().slice(-400);
+    const summary = formatDevServerStderrSummary(params.getRecentStderr());
     throw new Error(
-      `Timed out waiting for dev server at ${params.getCandidateUrls().join(" / ")}${tail ? `: ${tail}` : ""}`,
+      `Timed out waiting for dev server at ${params.getCandidateUrls().join(" / ")}${summary ? `: ${summary}` : ""}`,
     );
   } finally {
     params.child.off("exit", onExit);

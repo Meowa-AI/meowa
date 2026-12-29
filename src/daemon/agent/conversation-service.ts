@@ -34,7 +34,19 @@ import {
   type TurnCacheTelemetry,
   type UserPromptAttachment,
 } from "../../shared/contracts.js";
+import {
+  classifyPromptAttachment,
+  estimateBase64ByteSize,
+  MAX_PROMPT_ATTACHMENT_BASE64_CHARS,
+  MAX_PROMPT_ATTACHMENTS,
+  MAX_PROMPT_ATTACHMENTS_TOTAL_BASE64_CHARS,
+} from "../../shared/prompt-attachments.js";
 import type { RuntimeEventBus } from "../../shared/events.js";
+import {
+  cleanupConversationAttachments,
+  formatAttachedFilesPromptBlock,
+  materializePromptAttachments,
+} from "./attachment-materializer.js";
 import {
   AgentApprovalBroker,
   classifyApprovalKindByToolName,
@@ -558,6 +570,7 @@ export class ConversationService {
     projectMap.delete(conversationId);
     const filePath = path.join(project.storagePath, "conversations", `${conversationId}.json`);
     await rm(filePath, { force: true }).catch(() => undefined);
+    await cleanupConversationAttachments(project.workspacePath, project.storagePath, conversationId);
     return true;
   }
 
@@ -659,7 +672,7 @@ export class ConversationService {
   /**
    * 提交用户提示词并执行流式 Agent 回合（自动路由至内置 Pi BYOK 或四大本地 BYOS CLI 驱动）：
    * - 若当前会话正在运行中：优先尝试通过 Codex `turn/steer` 中途纠偏，否则自动入队等待当前回合结束后无缝续跑；
-   * - 支持图片附件（粘贴截图/拖放）随本轮消息透传给模型。
+   * - 支持任意文件与图片附件（添加按钮/粘贴/拖放）安全落盘并随本轮消息透传给模型。
    */
   async submitPrompt(input: {
     readonly projectId: string;
@@ -671,18 +684,46 @@ export class ConversationService {
     readonly reasoningLevel?: AgentReasoningLevel;
   }): Promise<ConversationDetail> {
     const trimmedPrompt = input.prompt.trim();
-    const attachments = (input.attachments ?? []).filter(
-      (att) =>
-        att &&
-        att.kind === "image" &&
-        typeof att.base64Data === "string" &&
-        att.base64Data.length > 0 &&
-        att.base64Data.length <= 16 * 1024 * 1024,
-    );
+    const rawAttachments = Array.isArray(input.attachments) ? input.attachments : [];
+    const attachments: UserPromptAttachment[] = [];
+    let totalBase64Chars = 0;
+    for (const att of rawAttachments) {
+      if (!att || (att.kind !== "image" && att.kind !== "file")) continue;
+      if (typeof att.base64Data !== "string") continue;
+      if (att.base64Data.length > MAX_PROMPT_ATTACHMENT_BASE64_CHARS) {
+        throw new Error(`附件「${att.name || "file"}」超过单文件 20 MB 大小限制`);
+      }
+      const classified = classifyPromptAttachment(att.name, att.mimeType);
+      // 非视觉栅格图片（例如 SVG）自动归类为通用 file，防止上游视觉接口拒收
+      const resolvedKind: "image" | "file" =
+        att.kind === "image" && classified.kind === "image" ? "image" : "file";
+      if (resolvedKind === "image" && att.base64Data.length === 0) continue;
+      if (attachments.length >= MAX_PROMPT_ATTACHMENTS) {
+        throw new Error(`单条消息最多附加 ${String(MAX_PROMPT_ATTACHMENTS)} 个文件`);
+      }
+      totalBase64Chars += att.base64Data.length;
+      if (totalBase64Chars > MAX_PROMPT_ATTACHMENTS_TOTAL_BASE64_CHARS) {
+        throw new Error("单条消息全部附件总体积超过 36 MB 限制");
+      }
+      const sizeBytes =
+        typeof att.sizeBytes === "number" && Number.isFinite(att.sizeBytes) && att.sizeBytes >= 0
+          ? Math.round(att.sizeBytes)
+          : estimateBase64ByteSize(att.base64Data);
+      attachments.push({
+        id: typeof att.id === "string" && att.id.trim() ? att.id : randomUUID(),
+        kind: resolvedKind,
+        name: classified.name,
+        mimeType: classified.mimeType,
+        sizeBytes,
+        base64Data: att.base64Data,
+      });
+    }
     if (!trimmedPrompt && attachments.length === 0) {
       throw new Error("提示词内容不能为空");
     }
-    const effectiveUserText = trimmedPrompt || "[图片附件]";
+    const effectiveUserText =
+      trimmedPrompt ||
+      (attachments.every((att) => att.kind === "image") ? "[图片附件]" : "[文件附件]");
 
     // 运行中发送消息：支持 Codex 原生 turn/steer 中途纠偏或自动排队续跑，不再直接报错中断体验
     if (this.#activeAbortControllers.has(input.conversationId)) {
@@ -803,8 +844,9 @@ export class ConversationService {
                 kind: att.kind,
                 name: att.name,
                 mimeType: att.mimeType,
-                // 仅在数据适中时内联缩略预览，避免会话 JSON 体积爆炸
-                ...(att.base64Data.length <= 2 * 1024 * 1024
+                ...(att.sizeBytes !== undefined ? { sizeBytes: att.sizeBytes } : {}),
+                // 仅图片且体积适中时内联缩略预览，避免会话 JSON 体积爆炸
+                ...(att.kind === "image" && att.base64Data.length <= 2 * 1024 * 1024
                   ? { previewDataUrl: `data:${att.mimeType};base64,${att.base64Data}` }
                   : {}),
               })),
@@ -1117,9 +1159,30 @@ export class ConversationService {
         : null;
       abortController.signal.throwIfAborted();
 
+      // 若本轮附带文件或图片，先安全落盘至受控目录并附加 <attached-files> 索引/小文本正文（不改动静态系统提示词）
+      let promptWithAttachments = params.rawPrompt;
+      let materializedAttachmentPaths: ReadonlyMap<string, string> | undefined;
+      if (params.attachments && params.attachments.length > 0) {
+        const materialized = await materializePromptAttachments({
+          attachments: params.attachments,
+          workspacePath: executionProject.workspacePath,
+          storagePath: project.storagePath,
+          conversationId: rec.id,
+          trusted,
+        });
+        const attachedBlock = formatAttachedFilesPromptBlock(materialized);
+        if (attachedBlock) {
+          promptWithAttachments = `${promptWithAttachments}\n\n${attachedBlock}`;
+        }
+        materializedAttachmentPaths = new Map(
+          materialized.map((entry) => [entry.id, entry.absolutePath]),
+        );
+      }
+      abortController.signal.throwIfAborted();
+
       // 仅在真正必要（Plan 模式、Undo 回滚提醒、跨运行时交接）时追加极简信封，常规对话零额外提示词包装
       const envelopedUserPrompt = wrapUserPromptWithTurnEnvelope({
-        rawUserPrompt: params.rawPrompt,
+        rawUserPrompt: promptWithAttachments,
         mode,
         previousMode: params.previousMode,
         restoreNoticeCommitSeq: params.restoreNoticeSeq,
@@ -1153,6 +1216,9 @@ export class ConversationService {
           rec,
           prompt: envelopedUserPrompt,
           ...(params.attachments ? { attachments: params.attachments } : {}),
+          ...(materializedAttachmentPaths
+            ? { attachmentsMaterialized: true, materializedAttachmentPaths }
+            : {}),
           ...(expiredResumeHandoff ? { expiredResumeHandoff } : {}),
           mode,
           approvalHandler,
@@ -1312,6 +1378,8 @@ export class ConversationService {
     readonly rec: StoredConversationRecord;
     readonly prompt: string;
     readonly attachments?: readonly UserPromptAttachment[];
+    readonly attachmentsMaterialized?: boolean;
+    readonly materializedAttachmentPaths?: ReadonlyMap<string, string>;
     readonly expiredResumeHandoff?: string;
     readonly mode: PromptMode;
     readonly approvalHandler?: TurnApprovalHandler;
@@ -1438,6 +1506,10 @@ export class ConversationService {
         envOverrides: safeEnvOverrides,
         prompt: params.prompt,
         ...(params.attachments ? { attachments: params.attachments } : {}),
+        ...(params.attachmentsMaterialized ? { attachmentsMaterialized: true } : {}),
+        ...(params.materializedAttachmentPaths
+          ? { materializedAttachmentPaths: params.materializedAttachmentPaths }
+          : {}),
         ...(params.expiredResumeHandoff ? { expiredResumeHandoff: params.expiredResumeHandoff } : {}),
         reasoningLevel: params.rec.reasoningLevel,
         mode: params.mode,
@@ -1765,9 +1837,11 @@ export class ConversationService {
     });
 
     try {
+      // 仅将视觉栅格图片作为 Pi SDK 多模态 images 传入；通用文件已通过 <attached-files> 落盘与内联透传
+      const imageAttachments = (params.attachments ?? []).filter((att) => att.kind === "image");
       const piImages =
-        params.attachments && params.attachments.length > 0
-          ? params.attachments.map((att) => ({
+        imageAttachments.length > 0
+          ? imageAttachments.map((att) => ({
               type: "image" as const,
               data: att.base64Data,
               mimeType: att.mimeType,

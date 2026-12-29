@@ -3,13 +3,12 @@ import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 
 import {
   ArrowUp,
   ChevronRight,
-  ClipboardList,
+  FileText,
   FolderOpen,
-  ImagePlus,
-  Images,
-  LayoutDashboard,
+  GitBranch,
   Loader2,
-  Package,
+  PanelRightOpen,
+  Plus,
   ShieldAlert,
   Square,
   X,
@@ -36,6 +35,14 @@ import {
 } from "../shared/contracts.js";
 import type { CloudCanvasProjectSummary } from "../shared/cloud-v2-contract.js";
 import {
+  classifyPromptAttachment,
+  estimateBase64ByteSize,
+  formatAttachmentSize,
+  MAX_PROMPT_ATTACHMENT_BYTES,
+  MAX_PROMPT_ATTACHMENTS,
+  MAX_PROMPT_ATTACHMENTS_TOTAL_BYTES,
+} from "../shared/prompt-attachments.js";
+import {
   MEOWA_COMMUNITY_CHANNELS,
   MEOWA_WEB_PAGES,
   resolveCommunitySupportUrl,
@@ -51,16 +58,16 @@ import {
   type ProjectDeleteTarget,
 } from "./components/ProjectDeleteModal.js";
 import { canSignInWithMeowaAccount, signInWithMeowaAccount } from "./meowa-account.js";
+import type { ProviderSettingsTab } from "./components/ProviderSettingsModal.js";
 import type {
-  WorkbenchFocusRequest,
-  WorkbenchPageTab,
+  WorkbenchOpenRequest,
   WorkbenchTabId,
 } from "./components/WorkbenchPanel.js";
+import type { WorkbenchPageId } from "./components/workbench-tabs.js";
 import { ChatTimeline } from "./components/ChatTimeline.js";
 import {
   buildSlashCommands,
   ComposerAutocompletePopover,
-  ContextWindowMeter,
   detectAtMentionQuery,
   detectSlashCommandQuery,
   filterWorkspaceFiles,
@@ -77,12 +84,6 @@ import {
 import { UndoConfirmModal } from "./components/UndoConfirmModal.js";
 
 // 非首屏重型工作台与设置面板按需懒加载，显著减小首屏 JS 体积并加快冷启动首帧渲染
-const GameDesignerView = lazy(() =>
-  import("./components/GameDesignerView.js").then((m) => ({ default: m.GameDesignerView })),
-);
-const ExportPublishModal = lazy(() =>
-  import("./components/ExportPublishModal.js").then((m) => ({ default: m.ExportPublishModal })),
-);
 const ProviderSettingsModal = lazy(() =>
   import("./components/ProviderSettingsModal.js").then((m) => ({
     default: m.ProviderSettingsModal,
@@ -111,29 +112,23 @@ export function StudioApp(): React.ReactElement {
   const [homeError, setHomeError] = useState<string | null>(null);
   // 新建项目向导弹窗（连接本地工程 / 立项 / 原型 / 模板）
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
-  // 打开了立项视图（策划 Agent）的项目 ID 集合；按项目记忆，切换标签后回来仍停留在立项视图
-  const [plannerOpenIds, setPlannerOpenIds] = useState<ReadonlySet<string>>(() => new Set());
-  const setPlannerOpen = useCallback((projectId: string, open: boolean) => {
-    setPlannerOpenIds((prev) => {
-      if (prev.has(projectId) === open) return prev;
-      const next = new Set(prev);
-      if (open) next.add(projectId);
-      else next.delete(projectId);
-      return next;
-    });
-  }, []);
   const [providersOpen, setProvidersOpen] = useState(false);
-  // Version B 侧栏折叠状态（240px ↔ 56px）
+  const [settingsInitialTab, setSettingsInitialTab] = useState<ProviderSettingsTab>("agents");
+  const openSettingsModal = useCallback((tab: ProviderSettingsTab = "agents") => {
+    setSettingsInitialTab(tab);
+    setProvidersOpen(true);
+  }, []);
   // 项目内左侧图标栏：默认收起为 60px 纯图标，展开状态持久化
   const [railExpanded, setRailExpanded] = useState<boolean>(readInitialRailExpanded);
-  // 由图标栏在右侧工作台打开的页面 Tab（按打开顺序）与外部切换请求
-  const [openPageTabs, setOpenPageTabs] = useState<readonly ProjectPageTabId[]>([]);
-  const [workbenchFocus, setWorkbenchFocus] = useState<WorkbenchFocusRequest | null>(null);
+  // 向右侧动态多标签工作台下发的打开/聚焦请求（画布 / 预览 / 策划立项 / 变更 / 页面）
+  const [workbenchOpenRequest, setWorkbenchOpenRequest] = useState<WorkbenchOpenRequest | null>(
+    null,
+  );
+  const workbenchReqNonceRef = useRef(0);
   // 云端账号展示名（取邮箱前缀；未登录为 null），用于图标栏底部账号入口
   const [accountName, setAccountName] = useState<string | null>(null);
   // 图标栏账号按钮发起的 Meowa 账号登录是否进行中
   const [accountSigningIn, setAccountSigningIn] = useState(false);
-  const [publishOpen, setPublishOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ProjectDeleteTarget | null>(null);
   // 本地守护进程运行健康状态（崩溃或断开时显示一键重启恢复横幅，并在重启就绪后重建 SSE 连接）
   const [daemonDownError, setDaemonDownError] = useState<string | null>(null);
@@ -178,6 +173,8 @@ export function StudioApp(): React.ReactElement {
 
   const [promptInput, setPromptInput] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<readonly UserPromptAttachment[]>([]);
+  const pendingAttachmentsRef = useRef(pendingAttachments);
+  pendingAttachmentsRef.current = pendingAttachments;
   const [cancellingTurn, setCancellingTurn] = useState(false);
   const [compactingThread, setCompactingThread] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -190,13 +187,67 @@ export function StudioApp(): React.ReactElement {
   // 按会话 ID 隔离保存未发送草稿，切换会话或项目标签时不串文本
   const draftsByConvRef = useRef<Record<string, string>>({});
   const lastDraftConvIdRef = useRef<string | null>(null);
-  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   // 访问权限模式：仅保留「请求审查」与「完全访问」，默认请求审查并持久化用户偏好
   const [accessMode, setAccessMode] = useState<AgentAccessMode>(readInitialAccessMode);
   const [chatError, setChatError] = useState<string | null>(null);
+  // 右侧工作台默认收起，可点击顶部按钮或按 Ctrl+\ 展开/收起；首次展开后保持挂载以保活预览与终端
+  const [workbenchOpen, setWorkbenchOpen] = useState(false);
+  const [workbenchEverOpened, setWorkbenchEverOpened] = useState(false);
   const [workbenchMaximized, setWorkbenchMaximized] = useState(false);
+  // 实时预览处于悬浮窗形态时，收起右侧工作台仍保持悬浮窗可见
+  const [previewFloating, setPreviewFloating] = useState(false);
+  const workbenchOpenRef = useRef(workbenchOpen);
+  workbenchOpenRef.current = workbenchOpen;
+
+  const openWorkbench = useCallback(() => {
+    setWorkbenchOpen(true);
+    setWorkbenchEverOpened(true);
+  }, []);
+
+  // 统一向右侧动态多标签工作台派发打开/聚焦指令，并自动展开右侧面板
+  const dispatchWorkbenchRequest = useCallback(
+    (
+      req:
+        | { readonly kind: "new-tab" }
+        | { readonly kind: "canvas"; readonly boardId?: string; readonly title?: string }
+        | { readonly kind: "preview" }
+        | { readonly kind: "planner" }
+        | { readonly kind: "changes"; readonly subTab?: "changes" | "source" | "revisions" }
+        | { readonly kind: "page"; readonly pageId: WorkbenchPageId },
+    ) => {
+      openWorkbench();
+      workbenchReqNonceRef.current += 1;
+      setWorkbenchOpenRequest({ ...req, nonce: workbenchReqNonceRef.current });
+    },
+    [openWorkbench],
+  );
+
+  const closeWorkbench = useCallback(() => {
+    setWorkbenchOpen(false);
+    setWorkbenchMaximized(false);
+  }, []);
+
+  const toggleWorkbench = useCallback(() => {
+    if (workbenchOpenRef.current) {
+      closeWorkbench();
+    } else {
+      openWorkbench();
+    }
+  }, [closeWorkbench, openWorkbench]);
+
+  // 切换底部内嵌终端：右侧工作台收起时自动先展开工作台并打开终端，避免在不可见面板内静默切换
+  const toggleEmbeddedTerminal = useCallback(() => {
+    if (!workbenchOpenRef.current) {
+      openWorkbench();
+      setTerminalOpen(true);
+      return;
+    }
+    setTerminalOpen((v) => !v);
+  }, [openWorkbench]);
+
   // 对话栏宽度（可拖拽分隔条调整，持久化到 localStorage）
   const [chatWidth, setChatWidth] = useState<number>(readInitialChatWidth);
   const [resizingChat, setResizingChat] = useState(false);
@@ -213,7 +264,7 @@ export function StudioApp(): React.ReactElement {
   // 按下分隔条后跟随指针调整对话栏宽度；左右两侧各保留最小可用宽度
   const handleChatResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
     const container = splitContainerRef.current;
-    if (!container || workbenchMaximized) return;
+    if (!container || !workbenchOpen || workbenchMaximized) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     const left = container.getBoundingClientRect().left;
@@ -708,11 +759,11 @@ export function StudioApp(): React.ReactElement {
       if (activeProjectIdRef.current !== readyProject.id) return;
       if (routeHint) {
         if (routeHint.recommendedView === "planner") {
-          setPlannerOpen(readyProject.id, true);
+          dispatchWorkbenchRequest({ kind: "planner" });
+          if (!routeHint.hasEngineFiles) setWorkbenchMaximized(true);
         } else if (routeHint.recommendedView === "canvas" && !routeHint.hasEngineFiles) {
-          setPlannerOpen(readyProject.id, false);
+          dispatchWorkbenchRequest({ kind: "canvas", boardId: "main" });
           setWorkbenchMaximized(true);
-          setWorkbenchFocus((prev) => ({ tab: "canvas", nonce: (prev?.nonce ?? 0) + 1 }));
         }
       }
       setConversations(listRes.conversations);
@@ -730,7 +781,7 @@ export function StudioApp(): React.ReactElement {
         setActiveConversation(created.conversation);
       }
     },
-    [ensureProjectTrusted, setPlannerOpen],
+    [dispatchWorkbenchRequest, ensureProjectTrusted],
   );
 
   // 打开刚创建（新建 / 模板 / Remix）的项目：追加标签并直接使用其初始对话
@@ -763,6 +814,10 @@ export function StudioApp(): React.ReactElement {
         setActiveProject(null);
         setActiveConversation(null);
         setConversations([]);
+        setWorkbenchOpen(false);
+        setWorkbenchEverOpened(false);
+        setWorkbenchMaximized(false);
+        setPreviewFloating(false);
       };
       if (activeTabId !== projectId) {
         // 关闭的是后台标签：若它正是导航页下隐藏挂载的工作台项目，一并卸载
@@ -800,15 +855,15 @@ export function StudioApp(): React.ReactElement {
     }
   };
 
-  // 新建项目向导 →「立项」：新建空白项目并直接进入策划 Agent 立项视图
+  // 新建项目向导 →「立项」：新建空白项目并在右侧工作台标签页直接打开策划 Agent 立项页
   const handleStartPlanning = async () => {
     if (creatingProject) return;
     setCreatingProject(true);
     setHomeError(null);
     try {
       const res = await studioApi.createProject({});
-      setPlannerOpen(res.project.id, true);
       openCreatedProject(res.project, res.initialConversation);
+      dispatchWorkbenchRequest({ kind: "planner" });
       setNewProjectDialogOpen(false);
     } catch (err) {
       setNewProjectDialogOpen(false);
@@ -1001,7 +1056,7 @@ export function StudioApp(): React.ReactElement {
     if (creatingProject) return;
     const modelRef = parseSelectedModel();
     if (!modelRef) {
-      setProvidersOpen(true);
+      openSettingsModal("agents");
       return;
     }
     setCreatingProject(true);
@@ -1032,33 +1087,99 @@ export function StudioApp(): React.ReactElement {
     }
   };
 
-  /** 将粘贴板/拖放/选择框中的图片文件读取为 Base64 附件（单张 <= 10 MiB，最多 4 张） */
-  const addImageFilesToAttachments = useCallback(async (files: readonly File[]) => {
-    const images = files.filter((f) => f.type.startsWith("image/") && f.size <= 10 * 1024 * 1024);
-    if (images.length === 0) return;
-    const loaded: UserPromptAttachment[] = [];
-    for (const file of images.slice(0, 4)) {
-      const dataUrl = await new Promise<string | null>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
-        reader.onerror = () => resolve(null);
-        reader.readAsDataURL(file);
-      });
-      if (!dataUrl) continue;
-      const commaIdx = dataUrl.indexOf(",");
-      if (commaIdx < 0) continue;
-      loaded.push({
-        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        kind: "image",
-        name: file.name || "pasted-image.png",
-        mimeType: file.type || "image/png",
-        base64Data: dataUrl.slice(commaIdx + 1),
-      });
-    }
-    if (loaded.length > 0) {
-      setPendingAttachments((prev) => [...prev, ...loaded].slice(0, 4));
-    }
-  }, []);
+  /** 将选择框、拖放或粘贴板中的任意文件（含图片）读取为 Base64 附件（单文件 <= 20 MiB，总计 <= 36 MiB，最多 8 个） */
+  const addFilesToAttachments = useCallback(
+    async (files: readonly File[]) => {
+      if (files.length === 0) return;
+      const existing = pendingAttachmentsRef.current;
+      let remainingSlots = Math.max(0, MAX_PROMPT_ATTACHMENTS - existing.length);
+      let accumulatedBytes = existing.reduce(
+        (sum, att) => sum + (att.sizeBytes ?? estimateBase64ByteSize(att.base64Data)),
+        0,
+      );
+
+      const loaded: UserPromptAttachment[] = [];
+      const oversizedNames: string[] = [];
+      const unreadableNames: string[] = [];
+      let hitCountLimit = false;
+
+      for (const file of files) {
+        if (remainingSlots <= 0) {
+          hitCountLimit = true;
+          break;
+        }
+        if (
+          file.size > MAX_PROMPT_ATTACHMENT_BYTES ||
+          accumulatedBytes + file.size > MAX_PROMPT_ATTACHMENTS_TOTAL_BYTES
+        ) {
+          oversizedNames.push(file.name || "file");
+          continue;
+        }
+
+        // 0 字节空文件直接返回空 Base64，避免浏览器 FileReader.readAsDataURL 返回无逗号 "data:" 导致误跳过
+        let base64Data: string | null = "";
+        if (file.size > 0) {
+          base64Data = await new Promise<string | null>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (typeof reader.result !== "string") {
+                resolve(null);
+                return;
+              }
+              const commaIdx = reader.result.indexOf(",");
+              resolve(commaIdx >= 0 ? reader.result.slice(commaIdx + 1) : null);
+            };
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(file);
+          });
+        }
+
+        if (base64Data === null) {
+          unreadableNames.push(file.name || "file");
+          continue;
+        }
+
+        const classified = classifyPromptAttachment(file.name, file.type);
+        loaded.push({
+          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          kind: classified.kind,
+          name: classified.name,
+          mimeType: classified.mimeType,
+          sizeBytes: file.size,
+          base64Data,
+        });
+        accumulatedBytes += file.size;
+        remainingSlots -= 1;
+      }
+
+      if (loaded.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...loaded].slice(0, MAX_PROMPT_ATTACHMENTS));
+      }
+
+      const notices: string[] = [];
+      if (oversizedNames.length > 0) {
+        notices.push(dict.chat.attachmentTooLarge.replace("{names}", oversizedNames.join(", ")));
+      }
+      if (unreadableNames.length > 0) {
+        notices.push(
+          dict.chat.attachmentReadFailed.replace("{names}", unreadableNames.join(", ")),
+        );
+      }
+      if (hitCountLimit) {
+        notices.push(
+          dict.chat.attachmentLimitReached.replace("{max}", String(MAX_PROMPT_ATTACHMENTS)),
+        );
+      }
+      if (notices.length > 0) {
+        setChatError(notices.join(" "));
+      }
+    },
+    [
+      dict.chat.attachmentLimitReached,
+      dict.chat.attachmentReadFailed,
+      dict.chat.attachmentTooLarge,
+    ],
+  );
 
   const handleCancelTurn = useCallback(async () => {
     if (!activeProject || !activeConversation || cancellingTurn) return;
@@ -1182,7 +1303,7 @@ export function StudioApp(): React.ReactElement {
     if (text === "/terminal") {
       setPromptInput("");
       draftsByConvRef.current[activeConversation.id] = "";
-      setTerminalOpen((v) => !v);
+      toggleEmbeddedTerminal();
       return;
     }
 
@@ -1196,7 +1317,7 @@ export function StudioApp(): React.ReactElement {
 
     const modelRef = parseSelectedModel();
     if (!modelRef) {
-      setProvidersOpen(true);
+      openSettingsModal("agents");
       return;
     }
 
@@ -1281,8 +1402,6 @@ export function StudioApp(): React.ReactElement {
 
   // 是否展示项目外导航页（首页 / 项目 / 模板 / 游戏广场 / 资产库等）；为 true 时项目工作台隐藏但保持挂载
   const showNavPage = activeTabId === null || !activeProject;
-  // 当前项目是否处于立项视图（此时对话栏与工作台隐藏但保持挂载）
-  const showPlanner = !showNavPage && activeProject !== null && plannerOpenIds.has(activeProject.id);
 
   // 持久化图标栏展开状态
   useEffect(() => {
@@ -1330,9 +1449,8 @@ export function StudioApp(): React.ReactElement {
         });
         await studioApi.importCloudCanvasProject(created.project.id, cloudProjectId);
         openCreatedProject(created.project, created.initialConversation);
-        setPlannerOpen(created.project.id, false);
         setWorkbenchMaximized(false);
-        focusWorkbenchTab("canvas");
+        dispatchWorkbenchRequest({ kind: "canvas", boardId: "main" });
         setWorkspaceRevision((r) => r + 1);
       } else {
         const opened = await studioApi.openCloudProjectWorkspace(cloudProjectId, {
@@ -1343,11 +1461,11 @@ export function StudioApp(): React.ReactElement {
           .catch(() => null);
         openCreatedProject(opened.project, opened.initialConversation);
         if (routeHint?.recommendedView === "planner") {
-          setPlannerOpen(opened.project.id, true);
+          setWorkbenchMaximized(!routeHint.hasEngineFiles);
+          dispatchWorkbenchRequest({ kind: "planner" });
         } else {
-          setPlannerOpen(opened.project.id, false);
           setWorkbenchMaximized(routeHint ? !routeHint.hasEngineFiles : true);
-          focusWorkbenchTab("canvas");
+          dispatchWorkbenchRequest({ kind: "canvas", boardId: "main" });
         }
       }
     } catch (err) {
@@ -1399,7 +1517,7 @@ export function StudioApp(): React.ReactElement {
   // 账号按钮：未登录时发起 Meowa 账号登录（优先系统浏览器 PKCE S256）；已登录时打开设置
   const handleAccountClick = () => {
     if (accountName || !canSignInWithMeowaAccount()) {
-      setProvidersOpen(true);
+      openSettingsModal("cloud");
       return;
     }
     if (accountSigningIn) return;
@@ -1410,21 +1528,12 @@ export function StudioApp(): React.ReactElement {
       })
       .catch(() => {
         // 登录失败时打开设置弹窗，便于查看错误或改用 API Key 绑定
-        setProvidersOpen(true);
+        openSettingsModal("cloud");
       })
       .finally(() => setAccountSigningIn(false));
   };
 
-  // 在右侧工作台打开（或聚焦）页面 Tab
-  const openPageTab = (id: ProjectPageTabId) => {
-    setOpenPageTabs((prev) => (prev.includes(id) ? prev : [...prev, id]));
-    setWorkbenchFocus((prev) => ({ tab: `page:${id}`, nonce: (prev?.nonce ?? 0) + 1 }));
-  };
-  const focusWorkbenchTab = (tab: WorkbenchTabId) => {
-    setWorkbenchFocus((prev) => ({ tab, nonce: (prev?.nonce ?? 0) + 1 }));
-  };
-
-  // 图标栏点击分发：导航页内切换导航页面；项目内切换中栏 / 右侧开 Tab；外链经系统浏览器打开
+  // 图标栏点击分发：导航页内切换导航页面；项目内在右侧工作台打开对应标签页；技能管家统一收归设置中心
   const handleRailSelect = (item: ProjectRailItemId) => {
     // 外链类条目在任意页面行为一致
     switch (item) {
@@ -1438,12 +1547,15 @@ export function StudioApp(): React.ReactElement {
       case "qqGroup":
         openExternalLink(MEOWA_COMMUNITY_CHANNELS[item]);
         return;
+      case "skills":
+        // 技能管家移出右侧工作台标签栏，统一在设置中心「技能管家」页签管理（首页与项目内均可直接打开）
+        openSettingsModal("skills");
+        return;
       default:
         break;
     }
 
     if (showNavPage || !activeProject) {
-      // 导航页：无项目可承载工作台 Tab
       switch (item) {
         case "project":
           setNavSection("projects");
@@ -1455,18 +1567,17 @@ export function StudioApp(): React.ReactElement {
           setNavSection("assetLibrary");
           return;
         case "canvas":
-        case "skills":
         case "designer": {
-          // 需要项目的入口：回到最近打开的项目标签；没有已打开项目时弹出新建项目向导
+          // 需要项目的入口：回到最近打开的项目标签并在右侧打开对应标签；没有已打开项目时弹出新建项目向导
           const recent = activeProject ?? projects.find((p) => openTabIds.includes(p.id)) ?? null;
           if (!recent) {
             setNewProjectDialogOpen(true);
             return;
           }
           void openProjectWorkspace(recent);
-          setPlannerOpen(recent.id, item === "designer");
-          if (item === "canvas") focusWorkbenchTab("canvas");
-          if (item === "skills") focusWorkbenchTab("harness");
+          dispatchWorkbenchRequest(
+            item === "designer" ? { kind: "planner" } : { kind: "canvas", boardId: "main" },
+          );
           return;
         }
         default:
@@ -1476,33 +1587,25 @@ export function StudioApp(): React.ReactElement {
 
     switch (item) {
       case "project":
-        setPlannerOpen(activeProject.id, false);
         void studioApi
           .updateProjectMeta(activeProject.id, { preferredView: "workbench" })
           .catch(() => undefined);
         return;
       case "designer":
-        setPlannerOpen(activeProject.id, true);
+        dispatchWorkbenchRequest({ kind: "planner" });
         void studioApi
           .updateProjectMeta(activeProject.id, { preferredView: "planner" })
           .catch(() => undefined);
         return;
       case "canvas":
-        setPlannerOpen(activeProject.id, false);
-        focusWorkbenchTab("canvas");
+        dispatchWorkbenchRequest({ kind: "canvas", boardId: "main" });
         void studioApi
           .updateProjectMeta(activeProject.id, { preferredView: "canvas" })
           .catch(() => undefined);
         return;
-      case "skills":
-        // Skill 管理位于工作台「研发管线」页签
-        setPlannerOpen(activeProject.id, false);
-        focusWorkbenchTab("harness");
-        return;
       case "assetLibrary":
       case "templates":
-        setPlannerOpen(activeProject.id, false);
-        openPageTab(item);
+        dispatchWorkbenchRequest({ kind: "page", pageId: item });
         return;
       default:
         return;
@@ -1517,46 +1620,32 @@ export function StudioApp(): React.ReactElement {
     assetLibrary: "assetLibrary",
   };
 
-  // 页面 Tab 的标题、图标与内容（Beta 版仅保留真实可用的模板库与资产库）
-  const pageTabIconCls = "h-3.5 w-3.5";
-  const workbenchPageTabs: WorkbenchPageTab[] = openPageTabs.map((id) => {
-    const label = dict.projectRail[id];
-    switch (id) {
-      case "templates":
-        return {
-          id,
-          label,
-          icon: <LayoutDashboard className={pageTabIconCls} strokeWidth={1.5} />,
-          content: (
-            <div className="p-6">
-              <TemplateGalleryView onCreatedProject={openCreatedProject} />
-            </div>
-          ),
-        };
-      case "assetLibrary":
-        return {
-          id,
-          label,
-          icon: <Images className={pageTabIconCls} strokeWidth={1.5} />,
-          content: (
-            <AssetLibraryView
-              connected={Boolean(accountName)}
-              signingIn={accountSigningIn}
-              onRequestSignIn={handleAccountClick}
-              activeProject={activeProject}
-              workspaceRevision={workspaceRevision}
-              onProjectWorkspaceMutated={() => setWorkspaceRevision((r) => r + 1)}
-              onRequestTrustProject={() => {
-                if (activeProject) void ensureProjectTrusted(activeProject);
-              }}
-              onInsertChatMention={(token) =>
-                setPromptInput((prev) => (prev ? `${prev} ${token} ` : `${token} `))
-              }
-            />
-          ),
-        };
+  // 按需渲染右侧工作台内置功能页（模板库 / 资产库）
+  const renderWorkbenchPageTab = (pageId: WorkbenchPageId): React.ReactNode => {
+    if (pageId === "templates") {
+      return (
+        <div className="p-6">
+          <TemplateGalleryView onCreatedProject={openCreatedProject} />
+        </div>
+      );
     }
-  });
+    return (
+      <AssetLibraryView
+        connected={Boolean(accountName)}
+        signingIn={accountSigningIn}
+        onRequestSignIn={handleAccountClick}
+        activeProject={activeProject}
+        workspaceRevision={workspaceRevision}
+        onProjectWorkspaceMutated={() => setWorkspaceRevision((r) => r + 1)}
+        onRequestTrustProject={() => {
+          if (activeProject) void ensureProjectTrusted(activeProject);
+        }}
+        onInsertChatMention={(token) =>
+          setPromptInput((prev) => (prev ? `${prev} ${token} ` : `${token} `))
+        }
+      />
+    );
+  };
 
   const cycleTheme = () => {
     const order: readonly UiThemeMode[] = ["light", "dark", "eyecare"];
@@ -1607,9 +1696,12 @@ export function StudioApp(): React.ReactElement {
     } else if (key === "tab") {
       e.preventDefault();
       cycleTab(e.shiftKey ? -1 : 1);
-    } else if (e.code === "Backquote" && activeProject) {
+    } else if (e.code === "Backslash" && !e.shiftKey && activeProject && !showNavPage) {
       e.preventDefault();
-      setTerminalOpen((v) => !v);
+      toggleWorkbench();
+    } else if (e.code === "Backquote" && activeProject && !showNavPage) {
+      e.preventDefault();
+      toggleEmbeddedTerminal();
     }
   };
   useEffect(() => {
@@ -1629,6 +1721,9 @@ export function StudioApp(): React.ReactElement {
             maximized={true}
             isPopout={true}
             initialTab={popoutParams.current.tab}
+            cloudConnected={Boolean(accountName)}
+            onOpenSettings={openSettingsModal}
+            renderPageTab={renderWorkbenchPageTab}
             onToggleMaximize={() => {}}
             onWorkspaceChanged={() => setWorkspaceRevision((r) => r + 1)}
           />
@@ -1727,23 +1822,23 @@ export function StudioApp(): React.ReactElement {
       <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* 1. 左侧栏：导航页与项目内共用图标栏；项目内额外显示对话列表（工作台最大化时收起图标栏并隐藏对话列表） */}
       <ProjectRail
-        expanded={railExpanded && !workbenchMaximized}
+        expanded={railExpanded && !(workbenchOpen && workbenchMaximized)}
         onToggleExpanded={() => {
           if (workbenchMaximized) setWorkbenchMaximized(false);
           setRailExpanded((v) => !v);
         }}
-        activeItem={showNavPage ? navRailActive[navSection] : showPlanner ? "designer" : "project"}
+        activeItem={showNavPage ? navRailActive[navSection] : "project"}
         projectRunning={!showNavPage && conversations.some((c) => c.status === "running")}
         onSelect={handleRailSelect}
         settingsOpen={providersOpen}
-        onOpenSettings={() => setProvidersOpen(true)}
+        onOpenSettings={() => openSettingsModal("agents")}
         onCycleTheme={cycleTheme}
         accountName={accountName}
         signingIn={accountSigningIn}
         onAccountClick={handleAccountClick}
       />
-      {/* 中栏对话列表（双轨：本地研发对话 + 只读云画布记录）：仅项目内显示，立项视图或工作台最大化时隐藏 */}
-      {!showNavPage && activeProject && !showPlanner && !workbenchMaximized ? (
+      {/* 中栏对话列表（双轨：本地研发对话 + 只读云画布记录）：仅项目内显示，工作台最大化时隐藏 */}
+      {!showNavPage && activeProject && !(workbenchOpen && workbenchMaximized) ? (
         <ProjectConversationList
           project={activeProject}
           cloudConnected={Boolean(accountName)}
@@ -1761,7 +1856,7 @@ export function StudioApp(): React.ReactElement {
           onNewConversation={() => void handleNewConversation()}
           onRenameConversation={(conv, title) => void handleRenameConversation(conv, title)}
           onDeleteConversation={(conv) => void handleDeleteConversation(conv)}
-          onFocusCanvas={() => focusWorkbenchTab("canvas")}
+          onFocusCanvas={() => dispatchWorkbenchRequest({ kind: "canvas", boardId: "main" })}
         />
       ) : null}
 
@@ -1855,20 +1950,31 @@ export function StudioApp(): React.ReactElement {
         </main>
       ) : null}
       {activeProject ? (
-        /* 项目内三栏主工作台（支持右侧工作台一键展开至可视区 85%）；
-           切到模板库/游戏广场等导航页时仅 CSS 隐藏而不卸载，保持运行中的游戏预览与原生嵌入窗口挂载，
+        /* 项目内三栏主工作台（右侧工作台默认收起，可点击顶部按钮或按 Ctrl+\ 展开，并支持一键铺满至可视区 85%）；
+           切到模板库/游戏广场等导航页或收起右侧栏时仅 CSS 隐藏而不卸载，保持运行中的游戏预览与原生嵌入窗口挂载，
            并通过 hostVisible=false 让原生 Godot 子窗口同步隐藏，避免其浮在其它界面之上 */
         <div
           ref={splitContainerRef}
-          className={showNavPage || showPlanner ? "hidden" : "flex flex-1 overflow-hidden"}
+          className={showNavPage ? "hidden" : "relative flex flex-1 overflow-hidden"}
           style={{ cursor: resizingChat ? "col-resize" : undefined }}
         >
-          {/* 中区：多模型流式对话栏（右侧最大化时自动收敛至 15% 窄栏保活） */}
+          {/* 中区：多模型流式对话栏（右侧收起时占满剩余宽度并居中排版；展开时按 chatWidth 分屏；右侧最大化时收敛至 15% 窄栏保活） */}
           <section
-            className="flex shrink-0 flex-col overflow-hidden"
+            className={
+              workbenchOpen
+                ? "flex shrink-0 flex-col overflow-hidden"
+                : "flex min-w-0 flex-1 flex-col overflow-hidden"
+            }
             style={{
-              width: workbenchMaximized ? "15%" : `${chatWidth}px`,
-              minWidth: workbenchMaximized ? "220px" : `${CHAT_MIN_WIDTH}px`,
+              ...(workbenchOpen
+                ? {
+                    width: workbenchMaximized ? "15%" : `${chatWidth}px`,
+                    minWidth: workbenchMaximized ? "220px" : `${CHAT_MIN_WIDTH}px`,
+                    maxWidth: workbenchMaximized
+                      ? undefined
+                      : `calc(100% - ${WORKBENCH_MIN_WIDTH}px)`,
+                  }
+                : {}),
               backgroundColor: "var(--ui-bg-app)",
               borderColor: "var(--ui-border)",
             }}
@@ -1888,47 +1994,53 @@ export function StudioApp(): React.ReactElement {
                   {activeConversation?.title ?? dict.chat.conversationsTitle}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
-                {/* 进入立项视图（策划 Agent） */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPlannerOpen(activeProject.id, true);
-                    void studioApi
-                      .updateProjectMeta(activeProject.id, { preferredView: "planner" })
-                      .catch(() => undefined);
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                  style={{
-                    backgroundColor: "var(--ui-bg-elevated)",
-                    color: "var(--ui-text-secondary)",
-                  }}
-                >
-                  <ClipboardList className="h-3 w-3" strokeWidth={1.5} />
-                  <span>{dict.gameDesigner.openPlanner}</span>
-                </button>
+              {activeConversation?.status === "running" || !workbenchOpen ? (
+                <div className="flex items-center gap-2">
+                  {activeConversation?.status === "running" ? (
+                    <span
+                      className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full"
+                      style={{ backgroundColor: "var(--ui-accent)" }}
+                      title={dict.chat.runningStatus}
+                    />
+                  ) : null}
 
-                <button
-                  type="button"
-                  onClick={() => setPublishOpen(true)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
-                  style={{
-                    backgroundColor: "var(--ui-accent)",
-                    color: "var(--ui-accent-fg)",
-                  }}
-                >
-                  <Package className="h-3 w-3" strokeWidth={1.5} />
-                  <span>{dict.publishModal.openBtn}</span>
-                </button>
-
-                {activeConversation?.status === "running" ? (
-                  <span
-                    className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full"
-                    style={{ backgroundColor: "var(--ui-accent)" }}
-                    title={dict.chat.runningStatus}
-                  />
-                ) : null}
-              </div>
+                  {/* 右侧工作台收起时在右上角提供变更快捷图标与展开工作台入口（快捷键 Ctrl+\） */}
+                  {!workbenchOpen ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => dispatchWorkbenchRequest({ kind: "changes", subTab: "changes" })}
+                        title={dict.workbench.openChangesBtn}
+                        aria-label={dict.workbench.openChangesBtn}
+                        className="inline-grid h-7 w-7 shrink-0 place-items-center rounded-full border transition-colors hover:bg-[var(--ui-bg-hover)]"
+                        style={{
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          borderColor: "var(--ui-border)",
+                          color: "var(--ui-text-secondary)",
+                        }}
+                      >
+                        <GitBranch className="h-3.5 w-3.5" strokeWidth={1.7} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={openWorkbench}
+                        title={dict.workbench.expandPanel}
+                        aria-label={dict.workbench.expandPanel}
+                        aria-expanded={false}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--ui-bg-hover)]"
+                        style={{
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          borderColor: "var(--ui-border)",
+                          color: "var(--ui-text-primary)",
+                        }}
+                      >
+                        <PanelRightOpen className="h-3.5 w-3.5" strokeWidth={1.7} />
+                        <span>{dict.workbench.openPanelBtn}</span>
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
             </header>
 
             <div
@@ -1937,28 +2049,44 @@ export function StudioApp(): React.ReactElement {
                 const el = e.currentTarget;
                 stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
               }}
-              className="flex-1 space-y-6 overflow-y-auto px-6 py-4"
+              className="flex-1 overflow-y-auto px-6 py-4"
             >
               {!activeConversation || activeConversation.items.length === 0 ? (
                 <div
-                  className="flex h-full items-center justify-center p-6 text-center text-[13px] leading-relaxed"
+                  className="mx-auto flex h-full max-w-[820px] items-center justify-center p-6 text-center text-[13px] leading-relaxed"
                   style={{ color: "var(--ui-text-muted)" }}
                 >
                   {dict.chat.emptyTimeline}
                 </div>
               ) : (
-                <ChatTimeline
-                  items={activeConversation.items}
-                  onRequestUndo={(checkpoint) => void handleRequestUndo(checkpoint)}
-                  onOpenFileDiff={(relPath) =>
-                    setFocusDiffFile((prev) => ({ path: relPath, nonce: (prev?.nonce ?? 0) + 1 }))
+                <div
+                  className={
+                    workbenchOpen ? "space-y-6" : "mx-auto w-full max-w-[820px] space-y-6"
                   }
-                />
+                >
+                  <ChatTimeline
+                    projectId={activeProject?.id}
+                    items={activeConversation.items}
+                    onRequestUndo={(checkpoint) => void handleRequestUndo(checkpoint)}
+                    onOpenFileDiff={(relPath) => {
+                      openWorkbench();
+                      setFocusDiffFile((prev) => ({ path: relPath, nonce: (prev?.nonce ?? 0) + 1 }));
+                    }}
+                    onInsertChatPrompt={(text) =>
+                      setPromptInput((prev) => (prev.trim() ? `${prev.trimEnd()}\n${text}` : text))
+                    }
+                  />
+                </div>
               )}
             </div>
 
             {/* 对话输入与模型/思考强度/访问权限控制栏 */}
-            <footer className="shrink-0 space-y-2 px-4 pb-4 pt-1">
+            <footer className="shrink-0 px-4 pb-4 pt-1">
+              <div
+                className={
+                  workbenchOpen ? "space-y-2" : "mx-auto w-full max-w-[820px] space-y-2"
+                }
+              >
               {/* 外部导入工程尚未确认信任时展示清晰内联信任横幅（遵循安全红线，禁止打开即静默执行） */}
               {activeProject && !isProjectTrustedToRun(activeProject) ? (
                 <div
@@ -2086,14 +2214,7 @@ export function StudioApp(): React.ReactElement {
                 );
               })()}
 
-              {/* 上下文窗口占用与 Prompt Cache 命中率微胶囊 */}
-              <ContextWindowMeter
-                conversation={activeConversation}
-                compacting={compactingThread}
-                onCompact={() => void handleCompactConversation()}
-              />
-
-              {/* 输入大卡：支持粘贴/拖放图片附件、@file 引用、斜杠命令、运行中排队/纠偏与 Esc 停止 */}
+              {/* 输入大卡：支持添加/粘贴/拖放任意文件与图片附件、@file 引用、斜杠命令、运行中排队/纠偏与 Esc 停止 */}
               <div
                 onDragOver={(e) => {
                   if (e.dataTransfer?.types?.includes("Files")) {
@@ -2103,7 +2224,7 @@ export function StudioApp(): React.ReactElement {
                 onDrop={(e) => {
                   if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
                     e.preventDefault();
-                    void addImageFilesToAttachments(Array.from(e.dataTransfer.files));
+                    void addFilesToAttachments(Array.from(e.dataTransfer.files));
                   }
                 }}
                 className="ui-composer rounded-[20px] border p-3"
@@ -2115,41 +2236,91 @@ export function StudioApp(): React.ReactElement {
               >
               {pendingAttachments.length > 0 ? (
                 <div className="mb-2 flex flex-wrap gap-2 px-1">
-                  {pendingAttachments.map((att) => (
-                    <div
-                      key={att.id}
-                      className="relative overflow-hidden rounded-lg border"
-                      style={{ borderColor: "var(--ui-border)" }}
-                    >
-                      <img
-                        src={`data:${att.mimeType};base64,${att.base64Data}`}
-                        alt={att.name}
-                        className="h-14 w-14 object-cover"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
-                        }
-                        className="absolute right-0.5 top-0.5 inline-grid h-4 w-4 place-items-center rounded-full bg-black/70 text-white"
+                  {pendingAttachments.map((att) =>
+                    att.kind === "image" ? (
+                      <div
+                        key={att.id}
+                        title={att.name}
+                        className="relative overflow-hidden rounded-lg border"
+                        style={{ borderColor: "var(--ui-border)" }}
                       >
-                        <X className="h-2.5 w-2.5" strokeWidth={2} />
-                      </button>
-                    </div>
-                  ))}
+                        <img
+                          src={`data:${att.mimeType};base64,${att.base64Data}`}
+                          alt={att.name}
+                          className="h-14 w-14 object-cover"
+                        />
+                        <button
+                          type="button"
+                          title={dict.chat.removeAttachment}
+                          aria-label={dict.chat.removeAttachment}
+                          onClick={() =>
+                            setPendingAttachments((prev) =>
+                              prev.filter((item) => item.id !== att.id),
+                            )
+                          }
+                          className="absolute right-0.5 top-0.5 inline-grid h-4 w-4 place-items-center rounded-full bg-black/70 text-white"
+                        >
+                          <X className="h-2.5 w-2.5" strokeWidth={2} />
+                        </button>
+                      </div>
+                    ) : (
+                      <div
+                        key={att.id}
+                        title={att.name}
+                        className="relative flex h-14 max-w-[210px] items-center gap-2 rounded-lg border pl-2.5 pr-6"
+                        style={{
+                          backgroundColor: "var(--ui-bg-elevated)",
+                          borderColor: "var(--ui-border)",
+                          color: "var(--ui-text-primary)",
+                        }}
+                      >
+                        <FileText
+                          className="h-4 w-4 shrink-0"
+                          strokeWidth={1.6}
+                          style={{ color: "var(--ui-text-secondary)" }}
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate text-[12px] font-medium leading-tight">
+                            {att.name}
+                          </div>
+                          {att.sizeBytes !== undefined ? (
+                            <div
+                              className="mt-0.5 text-[10.5px] leading-tight tabular-nums"
+                              style={{ color: "var(--ui-text-muted)" }}
+                            >
+                              {formatAttachmentSize(att.sizeBytes)}
+                            </div>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          title={dict.chat.removeAttachment}
+                          aria-label={dict.chat.removeAttachment}
+                          onClick={() =>
+                            setPendingAttachments((prev) =>
+                              prev.filter((item) => item.id !== att.id),
+                            )
+                          }
+                          className="absolute right-1 top-1 inline-grid h-4 w-4 place-items-center rounded-full hover:bg-black/20"
+                          style={{ color: "var(--ui-text-muted)" }}
+                        >
+                          <X className="h-2.5 w-2.5" strokeWidth={2} />
+                        </button>
+                      </div>
+                    ),
+                  )}
                 </div>
               ) : null}
 
               <input
-                ref={imageInputRef}
+                ref={fileInputRef}
                 type="file"
-                accept="image/*"
                 multiple
                 className="hidden"
                 onChange={(e) => {
                   const files = e.target.files ? Array.from(e.target.files) : [];
                   e.target.value = "";
-                  void addImageFilesToAttachments(files);
+                  void addFilesToAttachments(files);
                 }}
               />
 
@@ -2165,13 +2336,13 @@ export function StudioApp(): React.ReactElement {
                 }}
                 onPaste={(e) => {
                   const items = Array.from(e.clipboardData?.items ?? []);
-                  const imgFiles = items
-                    .filter((item) => item.type.startsWith("image/"))
+                  const pastedFiles = items
+                    .filter((item) => item.kind === "file")
                     .map((item) => item.getAsFile())
                     .filter((f): f is File => f !== null);
-                  if (imgFiles.length > 0) {
+                  if (pastedFiles.length > 0) {
                     e.preventDefault();
-                    void addImageFilesToAttachments(imgFiles);
+                    void addFilesToAttachments(pastedFiles);
                   }
                 }}
                 onKeyDown={(e) => {
@@ -2254,15 +2425,16 @@ export function StudioApp(): React.ReactElement {
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => imageInputRef.current?.click()}
-                    title={dict.chat.attachImage}
+                    onClick={() => fileInputRef.current?.click()}
+                    title={dict.chat.attachFile}
+                    aria-label={dict.chat.attachFile}
                     className="inline-grid h-7 w-7 place-items-center rounded-full hover:opacity-80"
                     style={{
                       backgroundColor: "var(--ui-bg-elevated)",
                       color: "var(--ui-text-secondary)",
                     }}
                   >
-                    <ImagePlus className="h-3.5 w-3.5" strokeWidth={1.6} />
+                    <Plus className="h-4 w-4" strokeWidth={1.8} />
                   </button>
 
                   <ModelEffortSelector
@@ -2273,7 +2445,7 @@ export function StudioApp(): React.ReactElement {
                     disabled={activeConversation?.status === "running"}
                     onSelect={handleSelectModelAndEffort}
                     onRefreshModels={() => refreshCatalog(true)}
-                    onOpenSettings={() => setProvidersOpen(true)}
+                    onOpenSettings={() => openSettingsModal("agents")}
                   />
 
                   <AccessModeSelector
@@ -2333,108 +2505,120 @@ export function StudioApp(): React.ReactElement {
                 </div>
               </div>
               </div>
+              </div>
             </footer>
           </section>
 
-          {/* 对话栏 / 工作台分隔条：1px 细线，悬停或拖拽时加粗为品牌紫；双击恢复默认宽度 */}
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            onPointerDown={handleChatResizeStart}
-            onDoubleClick={() => setChatWidth(CHAT_DEFAULT_WIDTH)}
-            className="group relative z-10 w-px shrink-0"
-            style={{
-              backgroundColor: "var(--ui-border)",
-              cursor: workbenchMaximized ? "default" : "col-resize",
-            }}
-          >
-            {/* 扩大命中区域到 9px，避免 1px 线难以抓取 */}
-            <div className="absolute inset-y-0 -left-1 -right-1" />
-            {!workbenchMaximized ? (
-              <div
-                className="pointer-events-none absolute inset-y-0 -left-px -right-px opacity-0 transition-opacity group-hover:opacity-100"
-                style={{
-                  backgroundColor: "var(--ui-accent)",
-                  opacity: resizingChat ? 1 : undefined,
-                }}
-              />
-            ) : null}
-          </div>
+          {/* 对话栏 / 工作台分隔条：仅右侧工作台展开时渲染；1px 细线，悬停或拖拽时加粗为品牌紫；双击恢复默认宽度 */}
+          {workbenchOpen ? (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              onPointerDown={handleChatResizeStart}
+              onDoubleClick={() => setChatWidth(CHAT_DEFAULT_WIDTH)}
+              className="group relative z-10 w-px shrink-0"
+              style={{
+                backgroundColor: "var(--ui-border)",
+                cursor: workbenchMaximized ? "default" : "col-resize",
+              }}
+            >
+              {/* 扩大命中区域到 9px，避免 1px 线难以抓取 */}
+              <div className="absolute inset-y-0 -left-1 -right-1" />
+              {!workbenchMaximized ? (
+                <div
+                  className="pointer-events-none absolute inset-y-0 -left-px -right-px opacity-0 transition-opacity group-hover:opacity-100"
+                  style={{
+                    backgroundColor: "var(--ui-accent)",
+                    opacity: resizingChat ? 1 : undefined,
+                  }}
+                />
+              ) : null}
+            </div>
+          ) : null}
 
-          {/* 右区：多 Tab 游戏创作工作台（默认自适应剩余宽度，点击最大化扩展至 85%）；
-              拖拽期间屏蔽指针，防止 iframe / 嵌入预览吞掉 pointermove 事件 */}
-          <div
-            className="flex-1 overflow-hidden"
-            style={{ pointerEvents: resizingChat ? "none" : undefined }}
-          >
-            <WorkbenchPanel
-              project={activeProject}
-              activeConversationId={activeConversation?.id ?? ""}
-              workspaceRevision={workspaceRevision}
-              hostVisible={!showNavPage && !showPlanner}
-              maximized={workbenchMaximized}
-              onToggleMaximize={() => setWorkbenchMaximized((v) => !v)}
-              onRequestTrustProject={() => {
-                if (activeProject) void ensureProjectTrusted(activeProject);
-              }}
-              cloudConnected={Boolean(accountName)}
-              linkedCloudSummary={
-                (() => {
-                  const cid = resolveProjectCloudId(activeProject);
-                  return cid ? (cloudProjects.find((c) => c.id === cid) ?? null) : null;
-                })()
+          {/* 右区：多 Tab 游戏创作工作台（默认收起，首次展开后挂载并保活；点击最大化扩展至 85%）；
+              拖拽期间屏蔽指针，防止 iframe / 嵌入预览吞掉 pointermove 事件；
+              独立局部 Suspense 防止首次懒加载工作台时触发顶层回退白屏 */}
+          {workbenchEverOpened ? (
+            <div
+              className={
+                workbenchOpen
+                  ? "min-w-0 flex-1 overflow-hidden"
+                  : previewFloating
+                    ? "absolute h-0 w-0 overflow-hidden"
+                    : "hidden"
               }
-              onProjectUpdated={(updated) => {
-                setActiveProject(updated);
-                void refreshProjects();
-                if (accountName) void refreshCloudProjects(true);
-              }}
-              onRequestCloudSignIn={handleAccountClick}
-              onWorkspaceChanged={() => {
-                setWorkspaceRevision((r) => r + 1);
-                if (activeConversation) {
-                  void studioApi
-                    .getConversation(activeProject.id, activeConversation.id)
-                    .then((res) => setActiveConversation(res.conversation));
+              style={{ pointerEvents: resizingChat ? "none" : undefined }}
+            >
+              <Suspense
+                fallback={
+                  <div
+                    className="grid h-full w-full place-items-center"
+                    style={{
+                      backgroundColor: "var(--ui-bg-surface)",
+                      color: "var(--ui-text-muted)",
+                    }}
+                  >
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  </div>
                 }
-              }}
-              pageTabs={workbenchPageTabs}
-              focusRequest={workbenchFocus}
-              focusDiffFile={focusDiffFile}
-              terminalOpen={terminalOpen}
-              onToggleTerminal={() => setTerminalOpen((v) => !v)}
-              onClosePageTab={(id) =>
-                setOpenPageTabs((prev) => prev.filter((tabId) => tabId !== id))
-              }
-              onInsertChatMention={(token) => {
-                setPromptInput((prev) =>
-                  prev.trim().length > 0 ? `${prev.trimEnd()} ${token} ` : `${token} `,
-                );
-              }}
-            />
-          </div>
+              >
+                <WorkbenchPanel
+                  project={activeProject}
+                  activeConversationId={activeConversation?.id ?? ""}
+                  workspaceRevision={workspaceRevision}
+                  hostVisible={!showNavPage && (workbenchOpen || previewFloating)}
+                  maximized={workbenchMaximized}
+                  onToggleMaximize={() => setWorkbenchMaximized((v) => !v)}
+                  onCollapse={closeWorkbench}
+                  onRequestOpen={openWorkbench}
+                  onPreviewFloatingChange={setPreviewFloating}
+                  onRequestTrustProject={() => {
+                    if (activeProject) void ensureProjectTrusted(activeProject);
+                  }}
+                  cloudConnected={Boolean(accountName)}
+                  linkedCloudSummary={
+                    (() => {
+                      const cid = resolveProjectCloudId(activeProject);
+                      return cid ? (cloudProjects.find((c) => c.id === cid) ?? null) : null;
+                    })()
+                  }
+                  onProjectUpdated={(updated) => {
+                    setActiveProject(updated);
+                    void refreshProjects();
+                    if (accountName) void refreshCloudProjects(true);
+                  }}
+                  onRequestCloudSignIn={handleAccountClick}
+                  onOpenSettings={openSettingsModal}
+                  onStartedGameDev={({ project: updatedProj }) => {
+                    setActiveProject(updatedProj);
+                    setWorkbenchMaximized(false);
+                    setWorkspaceRevision((r) => r + 1);
+                    void refreshProjects();
+                  }}
+                  onWorkspaceChanged={() => {
+                    setWorkspaceRevision((r) => r + 1);
+                    if (activeConversation) {
+                      void studioApi
+                        .getConversation(activeProject.id, activeConversation.id)
+                        .then((res) => setActiveConversation(res.conversation));
+                    }
+                  }}
+                  renderPageTab={renderWorkbenchPageTab}
+                  openRequest={workbenchOpenRequest}
+                  focusDiffFile={focusDiffFile}
+                  terminalOpen={terminalOpen}
+                  onToggleTerminal={toggleEmbeddedTerminal}
+                  onInsertChatMention={(token) => {
+                    setPromptInput((prev) =>
+                      prev.trim().length > 0 ? `${prev.trimEnd()} ${token} ` : `${token} `,
+                    );
+                  }}
+                />
+              </Suspense>
+            </div>
+          ) : null}
         </div>
-      ) : null}
-      {showPlanner && activeProject ? (
-        <GameDesignerView
-          key={activeProject.id}
-          project={activeProject}
-          onClose={() => {
-            setPlannerOpen(activeProject.id, false);
-            void studioApi
-              .updateProjectMeta(activeProject.id, { preferredView: "workbench" })
-              .catch(() => undefined);
-          }}
-          onOpenSettings={() => setProvidersOpen(true)}
-          onStartedGameDev={({ project: updatedProj }) => {
-            setActiveProject(updatedProj);
-            setPlannerOpen(updatedProj.id, false);
-            setWorkbenchMaximized(false);
-            focusWorkbenchTab("canvas");
-            setWorkspaceRevision((r) => r + 1);
-            void refreshProjects();
-          }}
-        />
       ) : null}
 
       </div>
@@ -2451,8 +2635,7 @@ export function StudioApp(): React.ReactElement {
           if (showNavPage || !activeProject) {
             setNavSection("templates");
           } else {
-            setPlannerOpen(activeProject.id, false);
-            openPageTab("templates");
+            dispatchWorkbenchRequest({ kind: "page", pageId: "templates" });
           }
         }}
         onConnectLocal={() => {
@@ -2462,25 +2645,20 @@ export function StudioApp(): React.ReactElement {
         onStartPlanning={() => void handleStartPlanning()}
       />
 
-      {/* 模型服务商与按需引擎模块配置弹窗（仅打开时加载） */}
+      {/* 模型服务商、技能管家与按需引擎模块配置弹窗（仅打开时加载） */}
       {providersOpen ? (
         <ProviderSettingsModal
           open={providersOpen}
           providers={providers}
+          initialTab={settingsInitialTab}
+          activeProject={activeProject}
+          workspaceRevision={workspaceRevision}
+          onWorkspaceChanged={() => setWorkspaceRevision((r) => r + 1)}
           onClose={() => setProvidersOpen(false)}
           onUpdated={(nextProviders) => {
             setProviders(nextProviders);
             void refreshCatalog();
           }}
-        />
-      ) : null}
-
-      {/* 导出打包与社区发布弹窗（仅打开时加载） */}
-      {activeProject && publishOpen ? (
-        <ExportPublishModal
-          open={publishOpen}
-          project={activeProject}
-          onClose={() => setPublishOpen(false)}
         />
       ) : null}
 
@@ -2504,7 +2682,6 @@ export function StudioApp(): React.ReactElement {
           if (deletedTarget.kind === "local") {
             if (localRemovedFromList) {
               handleCloseTab(deletedTarget.project.id);
-              setPlannerOpen(deletedTarget.project.id, false);
             } else {
               // 仅删除云端并保留本地工程：刷新当前 activeProject
               void studioApi.listProjects().then((res) => {
@@ -2551,9 +2728,6 @@ function readInitialChatWidth(): number {
 
 /** 项目外导航页分区（Beta 版仅保留已完整落地的入口） */
 type StudioNavSection = "home" | "projects" | "templates" | "assetLibrary";
-
-/** 图标栏可在右侧工作台打开的页面 Tab */
-type ProjectPageTabId = "assetLibrary" | "templates";
 
 /** 项目内图标栏展开状态持久化键（默认收起） */
 const RAIL_EXPANDED_STORAGE_KEY = "meowa.studio.projectRailExpanded";

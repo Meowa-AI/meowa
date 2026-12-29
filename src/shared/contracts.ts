@@ -29,8 +29,10 @@ export interface ProjectCloudBinding {
   readonly cloudOrigin: string;
   /** 绑定时的云端账号标识（如 "uid:12345" 或归一化邮箱，账号切换不匹配时自动暂停同步） */
   readonly accountId: string;
-  /** 绑定的 meowart-server Project.id */
+  /** 绑定的 meowart-server 主画布 Project.id */
   readonly cloudProjectId: string;
+  /** 绑定的 meowart-server 单项目多画布容器 Game.id（由 GET /api/games/by-canvas/:id 自动解析并回填） */
+  readonly cloudGameId?: string;
   /** 当前同步状态：active 正常 | paused 暂停/切号 | deleting 删除进行中 | unavailable 远端 404 或无权限 */
   readonly syncState: ProjectCloudSyncState;
   /** 最近一次与云端确认一致的项目标题基准（防离线旧标题覆盖网页端新改标题） */
@@ -295,12 +297,14 @@ export interface TurnCacheTelemetry {
   readonly cacheHitRate: number;
 }
 
-/** 用户随消息附带的图片附件（支持粘贴截图或拖放上传） */
+/** 用户随消息附带的附件（支持图片与任意类型文件，可通过添加按钮、粘贴或拖放上传） */
 export interface UserPromptAttachment {
   readonly id: string;
-  readonly kind: "image";
+  readonly kind: "image" | "file";
   readonly name: string;
   readonly mimeType: string;
+  /** 文件原始字节大小（可选，供前端展示体积与服务端校验） */
+  readonly sizeBytes?: number;
   /** 纯 Base64 内容（不含 data: 前缀） */
   readonly base64Data: string;
 }
@@ -314,9 +318,10 @@ export type ThreadItem =
       readonly mode: PromptMode;
       readonly attachments?: ReadonlyArray<{
         readonly id: string;
-        readonly kind: "image";
+        readonly kind: "image" | "file";
         readonly name: string;
         readonly mimeType: string;
+        readonly sizeBytes?: number;
         readonly previewDataUrl?: string;
       }>;
       readonly timestamp: number;
@@ -509,6 +514,18 @@ export type RuntimeSseEvent =
         | "unavailable";
       readonly cloudRevision?: number;
       readonly pendingUploads: number;
+      readonly error?: string;
+      readonly timestamp: number;
+    }
+  | {
+      readonly type: "video.job.updated";
+      readonly projectId: string;
+      readonly videoSlug: string;
+      readonly jobId: string;
+      readonly kind: "rehearse" | "capture" | "render" | "audit" | "mix_audio" | "export";
+      readonly state: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+      readonly progress: number;
+      readonly phase: string;
       readonly error?: string;
       readonly timestamp: number;
     };

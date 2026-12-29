@@ -4,10 +4,12 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   ClipboardList,
+  ExternalLink,
   FileText,
   Gamepad2,
   Globe,
   Loader2,
+  MessageSquare,
   RefreshCw,
   Square,
   X,
@@ -32,8 +34,12 @@ const POLL_INTERVAL_MS = 3_000;
 
 interface GameDesignerViewProps {
   readonly project: ProjectState;
-  /** 返回项目工作台 */
-  readonly onClose: () => void;
+  /** 返回项目工作台（嵌入标签页时可省略） */
+  readonly onClose?: () => void;
+  /** 是否嵌入在右侧工作台标签页中（自动启用紧凑容器响应布局并隐藏多余返回按钮） */
+  readonly embeddedInTab?: boolean;
+  /** 点击某篇已落盘立项文档的「在标签页编辑」按钮时通知工作台打开 Markdown 编辑标签页 */
+  readonly onOpenDocInTab?: (relativePath: string, title?: string) => void;
   /** 打开设置中心（用于连接云账号） */
   readonly onOpenSettings: () => void;
   /** 用户点击「基于此策划开发 Godot / Web 游戏」完成挂载立项文档并切换引擎后的回调 */
@@ -46,10 +52,37 @@ interface GameDesignerViewProps {
 type AskMessage = Extract<GameDesignerMessage, { role: "ask" }>;
 
 export function GameDesignerView(props: GameDesignerViewProps): React.ReactElement {
-  const { project, onClose, onOpenSettings, onStartedGameDev } = props;
+  const {
+    project,
+    onClose,
+    embeddedInTab = false,
+    onOpenDocInTab,
+    onOpenSettings,
+    onStartedGameDev,
+  } = props;
   const { dict, locale } = useStudioPreferences();
   const t = dict.gameDesigner;
   const boundCloudId = resolveProjectCloudId(project);
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [compactLayout, setCompactLayout] = useState(embeddedInTab);
+  const [narrowPane, setNarrowPane] = useState<"chat" | "docs">("chat");
+
+  // 按容器实际宽度自适应：宽屏左右并排展示文档与策划对话，窄栏切换为对话/文档分段页签防止挤压
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return undefined;
+    const updateWidth = (w: number) => {
+      if (w > 0) setCompactLayout(w < 840);
+    };
+    updateWidth(el.getBoundingClientRect().width);
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) updateWidth(rect.width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const [state, setState] = useState<GameDesignerState | null>(null);
   const [hydrating, setHydrating] = useState(false);
@@ -234,7 +267,7 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
       if (onStartedGameDev) {
         onStartedGameDev({ project: res.project, engineKind });
       } else {
-        onClose();
+        onClose?.();
       }
     } catch (err) {
       setError(describeError(err));
@@ -332,26 +365,76 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
   const cloudNotConnected = error === t.errorCloudNotConnected;
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ backgroundColor: "var(--ui-bg-app)" }}>
-      {/* 顶栏：标题 + 多策划线程切换 + 一键启动游戏开发（挂载文档上主画布） + 同步文档 + 返回工作台 */}
+    <div
+      ref={rootRef}
+      className="flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+      style={{ backgroundColor: "var(--ui-bg-app)" }}
+    >
+      {/* 顶栏：标题/窄栏切换 + 多策划线程切换 + 一键启动游戏开发 + 同步文档 */}
       <header
-        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-5"
-        style={{ borderColor: "var(--ui-border)" }}
+        className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2"
+        style={{ borderColor: "var(--ui-border)", backgroundColor: "var(--ui-bg-muted)" }}
       >
-        <div className="flex min-w-0 items-center gap-2 text-[13px]">
-          <ClipboardList className="h-4 w-4 shrink-0" strokeWidth={1.6} style={{ color: "var(--ui-accent)" }} />
-          <span className="font-medium">{t.title}</span>
-          <span className="truncate" style={{ color: "var(--ui-text-muted)" }}>
-            {project.name}
-          </span>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-[12.5px]">
+          {compactLayout ? (
+            <div
+              className="inline-flex items-center rounded-md border p-0.5"
+              style={{
+                backgroundColor: "var(--ui-bg-surface)",
+                borderColor: "var(--ui-border-strong)",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setNarrowPane("chat")}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] font-medium"
+                style={{
+                  backgroundColor: narrowPane === "chat" ? "var(--ui-accent)" : "transparent",
+                  color: narrowPane === "chat" ? "var(--ui-accent-fg)" : "var(--ui-text-secondary)",
+                }}
+              >
+                <MessageSquare className="h-3 w-3" />
+                <span>{t.tabChat}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setNarrowPane("docs")}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11.5px] font-medium"
+                style={{
+                  backgroundColor: narrowPane === "docs" ? "var(--ui-accent)" : "transparent",
+                  color: narrowPane === "docs" ? "var(--ui-accent-fg)" : "var(--ui-text-secondary)",
+                }}
+              >
+                <FileText className="h-3 w-3" />
+                <span>
+                  {t.tabDocs}
+                  {docs.length > 0 ? ` (${docs.length})` : ""}
+                </span>
+              </button>
+            </div>
+          ) : (
+            <>
+              <ClipboardList
+                className="h-4 w-4 shrink-0"
+                strokeWidth={1.6}
+                style={{ color: "var(--ui-accent)" }}
+              />
+              <span className="font-medium">{t.title}</span>
+              {!embeddedInTab ? (
+                <span className="truncate" style={{ color: "var(--ui-text-muted)" }}>
+                  {project.name}
+                </span>
+              ) : null}
+            </>
+          )}
           {threads.length > 1 ? (
-            <label className="ml-2 inline-flex items-center gap-1 text-[11.5px]">
+            <label className="inline-flex items-center gap-1 text-[11.5px]">
               <span style={{ color: "var(--ui-text-muted)" }}>{t.threadLabel}</span>
               <select
                 value={state?.threadId ?? ""}
                 disabled={hydrating || running}
                 onChange={(e) => void handleSwitchThread(e.target.value)}
-                className="max-w-[180px] rounded border px-2 py-0.5 text-[11.5px] outline-none"
+                className="max-w-[160px] rounded border px-2 py-0.5 text-[11.5px] outline-none"
                 style={{
                   backgroundColor: "var(--ui-bg-surface)",
                   borderColor: "var(--ui-border)",
@@ -368,7 +451,7 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
           ) : null}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {docs.length > 0 ? (
             <>
               <button
@@ -414,29 +497,37 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
             onClick={() => void handleSyncDocs()}
             disabled={!state?.bound || syncing || running}
             title={t.syncDocsHint}
-            className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] hover:bg-[var(--ui-bg-hover)] disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] hover:bg-[var(--ui-bg-hover)] disabled:opacity-40"
             style={{ color: "var(--ui-text-secondary)" }}
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} strokeWidth={1.7} />
             <span>{t.syncDocs}</span>
           </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] hover:bg-[var(--ui-bg-hover)]"
-            style={{ color: "var(--ui-text-secondary)" }}
-          >
-            <X className="h-3.5 w-3.5" strokeWidth={1.7} />
-            <span>{t.backToWorkbench}</span>
-          </button>
+          {!embeddedInTab && onClose ? (
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] hover:bg-[var(--ui-bg-hover)]"
+              style={{ color: "var(--ui-text-secondary)" }}
+            >
+              <X className="h-3.5 w-3.5" strokeWidth={1.7} />
+              <span>{t.backToWorkbench}</span>
+            </button>
+          ) : null}
         </div>
       </header>
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* 左：立项文档与双端并发编辑冲突治理 */}
-        <section className="flex min-w-0 flex-1 overflow-hidden">
+        <section
+          className={
+            compactLayout && narrowPane !== "docs"
+              ? "hidden"
+              : "flex min-w-0 flex-1 overflow-hidden"
+          }
+        >
           <nav
-            className="w-[232px] shrink-0 overflow-y-auto border-r px-2 py-3"
+            className={`${compactLayout ? "w-[180px]" : "w-[220px]"} shrink-0 overflow-y-auto border-r px-2 py-3`}
             style={{ borderColor: "var(--ui-border)" }}
           >
             <div className="px-2 pb-2 text-[11px] font-medium" style={{ color: "var(--ui-text-muted)" }}>
@@ -521,12 +612,30 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
               </div>
             ) : null}
           </nav>
-          <article className="min-w-0 flex-1 overflow-y-auto px-8 py-6 text-[14px] leading-[1.7]">
+          <article className="min-w-0 flex-1 overflow-y-auto px-6 py-5 text-[14px] leading-[1.7]">
             {doc && selectedDocPath ? (
               <>
                 {selectedSummary?.workspacePath ? (
-                  <div className="mb-3 font-mono text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
-                    {selectedSummary.workspacePath}
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-[11px]" style={{ color: "var(--ui-text-muted)" }}>
+                      {selectedSummary.workspacePath}
+                    </span>
+                    {onOpenDocInTab ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenDocInTab(selectedSummary.workspacePath!, selectedSummary.label)
+                        }
+                        className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--ui-bg-hover)]"
+                        style={{
+                          borderColor: "var(--ui-border-strong)",
+                          color: "var(--ui-text-primary)",
+                        }}
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>{t.editInDocTabBtn}</span>
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
                 {doc.content.trim() ? (
@@ -549,7 +658,13 @@ export function GameDesignerView(props: GameDesignerViewProps): React.ReactEleme
 
         {/* 右：策划 Agent 对话 */}
         <section
-          className="flex w-[400px] shrink-0 flex-col overflow-hidden border-l"
+          className={
+            compactLayout
+              ? narrowPane === "chat"
+                ? "flex min-w-0 flex-1 flex-col overflow-hidden"
+                : "hidden"
+              : "flex w-[360px] shrink-0 flex-col overflow-hidden border-l"
+          }
           style={{ borderColor: "var(--ui-border)" }}
         >
           <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[13.5px] leading-[1.65]">

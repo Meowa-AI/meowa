@@ -8,7 +8,10 @@ import readline from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMeowaDaemonApp, type MeowaDaemonApp } from "../src/daemon/app.js";
 import { ModelCatalogService } from "../src/daemon/agent/model-service.js";
-import { compareSemverStrings } from "../src/daemon/agent-runtimes/discovery.js";
+import {
+  compareSemverStrings,
+  resolveAntigravityFallbackCandidates,
+} from "../src/daemon/agent-runtimes/discovery.js";
 import { InMemoryCredentialVault } from "../src/shared/credential-vault.js";
 
 let activeApp: MeowaDaemonApp | null = null;
@@ -31,6 +34,30 @@ describe("BYOS CLI 探测与每回合隔离 MCP 会话桥 (M1b)", () => {
   it("语义化版本号比较确保如 Codex 0.171.0 优先于旧版 0.130.0", () => {
     expect(compareSemverStrings("0.171.0-alpha.13.2", "0.130.0-alpha.5")).toBeGreaterThan(0);
     expect(compareSemverStrings("2.1.333", "2.1.123")).toBeGreaterThan(0);
+  });
+
+  it("Antigravity CLI Windows 兜底候选列表包含官方默认安装目录 %LOCALAPPDATA%\\agy\\bin\\agy.exe", () => {
+    const winCandidates = resolveAntigravityFallbackCandidates("win32", {
+      LOCALAPPDATA: "C:\\Users\\Tester\\AppData\\Local",
+    });
+    expect(winCandidates).toEqual([
+      {
+        filePath: "C:\\Users\\Tester\\AppData\\Local\\agy\\bin\\agy.exe",
+        source: "user-local",
+      },
+      {
+        filePath: "C:\\Users\\Tester\\AppData\\Local\\Programs\\Antigravity\\bin\\agy.exe",
+        source: "bundled-app",
+      },
+    ]);
+
+    const macCandidates = resolveAntigravityFallbackCandidates("darwin", {});
+    expect(macCandidates).toEqual([
+      {
+        filePath: "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+        source: "bundled-app",
+      },
+    ]);
   });
 
   it("真实探测本机四大 BYOS CLI 状态，并在启用后将 CLI 模型合入 /models 目录", async () => {

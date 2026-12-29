@@ -122,6 +122,7 @@ function ShortcutsDialog(props: { readonly onClose: () => void }): React.ReactEl
     [dict.help.shortcutPrevTab, "Ctrl+Shift+Tab"],
     [dict.help.shortcutSend, "Enter"],
     [dict.help.shortcutNewline, "Shift+Enter"],
+    [dict.help.shortcutToggleWorkbench, "Ctrl+\\"],
     [dict.help.shortcutReload, "Ctrl+R"],
     [dict.help.shortcutDevTools, "Ctrl+Shift+I"],
   ];
