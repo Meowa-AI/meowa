@@ -62,6 +62,11 @@ export interface CanvasWorkbenchProps {
   readonly onDismissPendingPlace?: (id: string) => void;
   /** 当画布节点变更时即时同步给外层宿主（保证右侧创作面板随时拿到最新画布图片列表） */
   readonly onBoardSnapshotChange?: (board: CanonicalCanvasBoard) => void;
+  /** 当明确绑定的 boardId 在磁盘画布列表中不存在时通知宿主对账清理，避免静默回退篡改主画布 */
+  readonly onBoardMissing?: (
+    missingBoardId: string,
+    latestBoards: readonly CanonicalCanvasBoard[],
+  ) => void;
   /** 悬浮内嵌在画布左上角的自定义插槽（如网页版同款内嵌多画布/工作台标签胶囊） */
   readonly topLeftOverlay?: React.ReactNode;
   /** 悬浮内嵌在画布右上角（积分胶囊旁）的附加工具胶囊插槽 */
@@ -97,6 +102,7 @@ export function CanvasWorkbench(props: CanvasWorkbenchProps): React.ReactElement
         onMovePendingPlace={props.onMovePendingPlace}
         onDismissPendingPlace={props.onDismissPendingPlace}
         onBoardSnapshotChange={props.onBoardSnapshotChange}
+        onBoardMissing={props.onBoardMissing}
         topLeftOverlay={props.topLeftOverlay}
         topRightExtra={props.topRightExtra}
         onCanvasThemeChange={props.onCanvasThemeChange}
@@ -127,6 +133,10 @@ function CanvasWorkbenchInner(props: {
   ) => void;
   readonly onDismissPendingPlace?: (id: string) => void;
   readonly onBoardSnapshotChange?: (board: CanonicalCanvasBoard) => void;
+  readonly onBoardMissing?: (
+    missingBoardId: string,
+    latestBoards: readonly CanonicalCanvasBoard[],
+  ) => void;
   readonly topLeftOverlay?: React.ReactNode;
   readonly topRightExtra?: React.ReactNode;
   readonly onCanvasThemeChange?: (theme: CanvasThemeId) => void;
@@ -140,16 +150,41 @@ function CanvasWorkbenchInner(props: {
   const [cloudProjects, setCloudProjects] = useState<readonly Record<string, unknown>[]>([]);
   const [cloudImportingId, setCloudImportingId] = useState<string | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const reloadSeqRef = useRef(0);
+  const activeBoardIdRef = useRef<string | undefined>(undefined);
+  activeBoardIdRef.current = activeBoard?.id;
+  const onBoardMissingRef = useRef(props.onBoardMissing);
+  onBoardMissingRef.current = props.onBoardMissing;
 
   const reloadBoards = useCallback(
     async (preferBoardId?: string) => {
+      const seq = ++reloadSeqRef.current;
       const list = await adapter.listBoards();
+      // 丢弃已过期的并发加载响应，避免快速切换项目或标签时旧结果反写覆盖
+      if (seq !== reloadSeqRef.current) return;
       setBoards(list);
-      const targetId = preferBoardId ?? props.boardId ?? activeBoard?.id ?? list[0]?.id;
+
+      const pinnedBoardId = preferBoardId ?? props.boardId;
+      if (pinnedBoardId) {
+        const matched = list.find((b) => b.id === pinnedBoardId) ?? null;
+        if (!matched) {
+          // 明确绑定了 boardId 但在磁盘画布列表中不存在时，严禁静默回退到 list[0]（main），
+          // 避免幽灵标签篡改主画布数据并导致 board.id 与宿主 tab.boardId 错位致使「与 AI 对话」无响应
+          setActiveBoard(null);
+          if (list.length > 0) {
+            onBoardMissingRef.current?.(pinnedBoardId, list);
+          }
+          return;
+        }
+        setActiveBoard(matched);
+        return;
+      }
+
+      const targetId = activeBoardIdRef.current ?? list[0]?.id;
       const picked = list.find((b) => b.id === targetId) ?? list[0] ?? null;
       setActiveBoard(picked);
     },
-    [activeBoard?.id, adapter, props.boardId],
+    [adapter, props.boardId],
   );
 
   useEffect(() => {
@@ -705,8 +740,12 @@ function CanvasWorkbenchInner(props: {
                           void adapter
                             .importCloudProject(pid)
                             .then(async (imported) => {
-                              await reloadBoards(imported.id);
                               setCloudImportOpen(false);
+                              if (props.onSelectBoardTab) {
+                                props.onSelectBoardTab(imported.id, imported.title);
+                                return;
+                              }
+                              await reloadBoards(imported.id);
                             })
                             .finally(() => setCloudImportingId(null));
                         }}

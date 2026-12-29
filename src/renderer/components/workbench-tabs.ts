@@ -312,6 +312,73 @@ export function patchWorkbenchTab(
   return changed ? { ...state, tabs: nextTabs } : state;
 }
 
+/**
+ * 将已打开的画布标签页与磁盘最新画布列表对齐：
+ * 1. 磁盘仍存在的画布标签同步最新标题；
+ * 2. 磁盘已不存在的幽灵/失效画布标签（例如外部 Git 清理、Undo 或跨版本残留的 localStorage 标签）自动剔除，
+ *    避免画布组件回退渲染主画布导致编辑误覆盖 main.json 或 boardId 错位致使「与 AI 对话」无响应；
+ * 3. 若当前激活标签正好被剔除，优先平滑切到已打开的主画布标签或最近存活标签；若标签被清空则打开主画布（或首块有效画布）。
+ */
+export function reconcileCanvasTabsWithDiskBoards(
+  state: ProjectWorkbenchTabsState,
+  diskBoards: ReadonlyArray<{ readonly id: string; readonly title: string }>,
+): ProjectWorkbenchTabsState {
+  if (diskBoards.length === 0) return state;
+
+  const titleById = new Map(diskBoards.map((b) => [b.id, b.title]));
+  let changed = false;
+  const nextTabs: WorkbenchTab[] = [];
+  let removedActiveIndex = -1;
+
+  for (let i = 0; i < state.tabs.length; i += 1) {
+    const tab = state.tabs[i]!;
+    if (tab.kind !== "canvas") {
+      nextTabs.push(tab);
+      continue;
+    }
+    const diskTitle = titleById.get(tab.boardId);
+    if (diskTitle === undefined) {
+      changed = true;
+      if (tab.id === state.activeTabId) {
+        removedActiveIndex = nextTabs.length;
+      }
+      continue;
+    }
+    if (diskTitle && diskTitle !== tab.title) {
+      changed = true;
+      nextTabs.push({ ...tab, title: diskTitle });
+    } else {
+      nextTabs.push(tab);
+    }
+  }
+
+  if (!changed) return state;
+
+  if (nextTabs.length === 0) {
+    const fallbackBoard = diskBoards.find((b) => b.id === "main") ?? diskBoards[0]!;
+    const fallbackTab: WorkbenchTab = {
+      id: nextWorkbenchTabId("canvas"),
+      kind: "canvas",
+      boardId: fallbackBoard.id,
+      title: fallbackBoard.title,
+    };
+    return { tabs: [fallbackTab], activeTabId: fallbackTab.id };
+  }
+
+  if (nextTabs.some((t) => t.id === state.activeTabId)) {
+    return { tabs: nextTabs, activeTabId: state.activeTabId };
+  }
+
+  // 被关闭的是激活态失效画布标签：优先切到已打开的主画布，其次切到原位置邻近存活标签
+  const openMainTab = nextTabs.find((t) => t.kind === "canvas" && t.boardId === "main");
+  if (openMainTab) {
+    return { tabs: nextTabs, activeTabId: openMainTab.id };
+  }
+  const neighbor =
+    nextTabs[Math.min(Math.max(0, removedActiveIndex), nextTabs.length - 1)] ?? nextTabs[0]!;
+  return { tabs: nextTabs, activeTabId: neighbor.id };
+}
+
 const WORKBENCH_TABS_STORAGE_PREFIX = "meowa.studio.workbenchTabs.v1.";
 
 function isValidPersistedTab(raw: unknown): raw is WorkbenchTab {

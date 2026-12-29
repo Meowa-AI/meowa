@@ -17,6 +17,7 @@ import {
   openNewLauncherTab,
   openOrFocusWorkbenchTab,
   patchWorkbenchTab,
+  reconcileCanvasTabsWithDiskBoards,
   reorderWorkbenchTabs,
 } from "../src/renderer/components/workbench-tabs.js";
 
@@ -276,6 +277,52 @@ describe("Workbench Multi-Tab State Machine: Codex 风格新建标签页与多�
     const othersClosed = closeOtherWorkbenchTabs(state, id3);
     expect(othersClosed.tabs.map((t) => t.id)).toEqual([id3]);
     expect(othersClosed.activeTabId).toBe(id3);
+  });
+
+  it("reconcileCanvasTabsWithDiskBoards 自动清理磁盘已不存在的幽灵画布标签并平滑回切有效画布", () => {
+    const mainTabId = nextWorkbenchTabId("canvas");
+    const ghostTabId = nextWorkbenchTabId("canvas");
+    const plannerTabId = nextWorkbenchTabId("planner");
+
+    // 场景 1：激活标签「画布 2」指向磁盘已删除的 boardId，对账后应移除幽灵标签并平滑切回已打开的 main 主画布
+    const withGhost = {
+      tabs: [
+        { id: mainTabId, kind: "canvas" as const, boardId: "main", title: "旧主画布标题" },
+        { id: ghostTabId, kind: "canvas" as const, boardId: "board_deleted_2", title: "画布 2" },
+        { id: plannerTabId, kind: "planner" as const, title: "策划与立项" },
+      ],
+      activeTabId: ghostTabId,
+    };
+
+    const reconciled = reconcileCanvasTabsWithDiskBoards(withGhost, [
+      { id: "main", title: "lumina_pawfishing Main Canvas" },
+      { id: "board_3", title: "画布 3" },
+    ]);
+    expect(reconciled.tabs.map((t) => t.id)).toEqual([mainTabId, plannerTabId]);
+    expect(reconciled.activeTabId).toBe(mainTabId);
+    expect(reconciled.tabs[0]?.kind === "canvas" ? reconciled.tabs[0].title : null).toBe(
+      "lumina_pawfishing Main Canvas",
+    );
+
+    // 再次对账无变化时保持原对象引用不触发多余渲染
+    const unchanged = reconcileCanvasTabsWithDiskBoards(reconciled, [
+      { id: "main", title: "lumina_pawfishing Main Canvas" },
+      { id: "board_3", title: "画布 3" },
+    ]);
+    expect(unchanged).toBe(reconciled);
+
+    // 场景 2：所有已打开标签均为已失效画布时，自动回落打开磁盘上的主画布
+    const onlyGhost = {
+      tabs: [{ id: ghostTabId, kind: "canvas" as const, boardId: "board_gone", title: "画布 2" }],
+      activeTabId: ghostTabId,
+    };
+    const recovered = reconcileCanvasTabsWithDiskBoards(onlyGhost, [
+      { id: "main", title: "Main Canvas" },
+    ]);
+    expect(recovered.tabs).toHaveLength(1);
+    expect(recovered.tabs[0]?.kind).toBe("canvas");
+    expect(recovered.tabs[0]?.kind === "canvas" ? recovered.tabs[0].boardId : null).toBe("main");
+    expect(recovered.activeTabId).toBe(recovered.tabs[0]?.id);
   });
 
   it("normalizePreviewUrl 规范化本地开发地址并严格拦截危险协议", () => {

@@ -103,6 +103,7 @@ import {
   openNewLauncherTab,
   openOrFocusWorkbenchTab,
   patchWorkbenchTab,
+  reconcileCanvasTabsWithDiskBoards,
   reorderWorkbenchTabs,
   savePersistedProjectTabs,
   type PreviewModePreference,
@@ -277,38 +278,81 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
 
   // 按项目隔离记忆已打开的右侧工作台标签组并持久化至 localStorage，切换项目或重启客户端不丢失标签布局
   const tabsByProjectRef = useRef<Record<string, ProjectWorkbenchTabsState>>({});
-  const [tabsState, setTabsState] = useState<ProjectWorkbenchTabsState>(() => {
-    const init =
-      (!isPopout ? loadPersistedProjectTabs(project.id) : null) ?? buildInitialTabsForProject();
-    tabsByProjectRef.current[project.id] = init;
-    return init;
-  });
+  const resolveTabsForProject = useCallback(
+    (targetProjectId: string): ProjectWorkbenchTabsState => {
+      const cached = tabsByProjectRef.current[targetProjectId];
+      if (cached) return cached;
+      const restored =
+        (!isPopout ? loadPersistedProjectTabs(targetProjectId) : null) ??
+        buildInitialTabsForProject();
+      tabsByProjectRef.current[targetProjectId] = restored;
+      return restored;
+    },
+    [buildInitialTabsForProject, isPopout],
+  );
+
+  const [tabsBundle, setTabsBundle] = useState<{
+    readonly projectId: string;
+    readonly state: ProjectWorkbenchTabsState;
+  }>(() => ({
+    projectId: project.id,
+    state: resolveTabsForProject(project.id),
+  }));
+
+  // 切换项目瞬间同步解析目标项目的标签组，绝不把上一个项目的旧画布标签带入新项目的首帧渲染
+  const tabsState =
+    tabsBundle.projectId === project.id ? tabsBundle.state : resolveTabsForProject(project.id);
+
+  const currentProjectIdRef = useRef(project.id);
+  currentProjectIdRef.current = project.id;
+  const tabsStateRef = useRef(tabsState);
+  tabsStateRef.current = tabsState;
 
   const updateProjectTabs = useCallback(
     (updater: (prev: ProjectWorkbenchTabsState) => ProjectWorkbenchTabsState) => {
-      setTabsState((prev) => {
-        const next = updater(prev);
-        tabsByProjectRef.current[project.id] = next;
-        if (!isPopout) {
-          savePersistedProjectTabs(project.id, next);
+      const ownerProjectId = project.id;
+      // 丢弃旧项目异步闭包回写，防止跨项目污染 localStorage 中的标签布局
+      if (currentProjectIdRef.current !== ownerProjectId) return;
+      setTabsBundle((bundle) => {
+        const baseState =
+          bundle.projectId === ownerProjectId
+            ? bundle.state
+            : resolveTabsForProject(ownerProjectId);
+        const next = updater(baseState);
+        if (next === baseState && bundle.projectId === ownerProjectId) {
+          return bundle;
         }
-        return next;
+        tabsByProjectRef.current[ownerProjectId] = next;
+        if (!isPopout) {
+          savePersistedProjectTabs(ownerProjectId, next);
+        }
+        return { projectId: ownerProjectId, state: next };
       });
     },
-    [isPopout, project.id],
+    [isPopout, project.id, resolveTabsForProject],
   );
 
-  // 切换项目时恢复该项目的右侧标签组
+  // 解析画布动作对应的真实标签 boardId：兜底保护避免画布回调与当前激活画布标签失配导致「与 AI 对话」无反应
+  const resolveCreationTargetBoardId = useCallback((requestedBoardId: string): string => {
+    const curTabs = tabsStateRef.current;
+    if (curTabs.tabs.some((t) => t.kind === "canvas" && t.boardId === requestedBoardId)) {
+      return requestedBoardId;
+    }
+    const curActive = curTabs.tabs.find((t) => t.id === curTabs.activeTabId);
+    if (curActive?.kind === "canvas") {
+      return curActive.boardId;
+    }
+    return requestedBoardId;
+  }, []);
+
+  // 切换项目时同步重置该项目的瞬态工作台状态
   const lastProjectIdRef = useRef(project.id);
   useEffect(() => {
     if (lastProjectIdRef.current === project.id) return;
     lastProjectIdRef.current = project.id;
-    const restored =
-      tabsByProjectRef.current[project.id] ??
-      (!isPopout ? loadPersistedProjectTabs(project.id) : null) ??
-      buildInitialTabsForProject();
-    tabsByProjectRef.current[project.id] = restored;
-    setTabsState(restored);
+    const restored = resolveTabsForProject(project.id);
+    setTabsBundle({ projectId: project.id, state: restored });
+    setBoards([]);
     setFloatingPreviewTabIds(new Set());
     setPreviewAnalysis(null);
     setPreviewAnalysisLoading(true);
@@ -324,7 +368,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
     setCreationCmdByBoard({});
     setPendingPlacesByBoard({});
     setFocusElementByBoard({});
-  }, [buildInitialTabsForProject, isPopout, project.id]);
+  }, [project.id, resolveTabsForProject]);
 
   // LibTV 风格标签栏交互状态：双击内联重命名画布、拖拽重排、右键菜单与 ☰ 全部标签总览弹层
   const tabStripRef = useRef<HTMLDivElement | null>(null);
@@ -412,30 +456,24 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
 
   const flatFiles = useMemo(() => flattenWorkspaceFiles(tree), [tree]);
 
+  const overviewSeqRef = useRef(0);
   const loadWorkspaceOverview = useCallback(async () => {
+    const reqProjectId = project.id;
+    const seq = ++overviewSeqRef.current;
     const [filesRes, boardsRes, analysisRes] = await Promise.all([
-      studioApi.listProjectFiles(project.id).catch(() => null),
-      studioApi.listCanvasBoards(project.id).catch(() => null),
-      studioApi.getPreviewAnalysis(project.id).catch(() => null),
+      studioApi.listProjectFiles(reqProjectId).catch(() => null),
+      studioApi.listCanvasBoards(reqProjectId).catch(() => null),
+      studioApi.getPreviewAnalysis(reqProjectId).catch(() => null),
     ]);
+    // 丢弃切走项目后或被新刷新超越的过期异步响应
+    if (currentProjectIdRef.current !== reqProjectId || overviewSeqRef.current !== seq) {
+      return;
+    }
     if (filesRes) setTree(filesRes.tree);
     if (boardsRes) {
       setBoards(boardsRes.boards);
-      // 将磁盘最新的画布标题同步到已打开的画布标签页，保持命名一致
-      const titleById = new Map(boardsRes.boards.map((b) => [b.id, b.title]));
-      updateProjectTabs((prev) => {
-        let changed = false;
-        const nextTabs = prev.tabs.map((t) => {
-          if (t.kind !== "canvas") return t;
-          const diskTitle = titleById.get(t.boardId);
-          if (diskTitle && diskTitle !== t.title) {
-            changed = true;
-            return { ...t, title: diskTitle };
-          }
-          return t;
-        });
-        return changed ? { ...prev, tabs: nextTabs } : prev;
-      });
+      // 将已打开的画布标签与磁盘最新画布列表对齐：同步最新标题并自动剔除磁盘已不存在的失效幽灵标签
+      updateProjectTabs((prev) => reconcileCanvasTabsWithDiskBoards(prev, boardsRes.boards));
     }
     setPreviewAnalysis(analysisRes);
     setPreviewAnalysisLoading(false);
@@ -1036,14 +1074,15 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
         );
       },
       onOpenCloudGenerate: (req) => {
-        setXiaomeiOpenByBoard((prev) => ({ ...prev, [req.boardId]: true }));
+        const targetBoardId = resolveCreationTargetBoardId(req.boardId);
+        setXiaomeiOpenByBoard((prev) => ({ ...prev, [targetBoardId]: true }));
         setCreationModeByBoard((prev) => ({
           ...prev,
-          [req.boardId]: req.selectedNode?.type === "image" ? "image-edit" : "perfect-pixel",
+          [targetBoardId]: req.selectedNode?.type === "image" ? "image-edit" : "perfect-pixel",
         }));
         setCreationCmdByBoard((prev) => ({
           ...prev,
-          [req.boardId]: {
+          [targetBoardId]: {
             nonce: Date.now(),
             kind: "launch-mode",
             mode: req.selectedNode?.type === "image" ? "image-edit" : "perfect-pixel",
@@ -1064,11 +1103,12 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
         prefillPrompt,
         worldAnchor,
       }) => {
-        setXiaomeiOpenByBoard((prev) => ({ ...prev, [boardId]: true }));
-        setCreationModeByBoard((prev) => ({ ...prev, [boardId]: mode }));
+        const targetBoardId = resolveCreationTargetBoardId(boardId);
+        setXiaomeiOpenByBoard((prev) => ({ ...prev, [targetBoardId]: true }));
+        setCreationModeByBoard((prev) => ({ ...prev, [targetBoardId]: mode }));
         setCreationCmdByBoard((prev) => ({
           ...prev,
-          [boardId]: {
+          [targetBoardId]: {
             nonce: Date.now(),
             kind: "launch-mode",
             mode,
@@ -1081,10 +1121,11 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
         }));
       },
       onSubmitLaunchpadPrompt: ({ boardId, prompt, worldAnchor }) => {
-        setXiaomeiOpenByBoard((prev) => ({ ...prev, [boardId]: true }));
+        const targetBoardId = resolveCreationTargetBoardId(boardId);
+        setXiaomeiOpenByBoard((prev) => ({ ...prev, [targetBoardId]: true }));
         setCreationCmdByBoard((prev) => ({
           ...prev,
-          [boardId]: {
+          [targetBoardId]: {
             nonce: Date.now(),
             kind: "submit-prompt",
             prompt,
@@ -1093,11 +1134,12 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
         }));
       },
       onRunImageTool: ({ boardId, tool, element, worldAnchor }) => {
-        setXiaomeiOpenByBoard((prev) => ({ ...prev, [boardId]: true }));
-        setCreationModeByBoard((prev) => ({ ...prev, [boardId]: "image-edit" }));
+        const targetBoardId = resolveCreationTargetBoardId(boardId);
+        setXiaomeiOpenByBoard((prev) => ({ ...prev, [targetBoardId]: true }));
+        setCreationModeByBoard((prev) => ({ ...prev, [targetBoardId]: "image-edit" }));
         setCreationCmdByBoard((prev) => ({
           ...prev,
-          [boardId]: {
+          [targetBoardId]: {
             nonce: Date.now(),
             kind: "run-tool",
             mode: "image-edit",
@@ -1134,18 +1176,19 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
         return res;
       },
       onOpenXiaomeiAgent: ({ boardId, referenceElementIds, toggleIfNoRefs }) => {
+        const targetBoardId = resolveCreationTargetBoardId(boardId);
         const hasRefs = Boolean(referenceElementIds && referenceElementIds.length > 0);
         if (hasRefs && referenceElementIds) {
           setXiaomeiPendingRefsByBoard((prev) => ({
             ...prev,
-            [boardId]: [...new Set([...(prev[boardId] ?? []), ...referenceElementIds])],
+            [targetBoardId]: [...new Set([...(prev[targetBoardId] ?? []), ...referenceElementIds])],
           }));
-          setXiaomeiOpenByBoard((prev) => ({ ...prev, [boardId]: true }));
+          setXiaomeiOpenByBoard((prev) => ({ ...prev, [targetBoardId]: true }));
           return;
         }
         setXiaomeiOpenByBoard((prev) => ({
           ...prev,
-          [boardId]: toggleIfNoRefs ? !prev[boardId] : true,
+          [targetBoardId]: toggleIfNoRefs ? !prev[targetBoardId] : true,
         }));
       },
     }),
@@ -1157,6 +1200,7 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
       openPreviewTab,
       project.id,
       project.trustedAt,
+      resolveCreationTargetBoardId,
       syncState,
     ],
   );
@@ -2122,10 +2166,17 @@ export function WorkbenchPanel(props: WorkbenchPanelProps): React.ReactElement {
                     const currentBoard = boards.find((b) => b.id === tab.boardId) ?? null;
                     return (
                       <CanvasWorkbench
+                        key={`${project.id}:${tab.boardId}`}
                         adapter={canvasAdapter}
                         locale={locale}
                         workspaceRevision={workspaceRevision}
                         boardId={tab.boardId}
+                        onBoardMissing={(_missingBoardId, latestBoards) => {
+                          setBoards(latestBoards);
+                          updateProjectTabs((prev) =>
+                            reconcileCanvasTabsWithDiskBoards(prev, latestBoards),
+                          );
+                        }}
                         xiaomeiOpen={Boolean(xiaomeiOpenByBoard[tab.boardId])}
                         xiaomeiRunning={Boolean(xiaomeiRunningByBoard[tab.boardId])}
                         activeCreationMode={boardMode}
