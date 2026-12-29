@@ -1,0 +1,24 @@
+{
+  "name": "@meowa/video-compositions",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "meowa-source": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@meowa/video-core": "workspace:*",
+    "remotion": "4.0.550"
+  },
+  "devDependencies": {
+    "@remotion/bundler": "4.0.550",
+    "@remotion/renderer": "4.0.550"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

@@ -12,8 +12,9 @@
   ],
   "scripts": {
     "build": "bun run build:host && bun run build:renderer",
-    "build:host": "node scripts/build-win32-host.mjs && bun --bun node_modules/typescript/bin/tsc -p packages/godot-exporters/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p packages/game-sdk/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json && bun build src/desktop/preload.cts --outfile dist/desktop/preload.cjs --format cjs --target node --external electron",
+    "build:host": "node scripts/build-win32-host.mjs && bun --bun node_modules/typescript/bin/tsc -p packages/godot-exporters/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p packages/video-core/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p packages/game-sdk/tsconfig.json && bun --bun node_modules/typescript/bin/tsc -p tsconfig.build.json && bun build src/desktop/preload.cts --outfile dist/desktop/preload.cjs --format cjs --target node --external electron",
     "build:renderer": "bun --bun node_modules/vite/bin/vite.js build",
+    "build:video": "node scripts/build-video-compositions.mjs",
     "ensure:godot": "node scripts/ensure-bundled-godot.mjs",
     "dev": "bun --bun node_modules/concurrently/dist/bin/index.js --kill-others --names daemon,renderer --prefix-colors cyan,green \"bun run dev:daemon\" \"bun run dev:renderer\"",
     "dev:daemon": "node --conditions=meowa-source --import tsx --watch src/daemon/server.ts --dev",
@@ -38,6 +39,7 @@
     "@meowa/canvas-workbench": "workspace:*",
     "@meowa/game-sdk": "workspace:*",
     "@meowa/godot-exporters": "workspace:*",
+    "@meowa/video-core": "workspace:*",
     "fastify": "^5.12.5",
     "ignore": "7.0.8",
     "jsonc-parser": "3.3.1",

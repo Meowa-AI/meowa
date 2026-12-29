@@ -20,8 +20,13 @@ files:
   - "!**/*.d.cts"
   # 剔除仅终端 TUI 使用的跨平台未签名原生 .node 二进制，保持纯 JS 边界并消除签名/公证阻碍
   - "!node_modules/@earendil-works/pi-tui/native/**/*"
+  # 剔除仅构建期或按需模块分发的 Remotion 打包器与平台二进制，保持主安装包精简纯 JS
+  - "!node_modules/@remotion/bundler/**/*"
+  - "!node_modules/@remotion/compositor-*/**/*"
   - packages/godot-exporters/dist/**/*.js
   - packages/godot-exporters/package.json
+  - packages/video-core/dist/**/*.js
+  - packages/video-core/package.json
   - packages/game-sdk/dist/**/*.js
   - packages/game-sdk/package.json
   - package.json
@@ -35,6 +40,8 @@ extraResources:
     to: harness
   - from: resources/templates
     to: templates
+  - from: resources/video-compositions
+    to: video-compositions
   - from: resources/icon.ico
     to: icon.ico
   - from: resources/icon.png
@@ -51,6 +58,7 @@ asarUnpack:
   - package.json
   - dist/daemon/infra/sqlite-ledger-worker.js
   - dist/daemon/mcp/stdio-http-relay.js
+  - dist/daemon/video/render-worker.js
 
 # 静态自动更新发布清单配置（自动生成 latest.yml 与 .blockmap，供桌面更新检查器与后续热更复用）
 publish:
