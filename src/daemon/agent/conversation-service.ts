@@ -471,7 +471,7 @@ export class ConversationService {
       return 272_000;
     }
     if (model.provider === "claude-code-cli" || id.includes("claude")) {
-      return 200_000;
+      return id.includes("[1m]") ? 1_000_000 : 200_000;
     }
     if (model.provider === "antigravity-cli" || id.includes("gemini")) {
       return 1_000_000;

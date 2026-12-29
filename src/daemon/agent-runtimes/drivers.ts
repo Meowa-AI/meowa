@@ -168,6 +168,242 @@ export function mapCodexEffortValue(level?: AgentReasoningLevel): string | undef
   return level;
 }
 
+const ACP_THOUGHT_LADDER = ["low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * 将统一思考强度映射为 ACP `thought_level` 配置值（low / medium / high / xhigh）：
+ * 若 ACP 服务端声明了当前模型支持的 `allowedValues`，在目标档位不受支持时自动向下钳位至最近可用档位，避免切换模型时触发无效参数报错。
+ */
+export function mapAcpThoughtLevelValue(
+  level?: AgentReasoningLevel,
+  allowedValues?: readonly string[],
+): string | undefined {
+  if (!level || level === "off") return undefined;
+  let mapped: string;
+  if (level === "minimal") {
+    mapped = "low";
+  } else if (level === "max" || level === "ultra" || level === "persistent") {
+    mapped = "xhigh";
+  } else {
+    mapped = level;
+  }
+
+  if (!allowedValues || allowedValues.length === 0) {
+    return mapped;
+  }
+
+  const allowedMap = new Map<string, string>();
+  for (const raw of allowedValues) {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      allowedMap.set(trimmed.toLowerCase(), trimmed);
+    }
+  }
+  const exact = allowedMap.get(mapped);
+  if (exact) return exact;
+
+  const targetIdx = ACP_THOUGHT_LADDER.indexOf(
+    mapped as (typeof ACP_THOUGHT_LADDER)[number],
+  );
+  if (targetIdx >= 0) {
+    for (let i = targetIdx - 1; i >= 0; i--) {
+      const candidate = allowedMap.get(ACP_THOUGHT_LADDER[i]!);
+      if (candidate) return candidate;
+    }
+    for (let i = targetIdx + 1; i < ACP_THOUGHT_LADDER.length; i++) {
+      const candidate = allowedMap.get(ACP_THOUGHT_LADDER[i]!);
+      if (candidate) return candidate;
+    }
+  }
+  return undefined;
+}
+
+interface AcpSelectConfigOption {
+  readonly id: string;
+  readonly category?: string;
+  readonly currentValue?: string;
+  readonly optionValues: readonly string[];
+}
+
+function parseAcpConfigOptions(raw: unknown): AcpSelectConfigOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AcpSelectConfigOption[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    const id = typeof rec?.id === "string" ? rec.id.trim() : "";
+    if (!id) continue;
+    const rawOpts = Array.isArray(rec?.options) ? rec.options : [];
+    const optionValues: string[] = [];
+    for (const opt of rawOpts) {
+      const optRec = asRecord(opt);
+      const val = typeof optRec?.value === "string" ? optRec.value.trim() : "";
+      if (val && !optionValues.includes(val)) {
+        optionValues.push(val);
+      }
+    }
+    out.push({
+      id,
+      ...(typeof rec?.category === "string" ? { category: rec.category.trim() } : {}),
+      ...(typeof rec?.currentValue === "string"
+        ? { currentValue: rec.currentValue.trim() }
+        : {}),
+      optionValues,
+    });
+  }
+  return out;
+}
+
+function findAcpConfigOption(
+  options: readonly AcpSelectConfigOption[],
+  target: "model" | "thought_level",
+): AcpSelectConfigOption | undefined {
+  return options.find((opt) => opt.category === target || opt.id === target);
+}
+
+function isAcpMethodNotFoundError(err: unknown): boolean {
+  const code = (err as { rpcCode?: unknown })?.rpcCode;
+  return code === -32601 || /method not found/iu.test(String(err));
+}
+
+/**
+ * 在 ACP 会话建立或恢复后下发目标模型与思考强度：
+ * 1. 优先采用 ACP 标准 `session/set_config_option`（分别配置 `model` 与 `thought_level`），并利用返回值刷新最新可选思考档位；
+ * 2. 若仅声明旧版 `models.availableModels` 或遇到历史组合 ID（如 `gemini-4-neon-xhigh`），自动兼容回退至 `session/set_model`。
+ */
+async function applyAcpSessionModelAndThoughtLevel(params: {
+  readonly sessionId: string;
+  readonly sessionMeta: Record<string, unknown>;
+  readonly wasLoadedSession: boolean;
+  readonly modelId: string;
+  readonly reasoningLevel?: AgentReasoningLevel;
+  readonly rpcCall: (
+    method: string,
+    rpcParams: Record<string, unknown>,
+    timeoutMs?: number,
+  ) => Promise<Record<string, unknown>>;
+}): Promise<void> {
+  const { sessionId, sessionMeta, wasLoadedSession, reasoningLevel, rpcCall } = params;
+  const desiredModelId =
+    params.modelId && params.modelId !== "default" ? params.modelId.trim() : undefined;
+
+  let configOptions = parseAcpConfigOptions(sessionMeta.configOptions);
+  const modelsObj = asRecord(sessionMeta.models);
+  const currentLegacyModelId =
+    typeof modelsObj?.currentModelId === "string" ? modelsObj.currentModelId.trim() : undefined;
+  const availableModelIds: string[] = [];
+  if (Array.isArray(modelsObj?.availableModels)) {
+    for (const item of modelsObj.availableModels) {
+      const rec = asRecord(item);
+      const mid = typeof rec?.modelId === "string" ? rec.modelId.trim() : "";
+      if (mid && !availableModelIds.includes(mid)) {
+        availableModelIds.push(mid);
+      }
+    }
+  }
+
+  let usedLegacySetModel = false;
+
+  const resolveLegacyModelCandidate = (baseModelId: string): string => {
+    if (availableModelIds.includes(baseModelId)) {
+      return baseModelId;
+    }
+    const mappedThought = mapAcpThoughtLevelValue(reasoningLevel);
+    if (mappedThought) {
+      const combined = `${baseModelId}-${mappedThought}`;
+      if (availableModelIds.includes(combined)) {
+        return combined;
+      }
+    }
+    const prefixMatch = availableModelIds.find((id) =>
+      id.toLowerCase().startsWith(`${baseModelId.toLowerCase()}-`),
+    );
+    return prefixMatch ?? baseModelId;
+  };
+
+  if (desiredModelId) {
+    const modelOpt = findAcpConfigOption(configOptions, "model");
+    const isExactConfigOption =
+      Boolean(modelOpt) &&
+      (modelOpt!.optionValues.length === 0 || modelOpt!.optionValues.includes(desiredModelId));
+
+    if (modelOpt && isExactConfigOption) {
+      if (modelOpt.currentValue !== desiredModelId) {
+        const res = await rpcCall("session/set_config_option", {
+          sessionId,
+          configId: modelOpt.id,
+          value: desiredModelId,
+        });
+        const nextOpts = parseAcpConfigOptions(res.configOptions);
+        if (nextOpts.length > 0) {
+          configOptions = nextOpts;
+        }
+      }
+    } else if (modelOpt && availableModelIds.includes(desiredModelId)) {
+      // 兼容旧会话中保存的组合模型 ID（如 gemini-4-neon-xhigh）
+      if (currentLegacyModelId !== desiredModelId) {
+        await rpcCall("session/set_model", { sessionId, modelId: desiredModelId });
+      }
+      usedLegacySetModel = true;
+    } else if (!modelOpt && availableModelIds.length > 0) {
+      const candidate = resolveLegacyModelCandidate(desiredModelId);
+      if (currentLegacyModelId !== candidate) {
+        await rpcCall("session/set_model", { sessionId, modelId: candidate });
+      }
+      usedLegacySetModel = true;
+    } else if (modelOpt || wasLoadedSession) {
+      // session/load 可能未返回 configOptions，或服务端有新模型未出现在缓存中：先试 set_config_option，失败再兼容回退 set_model
+      try {
+        const res = await rpcCall("session/set_config_option", {
+          sessionId,
+          configId: modelOpt?.id ?? "model",
+          value: desiredModelId,
+        });
+        const nextOpts = parseAcpConfigOptions(res.configOptions);
+        if (nextOpts.length > 0) {
+          configOptions = nextOpts;
+        }
+      } catch (cfgErr) {
+        const candidate = resolveLegacyModelCandidate(desiredModelId);
+        try {
+          await rpcCall("session/set_model", { sessionId, modelId: candidate });
+          usedLegacySetModel = true;
+        } catch (modelErr) {
+          if (!isAcpMethodNotFoundError(cfgErr) || !isAcpMethodNotFoundError(modelErr)) {
+            throw cfgErr;
+          }
+        }
+      }
+    }
+  }
+
+  if (!usedLegacySetModel && reasoningLevel && reasoningLevel !== "off") {
+    const thoughtOpt = findAcpConfigOption(configOptions, "thought_level");
+    if (thoughtOpt) {
+      const targetThought = mapAcpThoughtLevelValue(reasoningLevel, thoughtOpt.optionValues);
+      if (targetThought && thoughtOpt.currentValue !== targetThought) {
+        await rpcCall("session/set_config_option", {
+          sessionId,
+          configId: thoughtOpt.id,
+          value: targetThought,
+        });
+      }
+    } else if (wasLoadedSession && configOptions.length === 0) {
+      const targetThought = mapAcpThoughtLevelValue(reasoningLevel);
+      if (targetThought) {
+        try {
+          await rpcCall("session/set_config_option", {
+            sessionId,
+            configId: "thought_level",
+            value: targetThought,
+          });
+        } catch {
+          // 若恢复的会话模型不支持 thought_level（如 Orchestrator）或旧版服务端不支持，安全忽略
+        }
+      }
+    }
+  }
+}
+
 export async function runNativeCliTurn(
   input: CliTurnExecutionInput,
 ): Promise<CliTurnExecutionResult> {
@@ -1678,7 +1914,7 @@ async function runAntigravityAcpTurn(
         method?: string;
         params?: Record<string, unknown>;
         result?: Record<string, unknown>;
-        error?: { message?: string };
+        error?: { code?: number; message?: string };
       };
 
       // 处理来自 ACP Agent 的反向请求（如 session/request_permission）
@@ -1773,7 +2009,13 @@ async function runAntigravityAcpTurn(
         pending.delete(msg.id);
         clearTimeout(waiter.timer);
         if (msg.error) {
-          waiter.reject(new Error(msg.error.message ?? "ACP RPC error"));
+          const rpcErr = new Error(msg.error.message ?? "ACP RPC error") as Error & {
+            rpcCode?: number;
+          };
+          if (typeof msg.error.code === "number") {
+            rpcErr.rpcCode = msg.error.code;
+          }
+          waiter.reject(rpcErr);
         } else {
           waiter.resolve(msg.result ?? {});
         }
@@ -1848,20 +2090,35 @@ async function runAntigravityAcpTurn(
           ];
 
     let sessionId = input.resumeSessionId;
+    let sessionMeta: Record<string, unknown> = {};
+    let wasLoadedSession = false;
     if (sessionId && agentCaps.loadSession === true) {
-      await rpcCall("session/load", {
+      sessionMeta = await rpcCall("session/load", {
         sessionId,
         cwd: effectiveCwd,
         mcpServers,
       });
+      wasLoadedSession = true;
     } else {
       const created = await rpcCall("session/new", {
         cwd: effectiveCwd,
         mcpServers,
       });
+      sessionMeta = created;
       if (typeof created.sessionId === "string") {
         sessionId = created.sessionId;
       }
+    }
+
+    if (sessionId) {
+      await applyAcpSessionModelAndThoughtLevel({
+        sessionId,
+        sessionMeta,
+        wasLoadedSession,
+        modelId: input.modelId,
+        reasoningLevel: input.reasoningLevel,
+        rpcCall,
+      });
     }
 
     let basePrompt =

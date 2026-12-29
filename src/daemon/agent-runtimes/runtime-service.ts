@@ -205,8 +205,9 @@ export class AgentRuntimeManager {
     for (const status of statuses) {
       if (!status.enabled || !status.detected || status.authStatus === "signed-out") continue;
       for (const m of status.models) {
+        // 显式传入空数组 [] 表示该模型不支持思考强度调节（如 Antigravity Orchestrator），仅未声明时兜底默认三档
         const levels =
-          m.reasoningLevels && m.reasoningLevels.length > 0
+          m.reasoningLevels !== undefined
             ? m.reasoningLevels
             : (["low", "medium", "high"] as const);
         const supportsReasoning = levels.some((level) => level !== "off");

@@ -544,6 +544,9 @@ export async function probeRuntimeAuthAndModels(
   }
 
   if (id === "claude-code-cli") {
+    let authStatus: RuntimeAuthAndModelProbe["authStatus"] = "unknown";
+    let accountLabel: string | undefined;
+
     try {
       const { stdout } = await execFileAsync(
         executable.command,
@@ -556,28 +559,429 @@ export async function probeRuntimeAuthAndModels(
         email?: unknown;
       };
       if (parsed.loggedIn === true) {
-        return {
-          authStatus: "signed-in",
-          ...(typeof parsed.email === "string" && parsed.email
-            ? { accountLabel: parsed.email }
+        authStatus = "signed-in";
+        accountLabel =
+          typeof parsed.email === "string" && parsed.email
+            ? parsed.email
             : typeof parsed.authMethod === "string"
-              ? { accountLabel: parsed.authMethod }
-              : {}),
-          models: meta.defaultModels,
-        };
-      }
-      if (parsed.loggedIn === false) {
+              ? parsed.authMethod
+              : undefined;
+      } else if (parsed.loggedIn === false) {
         return { authStatus: "signed-out", models: meta.defaultModels };
       }
     } catch {
-      // 旧版或离线忽略
+      // 旧版或离线忽略，继续尝试动态模型探测
     }
+
+    const claudeCatalog = await probeClaudeStreamJsonCatalog(executable, env);
+    return {
+      authStatus,
+      ...(accountLabel ? { accountLabel } : {}),
+      models:
+        claudeCatalog && claudeCatalog.length > 0 ? claudeCatalog : meta.defaultModels,
+    };
+  }
+
+  if (id === "antigravity-cli") {
+    const agyProbe = await probeAntigravityModelsCatalog(executable, env);
+    return {
+      authStatus: agyProbe.authStatus,
+      models: agyProbe.models.length > 0 ? agyProbe.models : meta.defaultModels,
+    };
   }
 
   return {
     authStatus: "unknown",
     models: meta.defaultModels,
   };
+}
+
+/**
+ * 通过 Claude Code 双向 stream-json `initialize` 控制握手无损拉取当前账号可用模型与思考强度（零 Token 消耗）：
+ * 附加 `--no-session-persistence` 确保探测不会在 ~/.claude/projects 下残留空白会话记录。
+ */
+async function probeClaudeStreamJsonCatalog(
+  executable: DiscoveredExecutable,
+  env: NodeJS.ProcessEnv,
+): Promise<readonly RuntimeDiscoveredModel[] | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: readonly RuntimeDiscoveredModel[] | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rl.close();
+      try {
+        child.kill();
+      } catch {
+        // 忽略退出异常
+      }
+      resolve(val);
+    };
+
+    const probeEnv: NodeJS.ProcessEnv = {
+      ...env,
+      CLAUDE_CODE_ENTRYPOINT: APP_SLUG,
+      CLAUDE_CODE_DISABLE_ARTIFACT: "1",
+      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+    };
+
+    const child = spawn(
+      executable.command,
+      [
+        ...executable.prefixArgs,
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+      ],
+      {
+        cwd: os.tmpdir(),
+        env: probeEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+
+    const rl = readline.createInterface({ input: child.stdout });
+    const timer = setTimeout(() => finish(null), 8_000);
+    timer.unref?.();
+
+    const requestId = "meowa-model-probe-init";
+    child.once("error", () => finish(null));
+    child.once("exit", () => finish(null));
+
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      try {
+        const msg = JSON.parse(trimmed) as {
+          type?: unknown;
+          response?: {
+            subtype?: unknown;
+            request_id?: unknown;
+            response?: { models?: unknown };
+          };
+        };
+        if (
+          msg.type === "control_response" &&
+          msg.response?.request_id === requestId
+        ) {
+          if (msg.response.subtype !== "success") {
+            finish(null);
+            return;
+          }
+          const models = parseClaudeModelCatalogEntries(msg.response.response?.models);
+          finish(models.length > 0 ? models : null);
+        }
+      } catch {
+        // 忽略非 JSON 输出
+      }
+    });
+
+    if (child.stdin.writable) {
+      child.stdin.write(
+        `${JSON.stringify({
+          type: "control_request",
+          request_id: requestId,
+          request: { subtype: "initialize" },
+        })}\n`,
+        "utf8",
+      );
+    } else {
+      finish(null);
+    }
+  });
+}
+
+/** 根据 Claude Code `initialize` 返回的单条模型元数据生成带具体版本号的可读显示名称 */
+function formatClaudeModelDisplayName(entry: {
+  readonly value: string;
+  readonly resolvedModel: string;
+  readonly displayName: string;
+  readonly description: string;
+}): string {
+  // 优先从 description 首段（如 "Opus 5.6 · ..." / "Fable 5.1 · ..."）提取官方版本标签
+  const descHead = entry.description.split("·")[0]?.trim() ?? "";
+  let baseLabel = "";
+
+  if (
+    descHead &&
+    /\d/u.test(descHead) &&
+    ((entry.displayName &&
+      descHead.toLowerCase().startsWith(entry.displayName.toLowerCase())) ||
+      /^(?:claude\s+)?(?:opus|sonnet|haiku|fable)\b/iu.test(descHead))
+  ) {
+    baseLabel = descHead;
+  } else if (entry.displayName && /\d/u.test(entry.displayName)) {
+    baseLabel = entry.displayName;
+  } else {
+    // 退而从 resolvedModel（如 claude-opus-5-6 / claude-sonnet-4-5-20250929）解析家族与主次版本号（忽略 8 位日期尾缀）
+    const resolvedMatch = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?![0-9])/iu.exec(
+      entry.resolvedModel,
+    );
+    if (resolvedMatch?.[1] && resolvedMatch[2]) {
+      const family =
+        resolvedMatch[1].charAt(0).toUpperCase() + resolvedMatch[1].slice(1).toLowerCase();
+      const ver = resolvedMatch[3]
+        ? `${resolvedMatch[2]}.${resolvedMatch[3]}`
+        : resolvedMatch[2];
+      baseLabel = `${family} ${ver}`;
+    } else {
+      baseLabel = entry.displayName || entry.resolvedModel || entry.value;
+    }
+  }
+
+  const withBrand = /^claude\b/iu.test(baseLabel) ? baseLabel : `Claude ${baseLabel}`;
+  const has1mTag = /\[1m\]/iu.test(entry.value);
+  if (has1mTag && !/\b1m\b/iu.test(withBrand)) {
+    return `${withBrand} (1M)`;
+  }
+  return withBrand;
+}
+
+/** 解析 Claude Code `initialize` 控制响应中的 `models` 清单（去重、过滤冗余 default、保留真实思考强度档位） */
+export function parseClaudeModelCatalogEntries(
+  rawModels: unknown,
+): RuntimeDiscoveredModel[] {
+  if (!Array.isArray(rawModels)) return [];
+
+  const validEntries: Array<{
+    readonly value: string;
+    readonly resolvedModel: string;
+    readonly displayName: string;
+    readonly description: string;
+    readonly supportsEffort: boolean | undefined;
+    readonly supportedEffortLevels: readonly unknown[];
+  }> = [];
+
+  for (const item of rawModels) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const value = typeof obj.value === "string" ? obj.value.trim() : "";
+    if (!value) continue;
+    validEntries.push({
+      value,
+      resolvedModel: typeof obj.resolvedModel === "string" ? obj.resolvedModel.trim() : "",
+      displayName: typeof obj.displayName === "string" ? obj.displayName.trim() : "",
+      description: typeof obj.description === "string" ? obj.description.trim() : "",
+      supportsEffort:
+        typeof obj.supportsEffort === "boolean" ? obj.supportsEffort : undefined,
+      supportedEffortLevels: Array.isArray(obj.supportedEffortLevels)
+        ? obj.supportedEffortLevels
+        : [],
+    });
+  }
+
+  const hasConcreteModels = validEntries.some((e) => e.value.toLowerCase() !== "default");
+  const seen = new Set<string>();
+  const out: RuntimeDiscoveredModel[] = [];
+
+  for (const entry of validEntries) {
+    // 已有具体模型项时过滤掉冗余的 "default" 入口，避免与默认指向的 Opus 重复展示
+    if (hasConcreteModels && entry.value.toLowerCase() === "default") continue;
+    const dedupeKey = entry.value.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const name = formatClaudeModelDisplayName(entry);
+
+    if (entry.supportsEffort === false) {
+      out.push({
+        id: entry.value,
+        name,
+        reasoningLevels: [],
+      });
+      continue;
+    }
+
+    const parsedLevels: AgentReasoningLevel[] = [];
+    for (const rawLevel of entry.supportedEffortLevels) {
+      const normalized = typeof rawLevel === "string" ? rawLevel.trim().toLowerCase() : "";
+      if (isAgentReasoningLevel(normalized) && !parsedLevels.includes(normalized)) {
+        parsedLevels.push(normalized);
+      }
+    }
+    const finalLevels =
+      parsedLevels.length > 0 ? parsedLevels : CLAUDE_CODE_EFFORT_LEVELS;
+    const preferHigh = /\b(?:opus|fable)\b/iu.test(`${entry.value} ${entry.resolvedModel}`);
+    const defaultReasoningLevel = preferHigh
+      ? finalLevels.includes("high")
+        ? "high"
+        : finalLevels.includes("medium")
+          ? "medium"
+          : finalLevels[0]
+      : finalLevels.includes("medium")
+        ? "medium"
+        : finalLevels[0];
+
+    out.push({
+      id: entry.value,
+      name,
+      reasoningLevels: finalLevels,
+      ...(defaultReasoningLevel ? { defaultReasoningLevel } : {}),
+    });
+  }
+
+  return out;
+}
+
+/** 思考强度标准展示排序（用于将 CLI 乱序返回的档位整理为从低到高） */
+const REASONING_LEVEL_SORT_ORDER: readonly AgentReasoningLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+];
+
+/** 将 Antigravity `agy models` 输出的展示后缀（如 `(XHigh)` / `(Extra)`）映射为统一思考强度枚举 */
+function parseAntigravityDisplayEffortSuffix(rawLabel: string): AgentReasoningLevel | null {
+  const norm = rawLabel.trim().toLowerCase();
+  if (norm === "extra" || norm === "extra high" || norm === "xhigh") return "xhigh";
+  if (isAgentReasoningLevel(norm)) return norm;
+  return null;
+}
+
+/**
+ * 解析 Antigravity CLI `agy models` 的制表符输出（`<modelId>\t<Display Name>`）：
+ * 自动将同模型的多档思考变体（如 `gemini-4-neon-high/xhigh/medium/low`）聚合成单个基础模型 `gemini-4-neon` + 思考档位列表，
+ * 与 `agy acp` 的 `session/set_config_option(model / thought_level)` 完全对齐；
+ * 无思考档位的模型（如 `Orchestrator (Neon)`）保留空 `reasoningLevels: []`。
+ */
+export function parseAntigravityModelsOutput(stdout: string): RuntimeDiscoveredModel[] {
+  const groups = new Map<
+    string,
+    {
+      readonly id: string;
+      readonly name: string;
+      readonly levels: AgentReasoningLevel[];
+      firstListedLevel?: AgentReasoningLevel;
+    }
+  >();
+
+  for (const rawLine of stdout.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line || !line.includes("\t")) continue;
+    const tabIdx = line.indexOf("\t");
+    const rawId = line.slice(0, tabIdx).trim();
+    const rawName = line.slice(tabIdx + 1).trim();
+    if (!rawId || !rawName) continue;
+
+    // 仅当 modelId 尾部为思考档位后缀且展示名尾部带有对应括号档位时，拆分为「基础模型 + 思考强度」
+    const idEffortMatch = /^(.+?)-(minimal|low|medium|high|xhigh|max)$/iu.exec(rawId);
+    const nameEffortMatch = /^(.+?)\s*\(([^()]+)\)$/u.exec(rawName);
+    const idEffort = idEffortMatch?.[2]?.toLowerCase();
+    const nameEffort = nameEffortMatch?.[2]
+      ? parseAntigravityDisplayEffortSuffix(nameEffortMatch[2])
+      : null;
+
+    if (
+      idEffortMatch?.[1] &&
+      nameEffortMatch?.[1] &&
+      idEffort &&
+      isAgentReasoningLevel(idEffort) &&
+      nameEffort === idEffort
+    ) {
+      const baseId = idEffortMatch[1].trim();
+      const baseName = nameEffortMatch[1].trim();
+      let group = groups.get(baseId);
+      if (!group) {
+        group = { id: baseId, name: baseName, levels: [], firstListedLevel: idEffort };
+        groups.set(baseId, group);
+      }
+      if (!group.levels.includes(idEffort)) {
+        group.levels.push(idEffort);
+      }
+      continue;
+    }
+
+    if (!groups.has(rawId)) {
+      groups.set(rawId, { id: rawId, name: rawName, levels: [] });
+    }
+  }
+
+  const out: RuntimeDiscoveredModel[] = [];
+  for (const group of groups.values()) {
+    if (group.levels.length === 0) {
+      out.push({
+        id: group.id,
+        name: group.name,
+        reasoningLevels: [],
+      });
+      continue;
+    }
+
+    const sortedLevels = [...group.levels].sort(
+      (a, b) =>
+        REASONING_LEVEL_SORT_ORDER.indexOf(a) - REASONING_LEVEL_SORT_ORDER.indexOf(b),
+    );
+    // Antigravity 通常把推荐档位排在第一行（如 Neon 首个为 high、Carbon 首个为 medium）；
+    // 若首个是按低到高排列的 low（如 Claude 5.5）且存在 medium，则优先推荐 medium
+    const defaultReasoningLevel =
+      group.firstListedLevel &&
+      (group.firstListedLevel !== "low" || sortedLevels.length === 1)
+        ? group.firstListedLevel
+        : sortedLevels.includes("medium")
+          ? "medium"
+          : sortedLevels[0];
+
+    out.push({
+      id: group.id,
+      name: group.name,
+      reasoningLevels: sortedLevels,
+      ...(defaultReasoningLevel ? { defaultReasoningLevel } : {}),
+    });
+  }
+
+  return out;
+}
+
+/** 通过只读 `agy models` 命令探测 Antigravity CLI 登录态与当前账号可用模型清单（零空白会话残留） */
+async function probeAntigravityModelsCatalog(
+  executable: DiscoveredExecutable,
+  env: NodeJS.ProcessEnv,
+): Promise<{
+  readonly authStatus: RuntimeAuthAndModelProbe["authStatus"];
+  readonly models: readonly RuntimeDiscoveredModel[];
+}> {
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      executable.command,
+      [...executable.prefixArgs, "models"],
+      { env, timeout: 10_000, windowsHide: true },
+    );
+    const parsed = parseAntigravityModelsOutput(stdout);
+    if (parsed.length > 0) {
+      return { authStatus: "signed-in", models: parsed };
+    }
+    const combined = `${stdout}\n${stderr}`;
+    if (
+      /please sign in|not signed in|not logged in|launch the cli without arguments to sign in|unauthenticated/iu.test(
+        combined,
+      )
+    ) {
+      return { authStatus: "signed-out", models: [] };
+    }
+    return { authStatus: "unknown", models: [] };
+  } catch (err) {
+    const errOut = `${String((err as { stdout?: unknown })?.stdout ?? "")}\n${String((err as { stderr?: unknown })?.stderr ?? "")}\n${err instanceof Error ? err.message : String(err)}`;
+    if (
+      /please sign in|not signed in|not logged in|launch the cli without arguments to sign in|unauthenticated/iu.test(
+        errOut,
+      )
+    ) {
+      return { authStatus: "signed-out", models: [] };
+    }
+    return { authStatus: "unknown", models: [] };
+  }
 }
 
 /** 通过 `codex app-server` 短命连接拉取用户真实订阅模型清单、思考强度档位与账号层级 */

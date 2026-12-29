@@ -1,5 +1,5 @@
 // 权限访问模式（请求审查 vs 完全访问）与思考强度选择全链路测试
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,11 +9,19 @@ import {
   clampToPiThinkingLevel,
   findMutatingToolTarget,
 } from "../src/daemon/agent/conversation-service.js";
-import { parseCodexModelCatalogEntry } from "../src/daemon/agent-runtimes/discovery.js";
 import {
+  parseAntigravityModelsOutput,
+  parseClaudeModelCatalogEntries,
+  parseCodexModelCatalogEntry,
+  probeRuntimeAuthAndModels,
+} from "../src/daemon/agent-runtimes/discovery.js";
+import {
+  mapAcpThoughtLevelValue,
   mapClaudeEffortFlag,
   mapCodexEffortValue,
+  runNativeCliTurn,
 } from "../src/daemon/agent-runtimes/drivers.js";
+import { AgentRuntimeManager } from "../src/daemon/agent-runtimes/runtime-service.js";
 import { RuntimeEventBus } from "../src/shared/events.js";
 import type { RuntimeSseEvent } from "../src/shared/contracts.js";
 
@@ -307,5 +315,387 @@ describe("请求审查 / 完全访问权限模式与思考强度全链路验证"
       },
     );
     expect(badApproval.status).toBe(400);
+  });
+
+  it("Claude Code 与 Antigravity 动态模型目录解析、登录态探测及无思考档位透传", async () => {
+    // 1. 解析 Claude Code stream-json initialize 返回的动态模型清单
+    const claudeModels = parseClaudeModelCatalogEntries([
+      {
+        value: "default",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Default (recommended)",
+        description: "Use the default model (currently Opus 5.6) · $4/$20 per Mtok",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+      },
+      {
+        value: "opus",
+        resolvedModel: "claude-opus-5-6",
+        displayName: "Opus",
+        description: "Opus 5.6 · For complex work and everyday tasks",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+      },
+      {
+        value: "claude-fable-5-1[1m]",
+        resolvedModel: "claude-fable-5-1",
+        displayName: "Fable",
+        description: "Fable 5.1 · Most capable for hardest tasks",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+      },
+      {
+        value: "sonnet",
+        resolvedModel: "claude-sonnet-5-6",
+        displayName: "Sonnet",
+        description: "Sonnet 5.6 · Most efficient for simpler tasks",
+        supportsEffort: true,
+        supportedEffortLevels: ["low", "medium", "high"],
+      },
+      {
+        value: "claude-legacy-4-5",
+        resolvedModel: "claude-haiku-4-5-20251001",
+        displayName: "Haiku",
+        description: "Legacy fast model",
+        supportsEffort: false,
+      },
+    ]);
+
+    expect(claudeModels.map((m) => ({ id: m.id, name: m.name }))).toEqual([
+      { id: "opus", name: "Claude Opus 5.6" },
+      { id: "claude-fable-5-1[1m]", name: "Claude Fable 5.1 (1M)" },
+      { id: "sonnet", name: "Claude Sonnet 5.6" },
+      { id: "claude-legacy-4-5", name: "Claude Haiku 4.5" },
+    ]);
+    expect(claudeModels[0]?.defaultReasoningLevel).toBe("high");
+    expect(claudeModels[1]?.defaultReasoningLevel).toBe("high");
+    expect(claudeModels[2]?.defaultReasoningLevel).toBe("medium");
+    expect(claudeModels[2]?.reasoningLevels).toEqual(["low", "medium", "high"]);
+    expect(claudeModels[3]?.reasoningLevels).toEqual([]);
+
+    // 2. 解析 Antigravity `agy models` 输出：按基础模型聚合多档变体，并保留无思考档位模型
+    const agyModels = parseAntigravityModelsOutput(
+      [
+        "Fetching available models...",
+        "gemini-4-neon-high\tGemini Neon (High)",
+        "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+        "gemini-4-neon-medium\tGemini Neon (Medium)",
+        "gemini-4-neon-low\tGemini Neon (Low)",
+        "gemini-4-carbon-medium\tGemini Carbon (Medium)",
+        "gemini-4-carbon-high\tGemini Carbon (High)",
+        "gemini-4-carbon-low\tGemini Carbon (Low)",
+        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+        "claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+        "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+      ].join("\n"),
+    );
+
+    expect(agyModels).toEqual([
+      {
+        id: "gemini-4-neon",
+        name: "Gemini Neon",
+        reasoningLevels: ["low", "medium", "high", "xhigh"],
+        defaultReasoningLevel: "high",
+      },
+      {
+        id: "gemini-4-carbon",
+        name: "Gemini Carbon",
+        reasoningLevels: ["low", "medium", "high"],
+        defaultReasoningLevel: "medium",
+      },
+      {
+        id: "gemini-pro-orchestrator-neon",
+        name: "Orchestrator (Neon)",
+        reasoningLevels: [],
+      },
+      {
+        id: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        reasoningLevels: ["low", "medium", "high"],
+        defaultReasoningLevel: "medium",
+      },
+    ]);
+
+    // 3. ACP thought_level 映射与向下钳位逻辑
+    expect(mapAcpThoughtLevelValue("off")).toBeUndefined();
+    expect(mapAcpThoughtLevelValue("minimal")).toBe("low");
+    expect(mapAcpThoughtLevelValue("max")).toBe("xhigh");
+    expect(mapAcpThoughtLevelValue("xhigh", ["low", "medium", "high"])).toBe("high");
+    expect(mapAcpThoughtLevelValue("low", ["medium", "high"])).toBe("medium");
+
+    // 4. 模拟 Claude Code CLI 端到端探测（auth status + stream-json initialize）
+    const workDir = await mkdtemp(path.join(tmpdir(), "meowa-cli-probe-"));
+    tempDirs.push(workDir);
+    const mockClaudePath = path.join(workDir, "mock-claude.mjs");
+    const mockClaudeArgvPath = path.join(workDir, "mock-claude-argv.json");
+    await writeFile(
+      mockClaudePath,
+      [
+        "import fs from 'node:fs';",
+        "import readline from 'node:readline';",
+        "const args = process.argv.slice(2);",
+        "if (args[0] === 'auth' && args[1] === 'status') {",
+        "  process.stdout.write(JSON.stringify({ loggedIn: true, email: 'dev@meowa.test' }) + '\\n');",
+        "  process.exit(0);",
+        "}",
+        `fs.writeFileSync(${JSON.stringify(mockClaudeArgvPath)}, JSON.stringify(args));`,
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.on('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {",
+        "    process.stdout.write(JSON.stringify({",
+        "      type: 'control_response',",
+        "      response: {",
+        "        subtype: 'success',",
+        "        request_id: msg.request_id,",
+        "        response: {",
+        "          models: [",
+        "            { value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus', description: 'Opus 5.6 · Flagship', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },",
+        "            { value: 'claude-fable-5-1[1m]', resolvedModel: 'claude-fable-5-1', displayName: 'Fable', description: 'Fable 5.1 · Long horizon', supportsEffort: true, supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'] },",
+        "          ],",
+        "        },",
+        "      },",
+        "    }) + '\\n');",
+        "  }",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const claudeProbe = await probeRuntimeAuthAndModels("claude-code-cli", {
+      command: process.execPath,
+      prefixArgs: [mockClaudePath],
+      displayPath: mockClaudePath,
+      source: "manual",
+      version: "2.1.355",
+    });
+    expect(claudeProbe.authStatus).toBe("signed-in");
+    expect(claudeProbe.accountLabel).toBe("dev@meowa.test");
+    expect(claudeProbe.models.map((m) => m.name)).toEqual([
+      "Claude Opus 5.6",
+      "Claude Fable 5.1 (1M)",
+    ]);
+    const claudeProbeArgv = JSON.parse(await readFile(mockClaudeArgvPath, "utf8")) as string[];
+    expect(claudeProbeArgv).toContain("--no-session-persistence");
+
+    // 5. 模拟 Antigravity CLI 探测（已登录与未登录两种分支）及 AgentRuntimeManager 空档位透传
+    const mockAgySignedIn = path.join(workDir, "mock-agy-in.mjs");
+    await writeFile(
+      mockAgySignedIn,
+      [
+        "#!/usr/bin/env node",
+        "const args = process.argv.slice(2);",
+        "if (args[0] === '--version') { console.log('1.6.4'); process.exit(0); }",
+        "if (args[0] === 'models') {",
+        "  process.stderr.write('Fetching available models...\\n');",
+        "  process.stdout.write([",
+        "    'gemini-4-neon-high\\tGemini Neon (High)',",
+        "    'gemini-4-neon-xhigh\\tGemini Neon (XHigh)',",
+        "    'gemini-4-carbon-medium\\tGemini Carbon (Medium)',",
+        "    'gemini-pro-orchestrator-neon\\tOrchestrator (Neon)',",
+        "  ].join('\\n') + '\\n');",
+        "  process.exit(0);",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    let mockAgyManualEntry = mockAgySignedIn;
+    if (process.platform === "win32") {
+      mockAgyManualEntry = path.join(workDir, "mock-agy-in.cmd");
+      await writeFile(mockAgyManualEntry, '@"%~dp0\\mock-agy-in.mjs" %*\r\n', "utf8");
+    } else {
+      await chmod(mockAgySignedIn, 0o755);
+    }
+
+    const agyProbeIn = await probeRuntimeAuthAndModels("antigravity-cli", {
+      command: process.execPath,
+      prefixArgs: [mockAgySignedIn],
+      displayPath: mockAgySignedIn,
+      source: "manual",
+      version: "1.6.4",
+    });
+    expect(agyProbeIn.authStatus).toBe("signed-in");
+    expect(agyProbeIn.models.map((m) => m.id)).toEqual([
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-pro-orchestrator-neon",
+    ]);
+
+    const mockAgySignedOut = path.join(workDir, "mock-agy-out.mjs");
+    await writeFile(
+      mockAgySignedOut,
+      [
+        "process.stderr.write('Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\\n');",
+        "process.exit(1);",
+      ].join("\n"),
+      "utf8",
+    );
+    const agyProbeOut = await probeRuntimeAuthAndModels("antigravity-cli", {
+      command: process.execPath,
+      prefixArgs: [mockAgySignedOut],
+      displayPath: mockAgySignedOut,
+      source: "manual",
+      version: "1.6.4",
+    });
+    expect(agyProbeOut.authStatus).toBe("signed-out");
+
+    // 确认 AgentRuntimeManager 保留显式空数组 reasoningLevels: [] 并标记 supportsReasoning=false
+    const rtManager = new AgentRuntimeManager(workDir);
+    await rtManager.load();
+    await rtManager.updateRuntime("antigravity-cli", {
+      enabled: true,
+      manualPathOverride: mockAgyManualEntry,
+    });
+    // 禁用其余本机可能已安装的 CLI，避免干扰断言
+    await rtManager.updateRuntime("claude-code-cli", { enabled: false });
+    await rtManager.updateRuntime("codex-cli", { enabled: false });
+    await rtManager.updateRuntime("opencode-cli", { enabled: false });
+    const enabledModels = await rtManager.listEnabledModels();
+    const orch = enabledModels.find((m) => m.id === "gemini-pro-orchestrator-neon");
+    expect(orch?.supportsReasoning).toBe(false);
+    expect(orch?.reasoningLevels).toEqual([]);
+    const neon = enabledModels.find((m) => m.id === "gemini-4-neon");
+    expect(neon?.supportsReasoning).toBe(true);
+    expect(neon?.reasoningLevels).toEqual(["high", "xhigh"]);
+  });
+
+  it("Antigravity ACP 驱动：下发 session/set_config_option 切换模型与思考档位，并兼容无 thought_level 及旧版 set_model", async () => {
+    const workDir = await mkdtemp(path.join(tmpdir(), "meowa-acp-model-"));
+    const wsDir = await mkdtemp(path.join(tmpdir(), "meowa-acp-ws-"));
+    tempDirs.push(workDir, wsDir);
+
+    const logPath = path.join(workDir, "acp-calls.json");
+    const mockAcpPath = path.join(workDir, "mock-acp.mjs");
+    await writeFile(
+      mockAcpPath,
+      [
+        "import fs from 'node:fs';",
+        "import readline from 'node:readline';",
+        "const calls = [];",
+        "const legacyOnly = process.env.MOCK_ACP_LEGACY === '1';",
+        "const baseModelOpt = {",
+        "  id: 'model', category: 'model', type: 'select', currentValue: 'gemini-4-neon',",
+        "  options: [",
+        "    { value: 'gemini-4-neon', name: 'Gemini Neon' },",
+        "    { value: 'gemini-4-carbon', name: 'Gemini Carbon' },",
+        "    { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },",
+        "  ],",
+        "};",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');",
+        "rl.on('line', (line) => {",
+        "  const msg = JSON.parse(line);",
+        "  calls.push({ method: msg.method, params: msg.params });",
+        "  if (msg.method === 'initialize') {",
+        "    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true }, loadSession: true } } });",
+        "  } else if (msg.method === 'session/new') {",
+        "    if (legacyOnly) {",
+        "      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_legacy_1', models: { currentModelId: 'gemini-4-neon-high', availableModels: [{ modelId: 'gemini-4-neon-high' }, { modelId: 'gemini-4-neon-xhigh' }] } } });",
+        "    } else {",
+        "      send({ jsonrpc: '2.0', id: msg.id, result: {",
+        "        sessionId: 'acp_sess_1',",
+        "        configOptions: [",
+        "          baseModelOpt,",
+        "          { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },",
+        "        ],",
+        "      } });",
+        "    }",
+        "  } else if (msg.method === 'session/set_config_option') {",
+        "    const { configId, value } = msg.params;",
+        "    if (configId === 'model' && value === 'gemini-4-carbon') {",
+        "      send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [{ ...baseModelOpt, currentValue: 'gemini-4-carbon' }, { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }] } });",
+        "    } else if (configId === 'model' && value === 'gemini-pro-orchestrator-neon') {",
+        "      send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [{ ...baseModelOpt, currentValue: 'gemini-pro-orchestrator-neon' }] } });",
+        "    } else {",
+        "      send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } });",
+        "    }",
+        "  } else if (msg.method === 'session/set_model') {",
+        "    send({ jsonrpc: '2.0', id: msg.id, result: {} });",
+        "  } else if (msg.method === 'session/prompt') {",
+        "    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: msg.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'acp-ok' } } } });",
+        `    fs.writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(calls));`,
+        "    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });",
+        "  }",
+        "});",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const fakeProject = {
+      id: "proj-acp-model",
+      name: "AcpModelGame",
+      workspacePath: wsDir,
+      storagePath: workDir,
+      engineKind: "web" as const,
+      origin: "opened" as const,
+      trustedAt: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const runCase = async (
+      modelId: string,
+      reasoningLevel: "off" | "medium" | "xhigh",
+      legacyOnly = false,
+    ) => {
+      const chunks: string[] = [];
+      await runNativeCliTurn({
+        runtimeId: "antigravity-cli",
+        executable: {
+          command: process.execPath,
+          prefixArgs: [mockAcpPath],
+          displayPath: mockAcpPath,
+          source: "manual",
+          version: "1.6.4",
+        },
+        project: fakeProject,
+        envOverrides: legacyOnly ? { MOCK_ACP_LEGACY: "1" } : undefined,
+        prompt: "hi",
+        mode: "full-access",
+        modelId,
+        reasoningLevel,
+        mcpHttpEndpoint: "http://127.0.0.1:43210/mcp/session/test",
+        mcpSessionToken: "test-token",
+        signal: new AbortController().signal,
+        onTextDelta: (d) => chunks.push(d),
+        onThinkingDelta: () => {},
+        onToolStart: () => {},
+        onToolEnd: () => {},
+      });
+      expect(chunks.join("")).toBe("acp-ok");
+      return JSON.parse(await readFile(logPath, "utf8")) as Array<{
+        method: string;
+        params?: Record<string, unknown>;
+      }>;
+    };
+
+    // 场景 1：切到 gemini-4-carbon + medium -> 依次发 model 与 thought_level
+    const callsCarbon = await runCase("gemini-4-carbon", "medium");
+    expect(
+      callsCarbon
+        .filter((c) => c.method === "session/set_config_option")
+        .map((c) => ({ configId: c.params?.configId, value: c.params?.value })),
+    ).toEqual([
+      { configId: "model", value: "gemini-4-carbon" },
+      { configId: "thought_level", value: "medium" },
+    ]);
+
+    // 场景 2：切到 Orchestrator (Neon) -> 不支持 thought_level，仅发 model 不发 thought_level
+    const callsOrch = await runCase("gemini-pro-orchestrator-neon", "xhigh");
+    expect(
+      callsOrch
+        .filter((c) => c.method === "session/set_config_option")
+        .map((c) => ({ configId: c.params?.configId, value: c.params?.value })),
+    ).toEqual([{ configId: "model", value: "gemini-pro-orchestrator-neon" }]);
+
+    // 场景 3：仅支持旧版 models.availableModels 的 ACP 服务端 -> 回退调用 session/set_model 传组合 ID
+    const callsLegacy = await runCase("gemini-4-neon", "xhigh", true);
+    expect(callsLegacy.filter((c) => c.method === "session/set_config_option")).toHaveLength(0);
+    expect(
+      callsLegacy
+        .filter((c) => c.method === "session/set_model")
+        .map((c) => c.params?.modelId),
+    ).toEqual(["gemini-4-neon-xhigh"]);
   });
 });
