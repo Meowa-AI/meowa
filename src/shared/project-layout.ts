@@ -23,8 +23,12 @@ export const PROJECT_PATHS = {
   canvasBoardsDir: ".meowa/canvas/boards",
   /** 分层可逆美术/音频源工程目录（manifest.json + 独立 PNG/WAV，享受快照哈希去重） */
   sourcesDir: ".meowa/sources",
+  /** 声明式视频制片工程源码目录（.meowa/videos/<slug>/，天然继承 .gdignore 零污染 Godot 且享受 Checkpoint Undo） */
+  videosDir: ".meowa/videos",
   /** 瞬态运行目录（存放 Godot 桥接一次性票据、进程锁等，严禁进入快照、Git 与发布包） */
   localTransientDir: ".meowa/local",
+  /** 视频渲染/录制缓存、只读输入包与可再生交付目录（天然位于 .meowa/local 下，排除出快照与 Git） */
+  videoLocalWorkDir: ".meowa/local/video",
   /** 多源生图未采用候选原图缓存目录（默认排除出每轮快照与 Git，防止二进制体积爆炸） */
   rawCandidatesDir: ".meowa/raw",
   /** 云端 V2 资产与本地工程文件路径的内容寻址映射清单 */
@@ -75,6 +79,7 @@ export const SNAPSHOT_EXCLUDED_ROOT_PREFIXES = [
 export const SNAPSHOT_KEPT_DESPITE_GITIGNORE = [
   ".meowa/canvas",
   ".meowa/sources",
+  ".meowa/videos",
   ".meowa/asset-links.json",
 ] as const;
 

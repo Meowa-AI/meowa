@@ -5,7 +5,8 @@ export type OptionalModuleKind =
   | "engine"
   | "export-templates"
   | "template-pack"
-  | "skill-pack";
+  | "skill-pack"
+  | "video-runtime";
 
 /** 平台目标键（区分 macOS arm64 / x64，避免打包或下载膨胀的通用包） */
 export type ModulePlatformKey = "win32-x64" | "darwin-arm64" | "darwin-x64" | "linux-x64";

@@ -182,8 +182,12 @@ export interface CanonicalCanvasBoard {
   readonly id: string;
   readonly title: string;
   readonly revision: number;
-  /** 若该画布与 meowart-server 云端项目关联，记录远端项目 ID 以支持老用户云同步 */
+  /** 若该画布与 meowart-server 云端画布关联，记录其专属远端 Project.id（每个画布独立，不与其它画布碰撞） */
   readonly cloudProjectId?: string;
+  /** 所属的 meowart-server 单项目多画布容器 Game.id（非 main 子画布仅在持有此字段且 cloudProjectId 独立时才启用云同步） */
+  readonly cloudGameId?: string;
+  /** 多画布标签页排序序号（与云端 Project.canvas_sort_order 双向对齐） */
+  readonly sortOrder?: number;
   /** 最近一次与云端 ProjectCanvas 同步对齐的远端版本号（用于乐观锁 baseRevision） */
   readonly cloudRevision?: number;
   /** Local-First 后台异步云同步状态 */

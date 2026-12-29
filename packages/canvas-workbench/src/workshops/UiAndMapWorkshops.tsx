@@ -1,6 +1,6 @@
-// UI 布局工坊与 Dual-Grid 双网格瓦片地图工坊（直接烘焙 Godot 4 Control .tscn 与像素瓦片贴图）
+// UI 布局工坊与 Dual-Grid 双网格瓦片地图工坊（支持独立源工程保存与按需烘焙 Godot 4 Control .tscn / 像素瓦片贴图）
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Grid, LayoutTemplate, Plus, Save, Trash2, X } from "lucide-react";
+import { Grid, LayoutTemplate, Package, Plus, Save, Trash2, X } from "lucide-react";
 import {
   decodeBase64Bytes,
   encodeBase64Bytes,
@@ -58,7 +58,9 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
   const [selectedId, setSelectedId] = useState("w_panel");
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [baking, setBaking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const dragStateRef = useRef<{
     id: string;
     startClientX: number;
@@ -91,31 +93,70 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
     });
   }, [adapter, assetId, dirty, draftId]);
 
-  const handleSaveAndCompile = useCallback(async () => {
+  // 组装 UI 布局源工程载荷，供「仅保存」与「烘焙 Godot 资源」复用
+  const buildUiPayload = useCallback(
+    () => ({
+      assetId,
+      manifest: {
+        format: "ui-split" as const,
+        schemaVersion: 1 as const,
+        layout: {
+          format: "meowa-ui-layout" as const,
+          schemaVersion: 1 as const,
+          canvasWidth: 640,
+          canvasHeight: 360,
+          widgets,
+        },
+      },
+    }),
+    [assetId, widgets],
+  );
+
+  // 仅保存 UI 布局源工程，不烘焙 Godot 场景
+  const handleSave = useCallback(async () => {
+    if (saving || baking) return;
     setSaving(true);
     setNotice(null);
+    setErrorMsg(null);
     try {
-      const res = await adapter.saveSplitSourceAndCompile({
-        assetId,
-        manifest: {
-          format: "ui-split",
-          schemaVersion: 1,
-          layout: {
-            format: "meowa-ui-layout",
-            schemaVersion: 1,
-            canvasWidth: 640,
-            canvasHeight: 360,
-            widgets,
-          },
-        },
-      });
+      const res = await adapter.saveSplitSource(buildUiPayload());
       setDirty(false);
-      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
-      onCompiled(res.compiledFiles, widgets.length);
+      setNotice(`${copy.savedSourceNoticePrefix} ${res.sourceDir}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
-  }, [adapter, assetId, copy.compiledNoticePrefix, onCompiled, widgets]);
+  }, [adapter, baking, buildUiPayload, copy.savedSourceNoticePrefix, saving]);
+
+  // 烘焙 Godot Control .tscn 场景资源
+  const handleBakeGodot = useCallback(async () => {
+    if (saving || baking) return;
+    setBaking(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await adapter.saveSplitSourceAndCompile(buildUiPayload());
+      setDirty(false);
+      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
+      onCompiled(res.compiledFiles, widgets.length);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBaking(false);
+    }
+  }, [adapter, baking, buildUiPayload, copy.compiledNoticePrefix, onCompiled, saving, widgets.length]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSave();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSave]);
 
   const selected = widgets.find((w) => w.id === selectedId);
 
@@ -147,16 +188,30 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={saving}
-              onClick={() => void handleSaveAndCompile()}
-              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium"
+              disabled={saving || baking}
+              onClick={() => void handleSave()}
+              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{
                 backgroundColor: "var(--ui-accent)",
                 color: "var(--ui-accent-fg)",
               }}
             >
               <Save className="h-3.5 w-3.5" />
-              <span>{saving ? copy.savingBtn : copy.compileGodotBtn}</span>
+              <span>{saving ? copy.savingBtn : copy.saveBtn}</span>
+            </button>
+            <button
+              type="button"
+              disabled={saving || baking}
+              onClick={() => void handleBakeGodot()}
+              className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                borderColor: "var(--ui-border-strong)",
+                backgroundColor: "var(--ui-bg-elevated)",
+                color: "var(--ui-text-primary)",
+              }}
+            >
+              <Package className="h-3.5 w-3.5" />
+              <span>{baking ? copy.bakingGodotBtn : copy.compileGodotBtn}</span>
             </button>
             <button type="button" onClick={onClose} className="rounded p-1.5 hover:opacity-80">
               <X className="h-4 w-4" />
@@ -164,6 +219,11 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
           </div>
         </header>
 
+        {errorMsg ? (
+          <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-danger)" }}>
+            {errorMsg}
+          </div>
+        ) : null}
         {notice ? (
           <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-success)" }}>
             {notice}
@@ -420,7 +480,13 @@ export function UiWorkshopModal(props: UiWorkshopModalProps): React.ReactElement
 
 export interface MapWorkshopModalProps {
   readonly assetId: string;
-  readonly onCompiled: (compiledFiles: readonly string[], cols: number, rows: number) => void;
+  readonly onSaved?: (cols: number, rows: number, primaryCasSha256?: string) => void;
+  readonly onCompiled: (
+    compiledFiles: readonly string[],
+    cols: number,
+    rows: number,
+    primaryCasSha256?: string,
+  ) => void;
   readonly onClose: () => void;
 }
 
@@ -432,7 +498,7 @@ const TERRAIN_COLORS: Readonly<Record<number, [number, number, number]>> = {
 };
 
 export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactElement {
-  const { assetId, onCompiled, onClose } = props;
+  const { assetId, onSaved, onCompiled, onClose } = props;
   const { adapter, copy } = useCanvasWorkbench();
   const cols = 16;
   const rows = 12;
@@ -452,6 +518,9 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
   const [fillMode, setFillMode] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [baking, setBaking] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const mapDraftId = useId();
   const isPaintingRef = useRef(false);
 
@@ -578,49 +647,90 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
     );
   }, [buildMapRgba, cols, rows, tilePx]);
 
-  const handleSaveMap = async () => {
+  // 组装瓦片地图分层源工程载荷，供「仅保存」与「烘焙 Godot 资源」复用
+  const buildMapPayload = useCallback(async () => {
+    const w = cols * tilePx;
+    const h = rows * tilePx;
+    const pngBytes = await encodeRgbaToPngBytes(buildMapRgba(), w, h);
+    const gridJsonBytes = new TextEncoder().encode(
+      JSON.stringify({ cols, rows, cells: Array.from(grid) }),
+    );
+    return {
+      assetId,
+      manifest: {
+        format: "pixel-forge-split" as const,
+        schemaVersion: 1 as const,
+        width: w,
+        height: h,
+        frames: [
+          {
+            durationMs: 100,
+            layers: [
+              {
+                id: "map_layer",
+                name: "DualGridMap",
+                visible: true,
+                opacity: 1,
+                pngFile: "map_frame0.png",
+              },
+            ],
+          },
+        ],
+        godotOptions: { sampling: "nearest" as const, anchor: "top-left" as const },
+      },
+      companionFilesBase64: {
+        "map_frame0.png": encodeBase64Bytes(pngBytes),
+        "map_grid.json": encodeBase64Bytes(gridJsonBytes),
+      },
+    };
+  }, [assetId, buildMapRgba, cols, grid, rows, tilePx]);
+
+  // 仅保存地图源工程并刷新画布卡片预览，不烘焙 Godot 资源
+  const handleSaveMap = useCallback(async () => {
+    if (saving || baking) return;
     setSaving(true);
+    setNotice(null);
+    setErrorMsg(null);
     try {
-      const w = cols * tilePx;
-      const h = rows * tilePx;
-      const pngBytes = await encodeRgbaToPngBytes(buildMapRgba(), w, h);
-      const gridJsonBytes = new TextEncoder().encode(
-        JSON.stringify({ cols, rows, cells: Array.from(grid) }),
-      );
-      const res = await adapter.saveSplitSourceAndCompile({
-        assetId,
-        manifest: {
-          format: "pixel-forge-split",
-          schemaVersion: 1,
-          width: w,
-          height: h,
-          frames: [
-            {
-              durationMs: 100,
-              layers: [
-                {
-                  id: "map_layer",
-                  name: "DualGridMap",
-                  visible: true,
-                  opacity: 1,
-                  pngFile: "map_frame0.png",
-                },
-              ],
-            },
-          ],
-          godotOptions: { sampling: "nearest", anchor: "top-left" },
-        },
-        companionFilesBase64: {
-          "map_frame0.png": encodeBase64Bytes(pngBytes),
-          "map_grid.json": encodeBase64Bytes(gridJsonBytes),
-        },
-      });
+      const res = await adapter.saveSplitSource(await buildMapPayload());
       setDirty(false);
-      onCompiled(res.compiledFiles, cols, rows);
+      setNotice(`${copy.savedSourceNoticePrefix} ${res.sourceDir}`);
+      onSaved?.(cols, rows, res.primaryCasSha256);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
-  };
+  }, [adapter, baking, buildMapPayload, cols, copy.savedSourceNoticePrefix, onSaved, rows, saving]);
+
+  // 烘焙 Godot 瓦片地图贴图与场景资源
+  const handleBakeMapGodot = useCallback(async () => {
+    if (saving || baking) return;
+    setBaking(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await adapter.saveSplitSourceAndCompile(await buildMapPayload());
+      setDirty(false);
+      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
+      onCompiled(res.compiledFiles, cols, rows, res.primaryCasSha256);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBaking(false);
+    }
+  }, [adapter, baking, buildMapPayload, cols, copy.compiledNoticePrefix, onCompiled, rows, saving]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSaveMap();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSaveMap]);
 
   return (
     <div
@@ -648,19 +758,44 @@ export function MapWorkshopModal(props: MapWorkshopModalProps): React.ReactEleme
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || baking}
               onClick={() => void handleSaveMap()}
-              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium"
+              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{ backgroundColor: "var(--ui-accent)", color: "var(--ui-accent-fg)" }}
             >
               <Save className="h-3.5 w-3.5" />
-              <span>{saving ? copy.savingBtn : copy.compileGodotBtn}</span>
+              <span>{saving ? copy.savingBtn : copy.saveBtn}</span>
+            </button>
+            <button
+              type="button"
+              disabled={saving || baking}
+              onClick={() => void handleBakeMapGodot()}
+              className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                borderColor: "var(--ui-border-strong)",
+                backgroundColor: "var(--ui-bg-elevated)",
+                color: "var(--ui-text-primary)",
+              }}
+            >
+              <Package className="h-3.5 w-3.5" />
+              <span>{baking ? copy.bakingGodotBtn : copy.compileGodotBtn}</span>
             </button>
             <button type="button" onClick={onClose} className="rounded p-1.5 hover:opacity-80">
               <X className="h-4 w-4" />
             </button>
           </div>
         </header>
+
+        {errorMsg ? (
+          <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-danger)" }}>
+            {errorMsg}
+          </div>
+        ) : null}
+        {notice ? (
+          <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-success)" }}>
+            {notice}
+          </div>
+        ) : null}
 
         <div className="flex flex-col items-center gap-4 p-5 text-xs">
           <div className="flex flex-wrap items-center gap-2">

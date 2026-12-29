@@ -1,6 +1,6 @@
-// Spine 2D 骨骼绑定与姿态调优工坊（支持正向运动学实时骨架预览，默认烘焙原版 Godot 4.6 SpriteFrames 零插件资源）
+// Spine 2D 骨骼绑定与姿态调优工坊（支持正向运动学实时骨架预览、独立源保存与按需烘焙原版 Godot 4.6 SpriteFrames 资源）
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Bone, Save, X } from "lucide-react";
+import { Bone, Package, Save, X } from "lucide-react";
 import {
   encodeBase64Bytes,
   encodeRgbaToPngBytes,
@@ -70,7 +70,9 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
   } | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [baking, setBaking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -191,53 +193,92 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
     setDirty(true);
   };
 
-  const handleSaveAndCompile = useCallback(async () => {
+  // 组装 Spine 分层源工程载荷，供「仅保存」与「烘焙 Godot 资源」复用
+  const buildSplitSourcePayload = useCallback(async () => {
+    const preserveExisting = Boolean(existingSpineMeta?.hasCompanionTextures);
+    const texFile = "page0.png";
+    const fallbackAtlasText = `${texFile}\nsize: 32,32\nformat: RGBA8888\nfilter: Nearest,Nearest\nrepeat: none\nbody\n  rotate: false\n  xy: 0, 0\n  size: 32, 32\n  orig: 32, 32\n  offset: 0, 0\n  index: -1\n`;
+
+    const companionFilesBase64 = preserveExisting
+      ? undefined
+      : {
+          [texFile]: encodeBase64Bytes(
+            await encodeRgbaToPngBytes(createStarterAtlasPngRgba(32), 32, 32),
+          ),
+        };
+
+    return {
+      assetId,
+      manifest: {
+        format: "spine-split" as const,
+        schemaVersion: 1 as const,
+        targetRuntime,
+        skeleton,
+        boneTransforms,
+        atlasText: preserveExisting ? existingSpineMeta!.atlasText : fallbackAtlasText,
+        textureFiles: preserveExisting ? [...existingSpineMeta!.textureFiles] : [texFile],
+        defaultAnimation: existingSpineMeta?.defaultAnimation ?? "idle",
+        defaultSkin: existingSpineMeta?.defaultSkin ?? "default",
+      },
+      ...(companionFilesBase64 ? { companionFilesBase64 } : {}),
+    };
+  }, [assetId, boneTransforms, existingSpineMeta, skeleton, targetRuntime]);
+
+  // 仅保存 Spine 源工程，不烘焙 Godot 资源
+  const handleSave = useCallback(async () => {
+    if (saving || baking) return;
     setSaving(true);
     setNotice(null);
+    setErrorMsg(null);
     try {
-      const preserveExisting = Boolean(existingSpineMeta?.hasCompanionTextures);
-      const texFile = "page0.png";
-      const fallbackAtlasText = `${texFile}\nsize: 32,32\nformat: RGBA8888\nfilter: Nearest,Nearest\nrepeat: none\nbody\n  rotate: false\n  xy: 0, 0\n  size: 32, 32\n  orig: 32, 32\n  offset: 0, 0\n  index: -1\n`;
-
-      const companionFilesBase64 = preserveExisting
-        ? undefined
-        : {
-            [texFile]: encodeBase64Bytes(
-              await encodeRgbaToPngBytes(createStarterAtlasPngRgba(32), 32, 32),
-            ),
-          };
-
-      const res = await adapter.saveSplitSourceAndCompile({
-        assetId,
-        manifest: {
-          format: "spine-split",
-          schemaVersion: 1,
-          targetRuntime,
-          skeleton,
-          boneTransforms,
-          atlasText: preserveExisting ? existingSpineMeta!.atlasText : fallbackAtlasText,
-          textureFiles: preserveExisting ? [...existingSpineMeta!.textureFiles] : [texFile],
-          defaultAnimation: existingSpineMeta?.defaultAnimation ?? "idle",
-          defaultSkin: existingSpineMeta?.defaultSkin ?? "default",
-        },
-        ...(companionFilesBase64 ? { companionFilesBase64 } : {}),
-      });
+      const payload = await buildSplitSourcePayload();
+      const res = await adapter.saveSplitSource(payload);
       setDirty(false);
-      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
-      onCompiled(res.compiledFiles, targetRuntime);
+      setNotice(`${copy.savedSourceNoticePrefix} ${res.sourceDir}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
+  }, [adapter, baking, buildSplitSourcePayload, copy.savedSourceNoticePrefix, saving]);
+
+  // 烘焙 Godot 骨骼 / SpriteFrames 资源
+  const handleBakeGodot = useCallback(async () => {
+    if (saving || baking) return;
+    setBaking(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const payload = await buildSplitSourcePayload();
+      const res = await adapter.saveSplitSourceAndCompile(payload);
+      setDirty(false);
+      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
+      onCompiled(res.compiledFiles, targetRuntime);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBaking(false);
+    }
   }, [
     adapter,
-    assetId,
-    boneTransforms,
+    baking,
+    buildSplitSourcePayload,
     copy.compiledNoticePrefix,
-    existingSpineMeta,
     onCompiled,
-    skeleton,
+    saving,
     targetRuntime,
   ]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSave();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSave]);
 
   return (
     <div
@@ -267,16 +308,30 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={saving}
-              onClick={() => void handleSaveAndCompile()}
-              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium"
+              disabled={saving || baking}
+              onClick={() => void handleSave()}
+              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{
                 backgroundColor: "var(--ui-accent)",
                 color: "var(--ui-accent-fg)",
               }}
             >
               <Save className="h-3.5 w-3.5" />
-              <span>{saving ? copy.savingBtn : copy.compileGodotBtn}</span>
+              <span>{saving ? copy.savingBtn : copy.saveBtn}</span>
+            </button>
+            <button
+              type="button"
+              disabled={saving || baking}
+              onClick={() => void handleBakeGodot()}
+              className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                borderColor: "var(--ui-border-strong)",
+                backgroundColor: "var(--ui-bg-elevated)",
+                color: "var(--ui-text-primary)",
+              }}
+            >
+              <Package className="h-3.5 w-3.5" />
+              <span>{baking ? copy.bakingGodotBtn : copy.compileGodotBtn}</span>
             </button>
             <button type="button" onClick={onClose} className="rounded p-1.5 hover:opacity-80">
               <X className="h-4 w-4" />
@@ -284,6 +339,11 @@ export function SpineWorkshopModal(props: SpineWorkshopModalProps): React.ReactE
           </div>
         </header>
 
+        {errorMsg ? (
+          <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-danger)" }}>
+            {errorMsg}
+          </div>
+        ) : null}
         {notice ? (
           <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-success)" }}>
             {notice}

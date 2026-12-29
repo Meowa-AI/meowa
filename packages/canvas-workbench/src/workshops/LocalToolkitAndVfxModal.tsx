@@ -44,6 +44,8 @@ export interface LocalToolkitSplitCreatedItem {
 export interface LocalToolkitAndVfxModalProps {
   readonly node: CanvasImageNode;
   readonly sourceImageUrl: string | null;
+  /** 指定初始打开的工具页签（例如从启动台「免费特效库」进入时直达 vfx） */
+  readonly initialTab?: ToolkitTab;
   readonly onAppliedSingle: (result: {
     readonly compiledFiles: readonly string[];
     readonly width: number;
@@ -59,11 +61,12 @@ export interface LocalToolkitAndVfxModalProps {
 export function LocalToolkitAndVfxModal(
   props: LocalToolkitAndVfxModalProps,
 ): React.ReactElement {
-  const { node, sourceImageUrl, onAppliedSingle, onAppliedSplitComponents, onClose } = props;
+  const { node, sourceImageUrl, initialTab, onAppliedSingle, onAppliedSplitComponents, onClose } =
+    props;
   const { adapter, locale } = useCanvasWorkbench();
   const isZh = locale !== "en";
 
-  const [tab, setTab] = useState<ToolkitTab>("remove-bg");
+  const [tab, setTab] = useState<ToolkitTab>(initialTab ?? "remove-bg");
   const [sourceFrame, setSourceFrame] = useState<{
     readonly width: number;
     readonly height: number;

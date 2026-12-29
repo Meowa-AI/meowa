@@ -64,17 +64,64 @@ export type BaseImageSourceKind =
   | "codex-subscription"
   | "antigravity-cli";
 
-/** V2 资产加工任务工序枚举 */
+/** V2 资产加工与专业创作任务工序枚举（全面对齐 meowart-server /api/v2/* 线上已放行端点） */
 export type MeowaV2WorkflowKind =
   | "image-generate"
+  | "pixel-template"
+  | "pixel-general"
+  | "pixel-asset-pack"
   | "pixelate"
   | "pixel-exact-generate"
+  | "hd-template"
+  | "image-edit"
+  | "image-layer-split"
+  | "character-multi-view"
+  | "asset-clone"
   | "remove-background"
+  | "normal-map"
+  | "seamless-loop"
+  | "ui-generate"
+  | "map-tileset"
+  | "map-texture"
+  | "map-isometric"
+  | "map-hd-isometric"
+  | "image-expand"
+  | "animate-v1"
   | "spine-template"
   | "spine-reskin"
   | "sfx-generate"
   | "music-generate"
   | "tts-generate";
+
+/** 云端 V2 模板目录项（供像素 / 高清 / Spine 模板选择器展示与快捷应用） */
+export interface V2TemplateCatalogItem {
+  readonly id: string;
+  readonly name: string;
+  readonly category?: string;
+  readonly labels?: readonly string[];
+  readonly workflowId?: string;
+  readonly outputSize?: string;
+  readonly previewUrl?: string;
+  readonly stagePreviewUrl?: string;
+  readonly directionImageUrls?: Readonly<Record<string, string>>;
+  readonly directions?: readonly string[];
+  readonly defaultDirection?: string;
+  readonly bodyProportion?: "two_head" | "four_head";
+  readonly description?: string;
+  readonly renderingMode?: "pixelated" | "smooth";
+  readonly width?: number;
+  readonly height?: number;
+  readonly defaultCredits?: number;
+}
+
+/** 云端 V2 实时积分报价结果（对齐 POST /api/v2/pricing/estimate） */
+export interface V2PricingEstimateResult {
+  readonly operation: string;
+  readonly estimatedCredits?: number;
+  readonly minCredits?: number;
+  readonly maxCredits?: number;
+  readonly settlement?: string;
+}
 
 /** meowart-server 真实 V2 公共 API 端点常量表（严禁拼写未登记路径以免触发后端 PROBE_SHIELD 404 封禁） */
 export const MEOWA_V2_ENDPOINTS = {
@@ -96,9 +143,37 @@ export const MEOWA_V2_ENDPOINTS = {
     `/api/projects/${encodeURIComponent(projectId)}/canvas/outputs/materialize`,
   projectCanvasOutputsRestore: (projectId: string) =>
     `/api/projects/${encodeURIComponent(projectId)}/canvas/outputs/restore`,
+  projectCanvasOps: (projectId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/canvas/ops`,
+  projectCanvasChanges: (projectId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/canvas/changes`,
+  projectCanvasStream: (projectId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/canvas/stream`,
   projectThreads: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/threads`,
   projectThreadMessages: (projectId: string, threadId: string) =>
     `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/messages`,
+  /** 画布小美 Agent（asset_creator）消息、事件与取消端点 */
+  projectThreadAgentMessages: (projectId: string, threadId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/agent/messages`,
+  projectThreadAgentEvents: (projectId: string, threadId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/agent/events`,
+  projectThreadAgentCancel: (projectId: string, threadId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/agent/cancel`,
+  projectThreadAgentStream: (projectId: string, threadId: string) =>
+    `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/agent/stream`,
+  /** 单项目多画布（Game 1:N Project Canvas）端点 */
+  gamesByCanvas: (canvasId: string) => `/api/games/by-canvas/${encodeURIComponent(canvasId)}`,
+  gameCanvases: (gameId: string) => `/api/games/${encodeURIComponent(gameId)}/canvases`,
+  gameCanvas: (gameId: string, canvasId: string) =>
+    `/api/games/${encodeURIComponent(gameId)}/canvases/${encodeURIComponent(canvasId)}`,
+  gameCanvasOrder: (gameId: string) => `/api/games/${encodeURIComponent(gameId)}/canvases/order`,
+  v2Games: "/api/v2/games",
+  v2GameDetail: (gameId: string) => `/api/v2/games/${encodeURIComponent(gameId)}`,
+  v2GameCanvases: (gameId: string) => `/api/v2/games/${encodeURIComponent(gameId)}/canvases`,
+  v2GameCanvas: (gameId: string, canvasId: string) =>
+    `/api/v2/games/${encodeURIComponent(gameId)}/canvases/${encodeURIComponent(canvasId)}`,
+  v2GameCanvasOrder: (gameId: string) =>
+    `/api/v2/games/${encodeURIComponent(gameId)}/canvases/order`,
   projectTasks: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/tasks`,
   projectAssets: (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/assets`,
   /** 现有永久保留画布媒体上传接口（落 ProjectMediaAsset，返回 asset_* 与 /download /thumbnail） */
@@ -110,9 +185,29 @@ export const MEOWA_V2_ENDPOINTS = {
   createAssetFromOutput: "/api/v2/assets/from-output",
   queryInputAsset: (assetId: string) => `/api/v2/assets/${encodeURIComponent(assetId)}`,
   generateImage: "/api/v2/general-image/generate",
+  pixelTemplates: "/api/v2/pixel/templates",
+  pixelTemplateGenerate: "/api/v2/pixel/template-generate",
+  pixelGeneralGenerate: "/api/v2/pixel/general-generate",
+  pixelAssetPack: "/api/v2/pixel/asset-pack",
   pixelate: "/api/v2/pixel/pixelate",
   pixelExactSize: "/api/v2/pixel/exact-size-generate",
+  hdTemplates: "/api/v2/hd/templates",
+  hdTemplateGenerate: "/api/v2/hd/template-generate",
+  imageEdit: "/api/v2/tools/image-edit",
+  imageLayerSplit: "/api/v2/tools/image-layer-split",
+  characterMultiView: "/api/v2/tools/character-multi-view",
+  assetClone: "/api/v2/tools/asset-clone",
   removeBackground: "/api/v2/tools/remove-background",
+  normalMap: "/api/v2/tools/normal-map",
+  seamlessLoop: "/api/v2/tools/image-seamless-loop",
+  uiGenerate: "/api/v2/ui/generate",
+  mapTileset: "/api/v2/maps/flat-tileset",
+  mapTexture: "/api/v2/maps/flat-texture",
+  mapPixelIsometric: "/api/v2/maps/pixel-isometric",
+  mapHdIsometric: "/api/v2/maps/hd-isometric",
+  imageExpand: "/api/v2/maps/image-expand",
+  animateV1: "/api/v2/animations/v1/generate",
+  spineTemplates: "/api/v2/spine/templates",
   spineTemplateGenerate: "/api/v2/spine/template-generate",
   spineFullReskin: "/api/v2/spine/full-reskin",
   generateSfx: "/api/v2/sfx/generate",
@@ -127,6 +222,12 @@ export const MEOWA_V2_ENDPOINTS = {
 /** 网页版云画布项目的本地优先索引摘要（供首页「网页版画布」专区与 Agent 列表工具共用） */
 export interface CloudCanvasProjectSummary {
   readonly id: string;
+  /** 所属单项目多画布 Game 容器 ID（sync-manifest 返回） */
+  readonly gameId?: string | null;
+  /** 该画布在多画布标签栏中的独立标题 */
+  readonly canvasTitle?: string | null;
+  /** 该画布在所属 Game 中的标签排序序号 */
+  readonly canvasSortOrder?: number;
   readonly title: string;
   readonly canvasRevision: number;
   readonly lastModified: number;
@@ -162,6 +263,23 @@ export interface CloudCanvasProjectSummary {
     readonly characters: number;
     readonly uiAndMaps: number;
   };
+}
+
+/** 云端单项目多画布中的单个画布摘要（对应 meowart-server GameCanvas） */
+export interface CloudGameCanvasSummary {
+  readonly id: string;
+  readonly title: string | null;
+  readonly lastModified: number;
+}
+
+/** 云端单项目多画布详情（对应 meowart-server GameDetail） */
+export interface CloudGameDetail {
+  readonly id: string;
+  readonly title: string;
+  readonly projectTitleSource?: "default" | "manual" | "ai";
+  readonly accessRole: "owner" | "editor" | "viewer" | "developer";
+  readonly readOnly: boolean;
+  readonly canvases: readonly CloudGameCanvasSummary[];
 }
 
 /** 云项目创作会话线程轻量摘要（供双轨会话「云画布记录」只读展示） */
@@ -226,7 +344,10 @@ export interface CanvasV2OperationRecord {
   readonly promptText: string;
   readonly payload: Readonly<Record<string, unknown>>;
   readonly localInputPath?: string;
+  /** 本次任务引用的画布图片节点 ID（按顺序解析并转为云端输入资产） */
+  readonly referenceElementIds?: readonly string[];
   readonly inputAssetId?: string;
+  readonly inputAssetIds?: readonly string[];
   readonly requestMessageId?: string;
   readonly jobId?: string;
   readonly targetElementId: string;
@@ -328,6 +449,8 @@ export const ALLOWED_DOWNLOAD_MEDIA_TYPES = [
   "image/webp",
   "image/gif",
   "image/jpeg",
+  "image/avif",
+  "image/svg+xml",
   "audio/ogg",
   "audio/wav",
   "audio/mpeg",

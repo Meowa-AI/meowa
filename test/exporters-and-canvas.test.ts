@@ -246,7 +246,36 @@ describe("M4 @meowa/godot-exporters, @meowa/canvas-workbench & CanvasWorkspaceSe
     expect(boardsRes.boards[0].elements.map((e: { type: string }) => e.type)).toEqual([
       "document",
       "table",
-      "scene-entry",
+    ]);
+
+    // 1.5 验证历史残留的默认 Web Entry / node_scene_entry 占位卡片在保存与读取时自动精简清理
+    const legacyCleanupPutRes = await fetch(`${daemonUrl}/projects/${projectId}/canvas/boards/main`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        board: {
+          ...boardsRes.boards[0],
+          elements: [
+            ...boardsRes.boards[0].elements,
+            {
+              id: "node_scene_entry",
+              type: "scene-entry",
+              title: "Web Entry (/)",
+              x: 60,
+              y: 360,
+              width: 280,
+              height: 120,
+              sceneEntry: { schemaVersion: 1, engine: "web", targetPath: "/" },
+            },
+          ],
+        },
+      }),
+    });
+    expect(legacyCleanupPutRes.status).toBe(200);
+    const legacyCleanupJson = await legacyCleanupPutRes.json();
+    expect(legacyCleanupJson.board.elements.map((e: { type: string }) => e.type)).toEqual([
+      "document",
+      "table",
     ]);
 
     // 2. Fail-Closed：拒绝未知顶层节点类型
@@ -311,45 +340,62 @@ describe("M4 @meowa/godot-exporters, @meowa/canvas-workbench & CanvasWorkspaceSe
     expect(csvText).toContain("id,name,dmg");
     expect(csvText).toContain("sword,Iron Blade,25");
 
-    // 5. 分层二进制源工程 (.meowa/sources/<id>/) 内存无头烘焙 + 单次原子写入验证
+    // 5a. 仅保存分层二进制源工程（PUT /sources/:id），严禁生成 Godot 烘焙产物并自动生成 CAS 预览指纹
     const layerRgba = new Uint8Array(8 * 8 * 4).fill(220);
     const layerPng = await encodeRgbaToPngBytes(layerRgba, 8, 8);
-    const compileRes = await (
-      await fetch(`${daemonUrl}/projects/${projectId}/canvas/sources/hero_idle/compile`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          manifest: {
-            format: "pixel-forge-split",
-            schemaVersion: 1,
-            width: 8,
-            height: 8,
-            frames: [
+    const splitPayload = {
+      manifest: {
+        format: "pixel-forge-split",
+        schemaVersion: 1,
+        width: 8,
+        height: 8,
+        frames: [
+          {
+            durationMs: 100,
+            layers: [
               {
-                durationMs: 100,
-                layers: [
-                  {
-                    id: "l0",
-                    name: "Body",
-                    visible: true,
-                    opacity: 1,
-                    pngFile: "f0_l0.png",
-                  },
-                ],
+                id: "l0",
+                name: "Body",
+                visible: true,
+                opacity: 1,
+                pngFile: "f0_l0.png",
               },
             ],
           },
-          companionFilesBase64: {
-            "f0_l0.png": encodeBase64Bytes(layerPng),
-          },
-        }),
+        ],
+      },
+      companionFilesBase64: {
+        "f0_l0.png": encodeBase64Bytes(layerPng),
+      },
+    };
+    const saveOnlyRes = await (
+      await fetch(`${daemonUrl}/projects/${projectId}/canvas/sources/hero_idle`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify(splitPayload),
       })
     ).json();
-    expect(compileRes.compiledFiles.length).toBeGreaterThanOrEqual(2);
+    expect(saveOnlyRes.assetId).toBe("hero_idle");
+    expect(saveOnlyRes.sourceDir).toBe(".meowa/sources/hero_idle");
+    expect(saveOnlyRes.primaryCasSha256).toMatch(/^[a-f0-9]{64}$/u);
     expect(existsSync(path.join(workspaceDir, ".meowa/sources/hero_idle/manifest.json"))).toBe(
       true,
     );
     expect(existsSync(path.join(workspaceDir, ".meowa/sources/hero_idle/f0_l0.png"))).toBe(true);
+    // 仅保存源工程时不应提前创建 Godot 运行时输出目录
+    expect(existsSync(path.join(workspaceDir, "assets/sprites/hero_idle"))).toBe(false);
+
+    // 5b. 显式触发烘焙 Godot 资源（POST /sources/:id/compile）后才原子输出 Godot 资源文件
+    const compileRes = await (
+      await fetch(`${daemonUrl}/projects/${projectId}/canvas/sources/hero_idle/compile`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(splitPayload),
+      })
+    ).json();
+    expect(compileRes.compiledFiles.length).toBeGreaterThanOrEqual(2);
+    expect(compileRes.primaryCasSha256).toMatch(/^[a-f0-9]{64}$/u);
+    expect(existsSync(path.join(workspaceDir, "assets/sprites/hero_idle"))).toBe(true);
 
     // 6. 导入云端老用户画布工程 (/api/projects/:id)
     const importedRes = await (

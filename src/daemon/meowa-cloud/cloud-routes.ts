@@ -360,6 +360,43 @@ export function registerMeowaCloudRoutes(
     jobs: materializer.listJobs(request.query.projectId),
   }));
 
+  // 拉取云端 V2 像素 / 高清 / Spine 官方模板列表（供统一右侧创作面板与 L0 启动台模板选择器实时展示）
+  app.get<{ Params: { kind: string } }>("/cloud/v2/templates/:kind", async (request, reply) => {
+    const kind = request.params.kind;
+    if (kind !== "pixel" && kind !== "hd" && kind !== "spine") {
+      return reply.code(400).send({ error: "Unsupported template kind (expected pixel | hd | spine)" });
+    }
+    if (!cloudAuth.getAccessToken()) {
+      return { templates: [] };
+    }
+    try {
+      const templates = await cloudClient.listV2Templates(kind);
+      return { templates };
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // 实时查询指定 V2 创作工作流的积分预估（供发送按钮 CreditCostBadge 展示，离线或未登录时优雅返回空报价）
+  app.post<{
+    Body?: { workflow?: MeowaV2WorkflowKind; params?: Record<string, unknown> };
+  }>("/cloud/v2/pricing/estimate", async (request, reply) => {
+    const workflow = request.body?.workflow;
+    if (!workflow) {
+      return reply.code(400).send({ error: "Missing workflow" });
+    }
+    if (!cloudAuth.getAccessToken()) {
+      return { operation: workflow };
+    }
+    try {
+      return await cloudClient.estimateWorkflowPricing(workflow, request.body?.params ?? {});
+    } catch {
+      return { operation: workflow };
+    }
+  });
+
   // Local-First 本机不可变 CAS 0ms 直读媒体路由（一旦入库永不触网，浏览器强缓存 1 年）
   app.get<{ Params: { sha256: string } }>("/cas-media/:sha256", async (request, reply) => {
     if (!localFirstSync) {
@@ -439,6 +476,7 @@ export function registerMeowaCloudRoutes(
       promptText?: string;
       operationId?: string;
       localInputPath?: string;
+      referenceElementIds?: readonly string[];
       payload?: Record<string, unknown>;
       targetSubdir?: string;
       baseFilename?: string;
@@ -461,6 +499,9 @@ export function registerMeowaCloudRoutes(
           ...(body.promptText ? { promptText: body.promptText } : {}),
           ...(body.operationId ? { operationId: body.operationId } : {}),
           ...(body.localInputPath ? { localInputPath: body.localInputPath } : {}),
+          ...(body.referenceElementIds?.length
+            ? { referenceElementIds: body.referenceElementIds }
+            : {}),
           ...(body.payload ? { payload: body.payload } : {}),
           ...(body.targetSubdir ? { targetSubdir: body.targetSubdir } : {}),
           ...(body.baseFilename ? { baseFilename: body.baseFilename } : {}),
@@ -494,6 +535,7 @@ export function registerMeowaCloudRoutes(
       promptText?: string;
       operationId?: string;
       localInputPath?: string;
+      referenceElementIds?: readonly string[];
       payload?: Record<string, unknown>;
       targetSubdir?: string;
       baseFilename?: string;
@@ -518,6 +560,9 @@ export function registerMeowaCloudRoutes(
         ...(body.promptText ? { promptText: body.promptText } : {}),
         ...(body.operationId ? { operationId: body.operationId } : {}),
         ...(body.localInputPath ? { localInputPath: body.localInputPath } : {}),
+        ...(body.referenceElementIds?.length
+          ? { referenceElementIds: body.referenceElementIds }
+          : {}),
         ...(body.payload ? { payload: body.payload } : {}),
         ...(body.targetSubdir ? { targetSubdir: body.targetSubdir } : {}),
         ...(body.baseFilename ? { baseFilename: body.baseFilename } : {}),

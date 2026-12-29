@@ -1,6 +1,6 @@
-// 复古 8-bit 合成器与游戏音频工坊（对标 sfxr 实时示波器试听、裁剪淡入淡出峰值归一化、一键烘焙 WAV + AudioStreamPlayer.tscn）
+// 复古 8-bit 合成器与游戏音频工坊（对标 sfxr 实时示波器试听、裁剪淡入淡出峰值归一化、独立源保存与按需烘焙 WAV + AudioStreamPlayer.tscn）
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Play, Save, Volume2, X } from "lucide-react";
+import { Package, Play, Save, Volume2, X } from "lucide-react";
 import {
   processPcmSamples,
   synthesizeRetroSfxMonoFloat,
@@ -12,7 +12,12 @@ export interface AudioStudioModalProps {
   readonly assetId: string;
   /** 标记该节点已关联云端或外部音频资产，避免 8-bit 合成器在未确认时误覆写原音乐/音效 */
   readonly hasExternalAudio?: boolean;
-  readonly onCompiled: (compiledFiles: readonly string[], preset: SfxSynthPreset) => void;
+  readonly onSaved?: (preset: SfxSynthPreset, primaryCasSha256?: string) => void;
+  readonly onCompiled: (
+    compiledFiles: readonly string[],
+    preset: SfxSynthPreset,
+    primaryCasSha256?: string,
+  ) => void;
   readonly onClose: () => void;
 }
 
@@ -26,7 +31,7 @@ const PRESETS: readonly SfxSynthPreset[] = [
 ];
 
 export function AudioStudioModal(props: AudioStudioModalProps): React.ReactElement {
-  const { assetId, hasExternalAudio = false, onCompiled, onClose } = props;
+  const { assetId, hasExternalAudio = false, onSaved, onCompiled, onClose } = props;
   const { adapter, copy } = useCanvasWorkbench();
   const draftId = useId();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -41,7 +46,9 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
   const [confirmOverwriteExternal, setConfirmOverwriteExternal] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [baking, setBaking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -119,49 +126,96 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
     src.start();
   };
 
-  const handleSaveAndCompile = useCallback(async () => {
+  // 组装音频源工程载荷，供「仅保存」与「烘焙 Godot 资源」复用
+  const buildSplitSourcePayload = useCallback(
+    () => ({
+      assetId,
+      manifest: {
+        format: "audio-split" as const,
+        schemaVersion: 1 as const,
+        audioDoc: {
+          format: "meowa-audio" as const,
+          version: 1 as const,
+          kind: "sfx" as const,
+          sourceMode: "synth" as const,
+          synth: {
+            preset,
+            seed,
+            durationMs,
+          },
+          fadeInMs,
+          fadeOutMs,
+          normalizePeakDb,
+        },
+      },
+    }),
+    [assetId, durationMs, fadeInMs, fadeOutMs, normalizePeakDb, preset, seed],
+  );
+
+  // 仅保存合成音效源工程并更新画布试听 CAS，不生成 Godot 音频文件
+  const handleSave = useCallback(async () => {
+    if (saving || baking || overwriteGuardActive) return;
     setSaving(true);
     setNotice(null);
+    setErrorMsg(null);
     try {
-      const res = await adapter.saveSplitSourceAndCompile({
-        assetId,
-        manifest: {
-          format: "audio-split",
-          schemaVersion: 1,
-          audioDoc: {
-            format: "meowa-audio",
-            version: 1,
-            kind: "sfx",
-            sourceMode: "synth",
-            synth: {
-              preset,
-              seed,
-              durationMs,
-            },
-            fadeInMs,
-            fadeOutMs,
-            normalizePeakDb,
-          },
-        },
-      });
+      const res = await adapter.saveSplitSource(buildSplitSourcePayload());
       setDirty(false);
-      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
-      onCompiled(res.compiledFiles, preset);
+      setNotice(`${copy.savedSourceNoticePrefix} ${res.sourceDir}`);
+      onSaved?.(preset, res.primaryCasSha256);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
   }, [
     adapter,
-    assetId,
-    copy.compiledNoticePrefix,
-    durationMs,
-    fadeInMs,
-    fadeOutMs,
-    normalizePeakDb,
-    onCompiled,
+    baking,
+    buildSplitSourcePayload,
+    copy.savedSourceNoticePrefix,
+    onSaved,
+    overwriteGuardActive,
     preset,
-    seed,
+    saving,
   ]);
+
+  // 烘焙 Godot WAV 与 AudioStreamPlayer 场景资源
+  const handleBakeGodot = useCallback(async () => {
+    if (saving || baking || overwriteGuardActive) return;
+    setBaking(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await adapter.saveSplitSourceAndCompile(buildSplitSourcePayload());
+      setDirty(false);
+      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
+      onCompiled(res.compiledFiles, preset, res.primaryCasSha256);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBaking(false);
+    }
+  }, [
+    adapter,
+    baking,
+    buildSplitSourcePayload,
+    copy.compiledNoticePrefix,
+    onCompiled,
+    overwriteGuardActive,
+    preset,
+    saving,
+  ]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSave();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSave]);
 
   return (
     <div
@@ -200,8 +254,8 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
             </button>
             <button
               type="button"
-              disabled={saving || overwriteGuardActive}
-              onClick={() => void handleSaveAndCompile()}
+              disabled={saving || baking || overwriteGuardActive}
+              onClick={() => void handleSave()}
               className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{
                 backgroundColor: "var(--ui-accent)",
@@ -209,13 +263,33 @@ export function AudioStudioModal(props: AudioStudioModalProps): React.ReactEleme
               }}
             >
               <Save className="h-3.5 w-3.5" />
-              <span>{saving ? copy.savingBtn : copy.compileGodotBtn}</span>
+              <span>{saving ? copy.savingBtn : copy.saveBtn}</span>
+            </button>
+            <button
+              type="button"
+              disabled={saving || baking || overwriteGuardActive}
+              onClick={() => void handleBakeGodot()}
+              className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                borderColor: "var(--ui-border-strong)",
+                backgroundColor: "var(--ui-bg-elevated)",
+                color: "var(--ui-text-primary)",
+              }}
+            >
+              <Package className="h-3.5 w-3.5" />
+              <span>{baking ? copy.bakingGodotBtn : copy.compileGodotBtn}</span>
             </button>
             <button type="button" onClick={onClose} className="rounded p-1.5 hover:opacity-80">
               <X className="h-4 w-4" />
             </button>
           </div>
         </header>
+
+        {errorMsg ? (
+          <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-danger)" }}>
+            {errorMsg}
+          </div>
+        ) : null}
 
         {hasExternalAudio && !hasExistingSynthSource ? (
           <div

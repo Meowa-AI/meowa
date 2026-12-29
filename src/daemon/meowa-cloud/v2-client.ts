@@ -8,10 +8,14 @@ import {
   type CloudCreativeMessagePartView,
   type CloudCreativeMessageView,
   type CloudCreativeThreadSummary,
+  type CloudGameCanvasSummary,
+  type CloudGameDetail,
   type MeowaV2JobOutputProjection,
   type MeowaV2JobStatus,
   type MeowaV2JobView,
   type MeowaV2WorkflowKind,
+  type V2PricingEstimateResult,
+  type V2TemplateCatalogItem,
 } from "../../shared/cloud-v2-contract.js";
 import type { MeowaCloudAuthManager } from "./pkce-auth.js";
 
@@ -76,6 +80,50 @@ export function assertSafeExternalMediaUrl(parsed: URL): void {
   }
 }
 
+const PUBLIC_MEDIA_OVERSEAS_ORIGIN = "https://media.meowa.ai";
+const PUBLIC_MEDIA_CN_ORIGIN = "https://media-cn.meowjito.com";
+
+/** 将原始 GCS 公共桶地址统一规整为标准公共 CDN 地址（与网页端 normalizePublicMediaUrl 保持一致） */
+function normalizePublicTemplateMediaUrl(url: string): string {
+  const gcsMatch = url.match(
+    /^https?:\/\/storage\.googleapis\.com\/meowart-bucket-public\/(public\/.+)$/iu,
+  );
+  if (gcsMatch?.[1]) {
+    return `${PUBLIC_MEDIA_OVERSEAS_ORIGIN}/${gcsMatch[1]}`;
+  }
+  return url;
+}
+
+/**
+ * 为公开静态媒体（如官方模板预览图、功能导览卡片图）生成国内外双源 CDN 容灾候选列表：
+ * - 当云端主地址指向国内域名（.cn / meowjito.com）时优先走国内 OSS 镜像，否则优先走原地址并自动回退另一侧镜像。
+ */
+function buildPublicMediaMirrorCandidates(rawUrl: string, cloudBaseUrl: string): readonly string[] {
+  const normalized = normalizePublicTemplateMediaUrl(rawUrl);
+  const publicMatch = normalized.match(
+    /^https:\/\/(?:media\.meowa\.ai|media-cn\.meowjito\.com|media\.meowjito\.com)\/(public\/.+)$/iu,
+  );
+  if (!publicMatch?.[1]) {
+    return [normalized];
+  }
+  const objectPath = publicMatch[1];
+  const overseasUrl = `${PUBLIC_MEDIA_OVERSEAS_ORIGIN}/${objectPath}`;
+  const cnUrl = `${PUBLIC_MEDIA_CN_ORIGIN}/${objectPath}`;
+  const preferCn =
+    /\.(?:cn)$/iu.test(safeHostname(cloudBaseUrl)) ||
+    /meowjito\.com$/iu.test(safeHostname(cloudBaseUrl));
+  const ordered = preferCn ? [cnUrl, overseasUrl, normalized] : [normalized, cnUrl, overseasUrl];
+  return [...new Set(ordered)];
+}
+
+function safeHostname(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
 /** 识别 meowart-server 扁平错误信封（error_code + detail + error_id）并向下兼容历史嵌套结构 */
 function extractCloudErrorCode(rawText: string): string | undefined {
   try {
@@ -135,12 +183,46 @@ function mapWorkflowToEndpoint(workflow: MeowaV2WorkflowKind): string {
   switch (workflow) {
     case "image-generate":
       return MEOWA_V2_ENDPOINTS.generateImage;
+    case "pixel-template":
+      return MEOWA_V2_ENDPOINTS.pixelTemplateGenerate;
+    case "pixel-general":
+      return MEOWA_V2_ENDPOINTS.pixelGeneralGenerate;
+    case "pixel-asset-pack":
+      return MEOWA_V2_ENDPOINTS.pixelAssetPack;
     case "pixelate":
       return MEOWA_V2_ENDPOINTS.pixelate;
     case "pixel-exact-generate":
       return MEOWA_V2_ENDPOINTS.pixelExactSize;
+    case "hd-template":
+      return MEOWA_V2_ENDPOINTS.hdTemplateGenerate;
+    case "image-edit":
+      return MEOWA_V2_ENDPOINTS.imageEdit;
+    case "image-layer-split":
+      return MEOWA_V2_ENDPOINTS.imageLayerSplit;
+    case "character-multi-view":
+      return MEOWA_V2_ENDPOINTS.characterMultiView;
+    case "asset-clone":
+      return MEOWA_V2_ENDPOINTS.assetClone;
     case "remove-background":
       return MEOWA_V2_ENDPOINTS.removeBackground;
+    case "normal-map":
+      return MEOWA_V2_ENDPOINTS.normalMap;
+    case "seamless-loop":
+      return MEOWA_V2_ENDPOINTS.seamlessLoop;
+    case "ui-generate":
+      return MEOWA_V2_ENDPOINTS.uiGenerate;
+    case "map-tileset":
+      return MEOWA_V2_ENDPOINTS.mapTileset;
+    case "map-texture":
+      return MEOWA_V2_ENDPOINTS.mapTexture;
+    case "map-isometric":
+      return MEOWA_V2_ENDPOINTS.mapPixelIsometric;
+    case "map-hd-isometric":
+      return MEOWA_V2_ENDPOINTS.mapHdIsometric;
+    case "image-expand":
+      return MEOWA_V2_ENDPOINTS.imageExpand;
+    case "animate-v1":
+      return MEOWA_V2_ENDPOINTS.animateV1;
     case "spine-template":
       return MEOWA_V2_ENDPOINTS.spineTemplateGenerate;
     case "spine-reskin":
@@ -152,6 +234,38 @@ function mapWorkflowToEndpoint(workflow: MeowaV2WorkflowKind): string {
     case "tts-generate":
       return MEOWA_V2_ENDPOINTS.generateTts;
   }
+}
+
+/** 提取允许透传给 POST /api/v2/pricing/estimate 的计费相关参数，避免把 prompt/project_id 等非报价字段传给严格校验后端触发 400 */
+function extractPricingSafeParams(payload: Record<string, unknown>): Record<string, unknown> {
+  const allowed = new Set([
+    "template_id",
+    "model",
+    "quality",
+    "resolution",
+    "aspect_ratio",
+    "remove_bg_method",
+    "generation_speed",
+    "style_mode",
+    "pack_mode",
+    "sprite_size",
+    "target_count",
+    "count",
+    "mode",
+    "width",
+    "height",
+    "tile_size",
+    "duration_seconds",
+    "view",
+    "direction_mode",
+  ]);
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (allowed.has(key) && value !== undefined && value !== null && value !== "") {
+      filtered[key] = value;
+    }
+  }
+  return filtered;
 }
 
 /** 将服务端蛇形或驼峰响应统一归一化为标准 MeowaV2JobView（完全对齐线上 success/failure、progress.percent 与 outputs[].url） */
@@ -647,38 +761,55 @@ export class MeowaCloudV2Client {
     return this.downloadFromPreSignedUrl(finalDownloadUrl);
   }
 
-  /** 直接使用已知短期签名地址（或同源云路径）下载媒体并强制校验目标安全边界与 Content-Type 白名单 */
+  /** 直接使用已知短期签名地址（或同源云路径）下载媒体并强制校验目标安全边界与 Content-Type 白名单（支持公开双源 CDN 自动容灾切换） */
   async downloadFromPreSignedUrl(
     finalDownloadUrl: string,
   ): Promise<{ readonly bytes: Buffer; readonly mimeType: string }> {
     const baseUrl = this.auth.getCloudBaseUrl();
-    const parsedTarget = new URL(finalDownloadUrl);
-    const isSameCloudOrigin = parsedTarget.origin === new URL(baseUrl).origin;
+    const candidates = buildPublicMediaMirrorCandidates(finalDownloadUrl, baseUrl);
+    let lastError: unknown;
 
-    // 防护 SSRF：非当前受信任云服务同源地址时，强制要求 https 且拒绝回环/内网/链路本地 IP
-    if (!isSameCloudOrigin) {
-      assertSafeExternalMediaUrl(parsedTarget);
+    for (let i = 0; i < candidates.length; i += 1) {
+      const targetUrl = candidates[i]!;
+      const parsedTarget = new URL(targetUrl);
+      const isSameCloudOrigin = parsedTarget.origin === new URL(baseUrl).origin;
+
+      // 防护 SSRF：非当前受信任云服务同源地址时，强制要求 https 且拒绝回环/内网/链路本地 IP
+      if (!isSameCloudOrigin) {
+        assertSafeExternalMediaUrl(parsedTarget);
+      }
+
+      try {
+        const dlRes = await fetch(targetUrl, {
+          method: "GET",
+          headers: isSameCloudOrigin ? this.#requireAuthHeaders() : {},
+          signal: AbortSignal.timeout(candidates.length > 1 ? 6_500 : 15_000),
+        });
+
+        if (!dlRes.ok) {
+          throw new CloudHttpError(dlRes.status, `下载云端产物失败 (HTTP ${dlRes.status})`);
+        }
+
+        const contentType = dlRes.headers.get("content-type");
+        if (!isAllowedDownloadContentType(contentType)) {
+          throw new Error(
+            `安全阻断：远端下载响应类型 (${String(contentType)}) 不在受信任媒体白名单内，拒绝落盘`,
+          );
+        }
+
+        const cleanMime = contentType!.split(";")[0]!.trim().toLowerCase();
+        const bytes = Buffer.from(await dlRes.arrayBuffer());
+        return { bytes, mimeType: cleanMime };
+      } catch (err) {
+        lastError = err;
+        // Content-Type 白名单阻断属于确定性安全拦截，不尝试镜像回退
+        if (err instanceof Error && err.message.startsWith("安全阻断：")) {
+          throw err;
+        }
+      }
     }
 
-    const dlRes = await fetch(finalDownloadUrl, {
-      method: "GET",
-      headers: isSameCloudOrigin ? this.#requireAuthHeaders() : {},
-    });
-
-    if (!dlRes.ok) {
-      throw new CloudHttpError(dlRes.status, `下载云端产物失败 (HTTP ${dlRes.status})`);
-    }
-
-    const contentType = dlRes.headers.get("content-type");
-    if (!isAllowedDownloadContentType(contentType)) {
-      throw new Error(
-        `安全阻断：远端下载响应类型 (${String(contentType)}) 不在受信任媒体白名单内，拒绝落盘`,
-      );
-    }
-
-    const cleanMime = contentType!.split(";")[0]!.trim().toLowerCase();
-    const bytes = Buffer.from(await dlRes.arrayBuffer());
-    return { bytes, mimeType: cleanMime };
+    throw lastError instanceof Error ? lastError : new Error("下载云端媒体失败");
   }
 
   /**
@@ -1600,21 +1731,22 @@ export class MeowaCloudV2Client {
 
   /**
    * 写请求消息前的轻量价格与余额预检（POST /api/v2/pricing/estimate）：
-   * - 若服务端返回确定性 400/402/422 参数或余额拒绝，在写入孤立聊天请求消息前直接拦截；
-   * - 若本地测试仿真桩未实现 /api/v2/pricing/estimate（404），安全跳过不阻塞。
+   * - 严格按后端 V2PricingEstimateRequest 契约发送 `{ operation, params }`（仅透传计费相关字段）；
+   * - 若服务端返回确定性 402 余额拒绝，在写入孤立聊天请求消息前直接拦截；
+   * - 若本地测试仿真桩未实现 /api/v2/pricing/estimate（404）或参数不匹配，安全跳过不阻塞。
    */
   async precheckWorkflowPricing(
     workflow: MeowaV2WorkflowKind,
     payload: Record<string, unknown>,
   ): Promise<{ readonly estimatedCredits?: number }> {
     const baseUrl = this.auth.getCloudBaseUrl();
+    const operation = mapWorkflowToEndpoint(workflow).replace(/^\/api\/v2\//u, "");
     const res = await fetch(`${baseUrl}${MEOWA_V2_ENDPOINTS.pricingEstimate}`, {
       method: "POST",
       headers: this.#requireAuthHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({
-        endpoint: mapWorkflowToEndpoint(workflow),
-        workflow,
-        params: payload,
+        operation,
+        params: extractPricingSafeParams(payload),
       }),
     }).catch(() => null);
     if (!res || res.status === 404 || res.status === 405) {
@@ -1623,11 +1755,11 @@ export class MeowaCloudV2Client {
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
       const code = extractCloudErrorCode(detail);
-      if (res.status === 400 || res.status === 402 || res.status === 422) {
+      if (res.status === 402 || isCreditsInsufficientCode(code)) {
         throw new CloudHttpError(
-          res.status,
+          402,
           `生图任务预检未通过 (${res.status}): ${extractCloudErrorMessage(detail)}`,
-          code,
+          code ?? "insufficient_credits",
         );
       }
       return {};
@@ -1640,4 +1772,538 @@ export class MeowaCloudV2Client {
     const est = raw.estimated_credits ?? raw.credits ?? raw.total_credits;
     return typeof est === "number" ? { estimatedCredits: est } : {};
   }
+
+  /** 前端实时积分报价查询（供统一右侧创作面板发送按钮旁的 CreditCostBadge 实时展示消耗） */
+  async estimateWorkflowPricing(
+    workflow: MeowaV2WorkflowKind,
+    params: Record<string, unknown> = {},
+  ): Promise<V2PricingEstimateResult> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const operation = mapWorkflowToEndpoint(workflow).replace(/^\/api\/v2\//u, "");
+    const safeParams = extractPricingSafeParams(params);
+    // 先按指定计费参数报价；若某些特定端点不接受额外可选键，回退空参数集合取基础报价
+    const attempt = async (p: Record<string, unknown>) =>
+      fetch(`${baseUrl}${MEOWA_V2_ENDPOINTS.pricingEstimate}`, {
+        method: "POST",
+        headers: this.#requireAuthHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ operation, params: p }),
+        signal: AbortSignal.timeout(5_000),
+      });
+
+    let res = await attempt(safeParams).catch(() => null);
+    if (res && res.status === 400 && Object.keys(safeParams).length > 0) {
+      res = await attempt({}).catch(() => null);
+    }
+    if (!res || !res.ok) {
+      return { operation };
+    }
+    const raw = (await res.json().catch(() => ({}))) as {
+      estimated_credits?: number;
+      min_credits?: number;
+      max_credits?: number;
+      credits?: number;
+      settlement?: string;
+    };
+    const est = raw.estimated_credits ?? raw.credits;
+    return {
+      operation,
+      ...(typeof est === "number" ? { estimatedCredits: est } : {}),
+      ...(typeof raw.min_credits === "number" ? { minCredits: raw.min_credits } : {}),
+      ...(typeof raw.max_credits === "number" ? { maxCredits: raw.max_credits } : {}),
+      ...(typeof raw.settlement === "string" ? { settlement: raw.settlement } : {}),
+    };
+  }
+
+  /** 拉取云端 V2 像素 / 高清 / Spine 官方模板目录（GET /api/v2/{kind}/templates） */
+  async listV2Templates(
+    kind: "pixel" | "hd" | "spine",
+  ): Promise<readonly V2TemplateCatalogItem[]> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const endpoint =
+      kind === "pixel"
+        ? MEOWA_V2_ENDPOINTS.pixelTemplates
+        : kind === "hd"
+          ? MEOWA_V2_ENDPOINTS.hdTemplates
+          : MEOWA_V2_ENDPOINTS.spineTemplates;
+    const res = await fetch(`${baseUrl}${endpoint}`, {
+      method: "GET",
+      headers: this.#requireAuthHeaders(),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `拉取 ${kind} 模板列表失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    const body = (await res.json()) as
+      | { items?: unknown[]; templates?: unknown[]; data?: unknown[] }
+      | unknown[];
+    const list = Array.isArray(body)
+      ? body
+      : Array.isArray(body.templates)
+        ? body.templates
+        : Array.isArray(body.items)
+          ? body.items
+          : Array.isArray(body.data)
+            ? body.data
+            : [];
+    const defaultRendering = kind === "pixel" ? "pixelated" : "smooth";
+    return list
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .filter((item) => item.developer_only !== true && item.eligible_for_template_generate !== false)
+      .map((item): V2TemplateCatalogItem => {
+        const id = String(item.template_id ?? item.template_name ?? item.id ?? item.name ?? "").trim();
+        const name = String(item.display_name ?? item.label ?? item.title ?? item.name ?? id).trim();
+
+        // 解析方向图字典（支持 front / left / right / back / topdown / isometric）
+        let directionImageUrls: Record<string, string> | undefined;
+        if (item.direction_image_urls && typeof item.direction_image_urls === "object") {
+          const entries = Object.entries(item.direction_image_urls as Record<string, unknown>)
+            .filter(
+              (entry): entry is [string, string] =>
+                typeof entry[1] === "string" && entry[1].trim().length > 0,
+            )
+            .map(
+              ([k, v]) => [k.trim().toLowerCase(), normalizePublicTemplateMediaUrl(v.trim())] as const,
+            );
+          if (entries.length > 0) {
+            directionImageUrls = Object.fromEntries(entries);
+          }
+        }
+        const defaultDirection =
+          typeof item.default_direction === "string" && item.default_direction.trim()
+            ? item.default_direction.trim().toLowerCase()
+            : undefined;
+        const defaultDirPreview =
+          (defaultDirection && directionImageUrls?.[defaultDirection]) ||
+          directionImageUrls?.front ||
+          (directionImageUrls ? Object.values(directionImageUrls)[0] : undefined);
+
+        // 完整覆盖 meowart-server 真实返回字段：display_image_url / preview_image_url / auto_grid_preview_image_url / thumbnail_url / preview_url
+        const rawPreview =
+          item.display_image_url ??
+          item.preview_image_url ??
+          item.auto_grid_preview_image_url ??
+          item.preview_url ??
+          item.previewUrl ??
+          item.thumbnail_url ??
+          item.thumb_url ??
+          item.image_url ??
+          defaultDirPreview ??
+          (kind === "spine"
+            ? "https://media.meowa.ai/public/frontend/canvas-previews/v1/anim-spine-4head-idle-r5.webp"
+            : undefined);
+        const previewUrl =
+          typeof rawPreview === "string" && rawPreview.trim()
+            ? normalizePublicTemplateMediaUrl(rawPreview.trim())
+            : undefined;
+
+        const rawStagePreview =
+          item.auto_grid_stage_preview_image_url ?? item.auto_grid_preview_image_url;
+        const stagePreviewUrl =
+          typeof rawStagePreview === "string" && rawStagePreview.trim()
+            ? normalizePublicTemplateMediaUrl(rawStagePreview.trim())
+            : undefined;
+
+        const category =
+          typeof (item.category ?? item.group) === "string"
+            ? String(item.category ?? item.group).trim()
+            : undefined;
+        const labels = Array.isArray(item.labels)
+          ? item.labels
+              .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+              .map((x) => x.trim())
+          : undefined;
+        const workflowId =
+          typeof item.workflow_id === "string" && item.workflow_id.trim()
+            ? item.workflow_id.trim()
+            : undefined;
+        const outputSize =
+          typeof item.output_size === "string" && item.output_size.trim()
+            ? item.output_size.trim()
+            : undefined;
+        const directions = Array.isArray(item.directions)
+          ? item.directions
+              .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+              .map((x) => x.trim().toLowerCase())
+          : undefined;
+        const bodyProportion =
+          item.body_proportion === "two_head" || item.body_proportion === "four_head"
+            ? item.body_proportion
+            : undefined;
+        const description =
+          typeof item.description === "string" && item.description.trim()
+            ? item.description.trim()
+            : undefined;
+
+        // 解析模板像素宽高（优先显式数值，其次从 output_size 如 "64x64" / "32×64" 提取）
+        const explicitSize =
+          typeof item.output_size_px === "number"
+            ? item.output_size_px
+            : typeof item.size_px === "number"
+              ? item.size_px
+              : undefined;
+        const sizeMatch = outputSize?.match(/^(\d+)\s*[x×]\s*(\d+)/iu);
+        const width =
+          typeof item.width === "number"
+            ? item.width
+            : sizeMatch
+              ? Number(sizeMatch[1])
+              : explicitSize;
+        const height =
+          typeof item.height === "number"
+            ? item.height
+            : sizeMatch
+              ? Number(sizeMatch[2])
+              : explicitSize;
+
+        const defaultCredits =
+          typeof (item.credits ?? item.default_credits) === "number"
+            ? Number(item.credits ?? item.default_credits)
+            : undefined;
+        return {
+          id,
+          name: name || id,
+          ...(category ? { category } : {}),
+          ...(labels && labels.length > 0 ? { labels } : {}),
+          ...(workflowId ? { workflowId } : {}),
+          ...(outputSize ? { outputSize } : {}),
+          ...(previewUrl ? { previewUrl } : {}),
+          ...(stagePreviewUrl ? { stagePreviewUrl } : {}),
+          ...(directionImageUrls ? { directionImageUrls } : {}),
+          ...(directions && directions.length > 0 ? { directions } : {}),
+          ...(defaultDirection ? { defaultDirection } : {}),
+          ...(bodyProportion ? { bodyProportion } : {}),
+          ...(description ? { description } : {}),
+          renderingMode: defaultRendering,
+          ...(width ? { width } : {}),
+          ...(height ? { height } : {}),
+          ...(defaultCredits !== undefined ? { defaultCredits } : {}),
+        };
+      })
+      .filter((t) => t.id.length > 0);
+  }
+
+  /** 订阅云端画布 revision 提示流（GET /api/projects/:id/canvas/stream，对齐网页版 canvasStream.ts） */
+  async watchCloudCanvasRevisions(
+    cloudProjectId: string,
+    signal: AbortSignal,
+    onRevision: (revision: number) => void,
+  ): Promise<void> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const res = await fetch(`${baseUrl}${MEOWA_V2_ENDPOINTS.projectCanvasStream(cloudProjectId)}`, {
+      method: "GET",
+      headers: this.#requireAuthHeaders({ Accept: "text/event-stream" }),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new CloudHttpError(res.status, `画布 SSE 订阅不可用 (${res.status})`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done || signal.aborted) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split(/\r?\n\r?\n/u);
+        buffer = events.pop() ?? "";
+        for (const chunk of events) {
+          if (!/^event:\s*revision\s*$/mu.test(chunk)) continue;
+          const dataText = chunk
+            .split(/\r?\n/u)
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5))
+            .join("\n");
+          try {
+            const parsed = JSON.parse(dataText) as { revision?: unknown };
+            if (typeof parsed.revision === "number" && Number.isSafeInteger(parsed.revision) && parsed.revision >= 0) {
+              onRevision(parsed.revision);
+            }
+          } catch {
+            // 忽略异常 SSE 片段，下次轮询会自动兜底追平
+          }
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 单项目多画布（Game 1:N Project Canvas）云端管理接口
+  // ---------------------------------------------------------------------------
+
+  /** 通过任意画布 ID 查询所属单项目多画布容器（GET /api/games/by-canvas/:canvasId） */
+  async getCloudGameByCanvas(canvasId: string): Promise<CloudGameDetail> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const res = await fetch(`${baseUrl}${MEOWA_V2_ENDPOINTS.gamesByCanvas(canvasId)}`, {
+      method: "GET",
+      headers: this.#requireAuthHeaders(),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `查询所属云端多画布项目失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    const raw = (await res.json()) as Record<string, unknown>;
+    return parseCloudGameDetail(raw);
+  }
+
+  /** 在指定云端 Game 下追加一个空白画布（POST /api/games/:gameId/canvases） */
+  async createCloudGameCanvas(gameId: string, title: string): Promise<CloudGameCanvasSummary> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const cleanTitle = title.trim().slice(0, 255) || "Canvas";
+    const res = await fetch(`${baseUrl}${MEOWA_V2_ENDPOINTS.gameCanvases(gameId)}`, {
+      method: "POST",
+      headers: this.#requireAuthHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ title: cleanTitle }),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `云端新建画布失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    const raw = (await res.json()) as Record<string, unknown>;
+    const id = String(raw.id ?? "").trim();
+    if (!id) throw new Error("云端 POST /api/games/{id}/canvases 未返回有效画布 ID");
+    return {
+      id,
+      title: typeof raw.title === "string" ? raw.title : cleanTitle,
+      lastModified: Number(raw.lastModified ?? Date.now()) || Date.now(),
+    };
+  }
+
+  /** 重命名指定云端画布标签（PATCH /api/games/:gameId/canvases/:canvasId） */
+  async renameCloudGameCanvas(
+    gameId: string,
+    canvasId: string,
+    title: string,
+  ): Promise<CloudGameDetail> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const cleanTitle = title.trim().slice(0, 255) || "Canvas";
+    const res = await fetch(`${baseUrl}${MEOWA_V2_ENDPOINTS.gameCanvas(gameId, canvasId)}`, {
+      method: "PATCH",
+      headers: this.#requireAuthHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ title: cleanTitle }),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `云端重命名画布失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    return parseCloudGameDetail((await res.json()) as Record<string, unknown>);
+  }
+
+  /** 同步多画布标签页排序至云端（PUT /api/games/:gameId/canvases/order） */
+  async reorderCloudGameCanvases(
+    gameId: string,
+    canvasIds: readonly string[],
+  ): Promise<CloudGameDetail> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const res = await fetch(`${baseUrl}${MEOWA_V2_ENDPOINTS.gameCanvasOrder(gameId)}`, {
+      method: "PUT",
+      headers: this.#requireAuthHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({ canvasIds: [...canvasIds] }),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `同步画布标签排序失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    return parseCloudGameDetail((await res.json()) as Record<string, unknown>);
+  }
+
+  /** 删除云端多画布中的单个画布（emptyOnly=true 走 V2 空画布安全删，否则走 Web 强删需 projects:delete） */
+  async deleteCloudGameCanvas(
+    gameId: string,
+    canvasId: string,
+    options?: { readonly emptyOnly?: boolean },
+  ): Promise<{ readonly ok: boolean }> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const endpoint =
+      options?.emptyOnly !== false
+        ? MEOWA_V2_ENDPOINTS.v2GameCanvas(gameId, canvasId)
+        : MEOWA_V2_ENDPOINTS.gameCanvas(gameId, canvasId);
+    const res = await fetch(`${baseUrl}${endpoint}`, {
+      method: "DELETE",
+      headers: this.#requireAuthHeaders(),
+    });
+    if (res.status === 404) return { ok: true };
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `删除云端画布失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    return { ok: true };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 画布小美 Agent（asset_creator）云端会话与增量事件接口
+  // ---------------------------------------------------------------------------
+
+  /** 向画布上的小美 Agent 线程提交消息或选择题回复（POST /api/projects/:id/threads/:tid/agent/messages） */
+  async sendCloudAgentMessage(
+    cloudProjectId: string,
+    threadId: string,
+    payload: Record<string, unknown>,
+  ): Promise<{
+    readonly acceptedMessageId: string;
+    readonly job: Record<string, unknown>;
+  }> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const res = await fetch(
+      `${baseUrl}${MEOWA_V2_ENDPOINTS.projectThreadAgentMessages(cloudProjectId, threadId)}`,
+      {
+        method: "POST",
+        headers: this.#requireAuthHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify(payload),
+      },
+    );
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `发送小美 Agent 消息失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    const raw = (await res.json()) as {
+      acceptedMessageId?: string;
+      job?: Record<string, unknown>;
+    };
+    return {
+      acceptedMessageId: String(raw.acceptedMessageId ?? ""),
+      job: raw.job && typeof raw.job === "object" ? raw.job : {},
+    };
+  }
+
+  /** 增量拉取画布小美 Agent 的运行事件（GET /api/projects/:id/threads/:tid/agent/events） */
+  async getCloudAgentEvents(
+    cloudProjectId: string,
+    threadId: string,
+    options?: {
+      readonly jobId?: string;
+      readonly afterSeq?: number;
+      readonly limit?: number;
+    },
+  ): Promise<{
+    readonly job: Record<string, unknown> | null;
+    readonly events: readonly Record<string, unknown>[];
+    readonly nextAfterSeq: number;
+  }> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const qs = new URLSearchParams({
+      after_seq: String(Math.max(0, Math.floor(options?.afterSeq ?? 0))),
+      limit: String(Math.max(1, Math.min(500, Math.floor(options?.limit ?? 200)))),
+    });
+    if (options?.jobId) qs.set("jobId", options.jobId);
+    const res = await fetch(
+      `${baseUrl}${MEOWA_V2_ENDPOINTS.projectThreadAgentEvents(cloudProjectId, threadId)}?${qs.toString()}`,
+      {
+        method: "GET",
+        headers: this.#requireAuthHeaders(),
+      },
+    );
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `拉取小美 Agent 事件失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    const raw = (await res.json()) as {
+      job?: Record<string, unknown> | null;
+      events?: unknown[];
+      nextAfterSeq?: number | null;
+    };
+    return {
+      job: raw.job && typeof raw.job === "object" ? raw.job : null,
+      events: (Array.isArray(raw.events) ? raw.events : []).filter(
+        (e): e is Record<string, unknown> => Boolean(e && typeof e === "object"),
+      ),
+      nextAfterSeq:
+        typeof raw.nextAfterSeq === "number" && Number.isFinite(raw.nextAfterSeq)
+          ? raw.nextAfterSeq
+          : Math.max(0, Math.floor(options?.afterSeq ?? 0)),
+    };
+  }
+
+  /** 取消当前运行中的画布小美 Agent 任务（POST /api/projects/:id/threads/:tid/agent/cancel） */
+  async cancelCloudAgentRun(
+    cloudProjectId: string,
+    threadId: string,
+    jobId?: string,
+  ): Promise<{ readonly ok: boolean; readonly job: Record<string, unknown> | null }> {
+    const baseUrl = this.auth.getCloudBaseUrl();
+    const res = await fetch(
+      `${baseUrl}${MEOWA_V2_ENDPOINTS.projectThreadAgentCancel(cloudProjectId, threadId)}`,
+      {
+        method: "POST",
+        headers: this.#requireAuthHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ jobId: jobId ?? null }),
+      },
+    );
+    if (res.status === 404) return { ok: true, job: null };
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new CloudHttpError(
+        res.status,
+        `取消小美 Agent 任务失败 (${res.status}): ${extractCloudErrorMessage(detail)}`,
+        extractCloudErrorCode(detail),
+      );
+    }
+    const raw = (await res.json()) as { ok?: boolean; job?: Record<string, unknown> | null };
+    return {
+      ok: raw.ok !== false,
+      job: raw.job && typeof raw.job === "object" ? raw.job : null,
+    };
+  }
+}
+
+/** 将服务端返回的 GameDetail 载荷归一化为强类型 CloudGameDetail */
+function parseCloudGameDetail(raw: Record<string, unknown>): CloudGameDetail {
+  const rawRole = String(raw.accessRole ?? raw.access_role ?? "owner");
+  const accessRole: CloudGameDetail["accessRole"] =
+    rawRole === "editor" || rawRole === "viewer" || rawRole === "developer" ? rawRole : "owner";
+  const rawTitleSrc = String(raw.projectTitleSource ?? raw.project_title_source ?? "manual");
+  const projectTitleSource: NonNullable<CloudGameDetail["projectTitleSource"]> =
+    rawTitleSrc === "default" || rawTitleSrc === "ai" ? rawTitleSrc : "manual";
+  const rawCanvases = Array.isArray(raw.canvases) ? raw.canvases : [];
+  const canvases: CloudGameCanvasSummary[] = rawCanvases
+    .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+    .map((c) => ({
+      id: String(c.id ?? "").trim(),
+      title: typeof c.title === "string" ? c.title : null,
+      lastModified: Number(c.lastModified ?? c.last_modified ?? Date.now()) || Date.now(),
+    }))
+    .filter((c) => c.id.length > 0);
+  return {
+    id: String(raw.id ?? "").trim(),
+    title: String(raw.title ?? ""),
+    projectTitleSource,
+    accessRole,
+    readOnly: Boolean(raw.readOnly ?? raw.read_only),
+    canvases,
+  };
 }

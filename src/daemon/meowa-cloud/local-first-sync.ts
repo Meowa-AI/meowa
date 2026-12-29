@@ -580,8 +580,21 @@ export class LocalFirstCloudSyncEngine {
       }
 
       const cachedBoard = this.#cachedBoards.get(id);
+      const rawGameId =
+        typeof item.gameId === "string" && item.gameId.trim() ? item.gameId.trim() : null;
+      const rawCanvasTitle =
+        typeof item.canvasTitle === "string" && item.canvasTitle.trim()
+          ? item.canvasTitle.trim()
+          : null;
+      const rawCanvasSortOrder =
+        typeof item.canvasSortOrder === "number" && Number.isFinite(item.canvasSortOrder)
+          ? Math.max(0, Math.floor(item.canvasSortOrder))
+          : 0;
       next.push({
         id,
+        gameId: rawGameId,
+        canvasTitle: rawCanvasTitle,
+        canvasSortOrder: rawCanvasSortOrder,
         title,
         canvasRevision,
         lastModified,
@@ -774,12 +787,201 @@ export class LocalFirstCloudSyncEngine {
       ...snap.board,
       id: "main",
       title: snap.title,
+      sortOrder: 0,
       cloudProjectId,
       cloudRevision: snap.cloudRevision,
       cloudSyncState: "synced",
     };
-    const savedBoard = await this.opts.writeLocalBoardDirect(project, mainBoard);
+    let savedBoard = await this.opts.writeLocalBoardDirect(project, mainBoard);
+    // 自动拉取同一云端 Game 下的全部兄弟画布标签（若远端支持 /api/games/by-canvas），开箱即呈现完整多画布标签页
+    const syncedGame = await this.syncGameCanvasesForProject(project).catch(() => null);
+    if (syncedGame) {
+      const updatedMain = syncedGame.boards.find((b) => b.id === "main");
+      if (updatedMain) savedBoard = updatedMain;
+      project = syncedGame.project;
+    }
     return { project, board: savedBoard };
+  }
+
+  /**
+   * 解析并缓存本地项目所属的云端 Game ID（调用 GET /api/games/by-canvas/:mainCloudProjectId 并回填 cloudBinding.cloudGameId）。
+   */
+  async ensureProjectCloudGameId(project: ProjectState): Promise<{
+    readonly project: ProjectState;
+    readonly gameId: string;
+    readonly readOnly: boolean;
+  } | null> {
+    const latest = this.opts.projects.get(project.id) ?? project;
+    const mainCloudId = resolveProjectCloudId(latest);
+    if (!mainCloudId || !this.opts.auth.getAccessToken()) return null;
+    try {
+      const detail = await this.opts.cloudClient.getCloudGameByCanvas(mainCloudId);
+      if (!detail.id) return null;
+      let nextProject = latest;
+      if (latest.cloudBinding && latest.cloudBinding.cloudGameId !== detail.id) {
+        nextProject = await this.opts.projects.updateProject(latest.id, {
+          cloudBinding: { ...latest.cloudBinding, cloudGameId: detail.id },
+          silentTimestamp: true,
+        });
+      }
+      return { project: nextProject, gameId: detail.id, readOnly: detail.readOnly };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 同步同一云端 Game 下的全部多画布标签页到本地 .meowa/canvas/boards/*.json：
+   * - main 保留映射主画布，兄弟画布以 `canvas_<shortId>` 落盘并绑定独立 `cloudProjectId` 与 `cloudGameId`；
+   * - 按云端 `canvases` 顺序写入 `sortOrder`，实现网页版 ↔ 客户端多画布开箱一致。
+   */
+  async syncGameCanvasesForProject(project: ProjectState): Promise<{
+    readonly project: ProjectState;
+    readonly gameId: string;
+    readonly boards: readonly CanonicalCanvasBoard[];
+  } | null> {
+    const latest = this.opts.projects.get(project.id) ?? project;
+    const mainCloudId = resolveProjectCloudId(latest);
+    if (!mainCloudId || !this.opts.auth.getAccessToken()) return null;
+
+    const detail = await this.opts.cloudClient.getCloudGameByCanvas(mainCloudId);
+    if (!detail.id || detail.canvases.length === 0) return null;
+
+    let updatedProject = latest;
+    if (latest.cloudBinding && latest.cloudBinding.cloudGameId !== detail.id) {
+      updatedProject = await this.opts.projects.updateProject(latest.id, {
+        cloudBinding: { ...latest.cloudBinding, cloudGameId: detail.id },
+        silentTimestamp: true,
+      });
+    }
+
+    const syncedBoards: CanonicalCanvasBoard[] = [];
+    for (let idx = 0; idx < detail.canvases.length; idx += 1) {
+      const c = detail.canvases[idx]!;
+      const isMain = c.id === mainCloudId;
+      const slug = c.id.replace(/[^a-zA-Z0-9_-]/gu, "").slice(-20) || String(idx + 1);
+      const localBoardId = isMain ? "main" : `canvas_${slug}`;
+      const existingLocal = await this.opts
+        .readLocalBoard(updatedProject, localBoardId)
+        .catch(() => null);
+      const resolvedTitle = c.title?.trim() || (isMain ? detail.title || "画布 1" : `画布 ${idx + 1}`);
+
+      if (existingLocal && existingLocal.cloudProjectId === c.id) {
+        const patched: CanonicalCanvasBoard = {
+          ...existingLocal,
+          title: resolvedTitle,
+          cloudGameId: detail.id,
+          sortOrder: idx,
+        };
+        syncedBoards.push(await this.opts.writeLocalBoardDirect(updatedProject, patched));
+        continue;
+      }
+
+      const snap = await this.fetchOrLoadNormalizedCloudBoard(c.id, {
+        forceRemote: true,
+        boardIdOverride: localBoardId,
+        warmAllMedia: true,
+      });
+      const nextBoard: CanonicalCanvasBoard = {
+        ...snap.board,
+        id: localBoardId,
+        title: resolvedTitle,
+        cloudProjectId: c.id,
+        cloudGameId: detail.id,
+        sortOrder: idx,
+        cloudRevision: snap.cloudRevision,
+        cloudSyncState: "synced",
+      };
+      syncedBoards.push(await this.opts.writeLocalBoardDirect(updatedProject, nextBoard));
+    }
+
+    return { project: updatedProject, gameId: detail.id, boards: syncedBoards };
+  }
+
+  /** 为已绑定云端的工程在所属 Game 下新建一块云端画布，供 CanvasWorkspaceService.createBoard 调用 */
+  async createCloudCanvasForProject(
+    project: ProjectState,
+    title: string,
+  ): Promise<{ readonly cloudGameId: string; readonly cloudProjectId: string } | null> {
+    const resolved = await this.ensureProjectCloudGameId(project);
+    if (!resolved || resolved.readOnly) return null;
+    const created = await this.opts.cloudClient.createCloudGameCanvas(resolved.gameId, title);
+    const origin = this.opts.auth.getCloudBaseUrl();
+    const accountKey = this.opts.auth.getAccountIdentityKey();
+    if (accountKey) {
+      this.#confirmedRemoteAccess.set(`${origin}::${accountKey}::${created.id}`, {
+        accessRole: "owner",
+        readOnly: false,
+      });
+    }
+    return { cloudGameId: resolved.gameId, cloudProjectId: created.id };
+  }
+
+  /** 同步单个画布板的标题重命名到所属云端 Game */
+  async renameCloudCanvasForBoard(
+    project: ProjectState,
+    board: CanonicalCanvasBoard,
+    nextTitle: string,
+  ): Promise<void> {
+    const canvasId = board.cloudProjectId?.trim();
+    if (!canvasId || !this.opts.auth.getAccessToken()) return;
+    const gameId =
+      board.cloudGameId?.trim() ||
+      (await this.ensureProjectCloudGameId(project))?.gameId;
+    if (!gameId) return;
+    await this.opts.cloudClient.renameCloudGameCanvas(gameId, canvasId, nextTitle);
+  }
+
+  /** 同步已绑定云画布的标签页排序到 PUT /api/games/:gameId/canvases/order */
+  async reorderCloudCanvasesForProject(
+    project: ProjectState,
+    orderedBoards: readonly CanonicalCanvasBoard[],
+  ): Promise<void> {
+    const resolved = await this.ensureProjectCloudGameId(project);
+    if (!resolved || resolved.readOnly) return;
+    const detail = await this.opts.cloudClient.getCloudGameByCanvas(
+      resolveProjectCloudId(resolved.project) ?? "",
+    );
+    const remoteSet = new Set(detail.canvases.map((c) => c.id));
+    const orderedRemoteIds: string[] = [];
+    for (const b of orderedBoards) {
+      if (b.cloudProjectId && remoteSet.has(b.cloudProjectId) && !orderedRemoteIds.includes(b.cloudProjectId)) {
+        orderedRemoteIds.push(b.cloudProjectId);
+      }
+    }
+    for (const c of detail.canvases) {
+      if (!orderedRemoteIds.includes(c.id)) orderedRemoteIds.push(c.id);
+    }
+    if (orderedRemoteIds.length === detail.canvases.length && orderedRemoteIds.length > 1) {
+      await this.opts.cloudClient.reorderCloudGameCanvases(resolved.gameId, orderedRemoteIds);
+    }
+  }
+
+  /** 删除云端多画布中的单个画布（优先走 V2 空画布安全删，若非空且持 projects:delete 权限则走全量删除） */
+  async deleteCloudCanvasForBoard(
+    project: ProjectState,
+    board: CanonicalCanvasBoard,
+  ): Promise<void> {
+    const canvasId = board.cloudProjectId?.trim();
+    const gameId =
+      board.cloudGameId?.trim() ||
+      (await this.ensureProjectCloudGameId(project))?.gameId;
+    if (!canvasId || !gameId || !this.opts.auth.getAccessToken()) return;
+    try {
+      await this.opts.cloudClient.deleteCloudGameCanvas(gameId, canvasId, { emptyOnly: true });
+    } catch (err) {
+      if (
+        err instanceof CloudHttpError &&
+        err.status === 409 &&
+        err.errorCode === "canvas_not_empty" &&
+        this.opts.auth.hasScope("projects:delete")
+      ) {
+        await this.opts.cloudClient.deleteCloudGameCanvas(gameId, canvasId, { emptyOnly: false });
+      } else {
+        throw err;
+      }
+    }
+    await this.purgeDeletedCloudProjectCache(canvasId);
   }
 
   /**
@@ -870,8 +1072,9 @@ export class LocalFirstCloudSyncEngine {
   }
 
   /**
-   * 校验当前项目与画布是否允许执行云端写同步（五重硬门禁）：
-   * 1. 仅允许 `boardId === "main"` 主画布（子画布 0 云端写请求）；
+   * 校验当前项目与画布是否允许执行云端写同步（五重硬门禁，支持 Game 1:N 独立多画布）：
+   * 1. 允许 `boardId === "main"` 主画布，以及持有独立 `cloudGameId + cloudProjectId (!== mainCloudId)` 的多画布子板；
+   *    未纳入云端 Game 的本地草稿子画布始终 0 云端写请求；
    * 2. 登录有效且 `cloudBinding.syncState === "active"`；
    * 3. 当前 `(cloudOrigin, accountId)` 与绑定记录一致（切号/切站时静默暂停，绝不触发 404 误判）；
    * 4. 若当前会话已确认 `readOnly === true`，立即拦截，0 云端写请求。
@@ -879,6 +1082,7 @@ export class LocalFirstCloudSyncEngine {
   #canProjectWriteToCloud(
     latestProject: ProjectState | undefined,
     boardId: string,
+    board?: CanonicalCanvasBoard,
   ):
     | { readonly allowed: true; readonly cloudProjectId: string }
     | {
@@ -886,37 +1090,46 @@ export class LocalFirstCloudSyncEngine {
         readonly reason: "not-main-board" | "unauthenticated" | "not-bound" | "paused" | "account-mismatch" | "read-only";
         readonly cloudProjectId?: string;
       } {
-    if (boardId !== "main") {
-      return { allowed: false, reason: "not-main-board" };
-    }
     if (!latestProject) {
       return { allowed: false, reason: "not-bound" };
     }
     if (!this.opts.auth.getAccessToken()) {
       return { allowed: false, reason: "unauthenticated" };
     }
-    const cloudProjectId = resolveProjectCloudId(latestProject);
-    if (!cloudProjectId) {
+    const mainCloudProjectId = resolveProjectCloudId(latestProject);
+    let targetCloudProjectId: string | undefined;
+    if (boardId === "main") {
+      targetCloudProjectId = mainCloudProjectId;
+    } else if (
+      board?.cloudGameId &&
+      board?.cloudProjectId &&
+      board.cloudProjectId !== mainCloudProjectId
+    ) {
+      targetCloudProjectId = board.cloudProjectId;
+    } else {
+      return { allowed: false, reason: "not-main-board" };
+    }
+    if (!targetCloudProjectId) {
       return { allowed: false, reason: "not-bound" };
     }
     const binding = latestProject.cloudBinding;
     if (binding) {
       if (binding.syncState !== "active") {
-        return { allowed: false, reason: "paused", cloudProjectId };
+        return { allowed: false, reason: "paused", cloudProjectId: targetCloudProjectId };
       }
       const currentOrigin = this.opts.auth.getCloudBaseUrl().replace(/\/+$/u, "");
       if (binding.cloudOrigin.replace(/\/+$/u, "") !== currentOrigin) {
-        return { allowed: false, reason: "account-mismatch", cloudProjectId };
+        return { allowed: false, reason: "account-mismatch", cloudProjectId: targetCloudProjectId };
       }
       if (!this.opts.auth.matchesAccountIdentity(binding.accountId)) {
-        return { allowed: false, reason: "account-mismatch", cloudProjectId };
+        return { allowed: false, reason: "account-mismatch", cloudProjectId: targetCloudProjectId };
       }
     }
-    const confirmed = this.getConfirmedRemoteAccess(cloudProjectId);
+    const confirmed = this.getConfirmedRemoteAccess(targetCloudProjectId);
     if (confirmed?.readOnly) {
-      return { allowed: false, reason: "read-only", cloudProjectId };
+      return { allowed: false, reason: "read-only", cloudProjectId: targetCloudProjectId };
     }
-    return { allowed: true, cloudProjectId };
+    return { allowed: true, cloudProjectId: targetCloudProjectId };
   }
 
   /**
@@ -924,21 +1137,6 @@ export class LocalFirstCloudSyncEngine {
    */
   scheduleWriteBehindBoardSync(project: ProjectState, boardId: string): void {
     const latest = this.opts.projects.get(project.id) ?? project;
-    const gate = this.#canProjectWriteToCloud(latest, boardId);
-    if (!gate.allowed) {
-      if (gate.reason === "read-only" && gate.cloudProjectId) {
-        this.opts.events.publish({
-          type: "cloud.sync.updated",
-          cloudProjectId: gate.cloudProjectId,
-          localProjectId: latest.id,
-          boardId,
-          state: "read-only",
-          pendingUploads: 0,
-          timestamp: Date.now(),
-        });
-      }
-      return;
-    }
     const expectedGen = this.getSyncGeneration(latest.id);
     const key = `${latest.id}::${boardId}`;
     const prev = this.#writeBehindTimers.get(key);
@@ -956,7 +1154,7 @@ export class LocalFirstCloudSyncEngine {
   }
 
   /**
-   * 立即执行一次本地 main 主画布 -> 网页版云端同步：
+   * 立即执行一次本地画布 -> 网页版云端同步（支持 main 主画布及绑定了独立云 ID 的 Game 多画布子板）：
    * 0. 执行五重门禁复核，并在首次写入前确保已向服务端确认 `!readOnly`（遇同账号 404 自动转为 `unavailable`，绝不复活新建）；
    * 1. 找出带 `localCasSha256` 的新本地资产，先调 `POST /api/project-assets/check-sha256` 批量秒传去重（0 字节绑定）；
    * 2. 对未命中的新资产从本地 CAS 上传换取 `asset_id`；
@@ -967,9 +1165,6 @@ export class LocalFirstCloudSyncEngine {
     project: ProjectState,
     boardId: string,
   ): Promise<CanonicalCanvasBoard> {
-    if (boardId !== "main") {
-      return this.opts.readLocalBoard(project, boardId);
-    }
     const runKey = `${project.id}::${boardId}`;
     const active = this.#activeSyncRuns.get(runKey);
     if (active) return active;
@@ -978,7 +1173,7 @@ export class LocalFirstCloudSyncEngine {
     const run = (async (): Promise<CanonicalCanvasBoard> => {
       const latestProject = this.opts.projects.get(project.id) ?? project;
       let board = await this.opts.readLocalBoard(latestProject, boardId);
-      const gate = this.#canProjectWriteToCloud(latestProject, boardId);
+      const gate = this.#canProjectWriteToCloud(latestProject, boardId, board);
       if (!gate.allowed) {
         if (gate.reason === "read-only" && gate.cloudProjectId) {
           this.opts.events.publish({
@@ -1485,9 +1680,12 @@ export class LocalFirstCloudSyncEngine {
     boardId: string,
   ): Promise<CanonicalCanvasBoard> {
     const localBoard = await this.opts.readLocalBoard(project, boardId);
-    const cloudProjectId = localBoard.cloudProjectId ?? project.boundCloudProjectId;
+    const cloudProjectId =
+      boardId === "main"
+        ? (localBoard.cloudProjectId ?? resolveProjectCloudId(project))
+        : localBoard.cloudProjectId;
     if (!cloudProjectId) {
-      throw new Error("当前画布尚未关联网页版云端项目");
+      throw new Error("当前画布尚未关联网页版云端画布");
     }
     const remoteSnap = await this.fetchOrLoadNormalizedCloudBoard(cloudProjectId, {
       forceRemote: true,
@@ -1504,6 +1702,8 @@ export class LocalFirstCloudSyncEngine {
     const merged: CanonicalCanvasBoard = {
       ...remoteSnap.board,
       id: boardId,
+      ...(localBoard.cloudGameId ? { cloudGameId: localBoard.cloudGameId } : {}),
+      ...(localBoard.sortOrder !== undefined ? { sortOrder: localBoard.sortOrder } : {}),
       cloudProjectId,
       cloudRevision: remoteSnap.cloudRevision,
       cloudSyncState: "synced",

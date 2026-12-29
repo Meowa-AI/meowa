@@ -200,6 +200,39 @@ export class AssetMaterializer {
   }
 
   /**
+   * 直接将内存字节（如本地 CAS 或云画布已缓存图片）幂等上传为云端 V2 输入资产（pfile_*），
+   * 按 `(cloudOrigin, accountId, cloudProjectId, sha256)` 隔离缓存，支撑画布节点一键引用到 V2 改图/去背/多视图。
+   */
+  async ensureCloudInputAssetFromBytes(params: {
+    readonly bytes: Buffer;
+    readonly filename: string;
+    readonly mimeType: string;
+    readonly cloudProjectId?: string;
+    readonly forceReupload?: boolean;
+  }): Promise<{ readonly assetId: string; readonly sha256: string; readonly mimeType: string }> {
+    const sha256 = computeSha256Hex(params.bytes);
+    const accountKey = this.auth.getAccountIdentityKey() ?? "anon";
+    const projScope = params.cloudProjectId?.trim() || "null";
+    const cacheKey = `${this.auth.getCloudBaseUrl()}::${accountKey}::${projScope}::${sha256}`;
+    if (!params.forceReupload) {
+      const cached = this.#uploads[cacheKey];
+      if (cached) {
+        return { assetId: cached, sha256, mimeType: params.mimeType };
+      }
+    }
+    const uploaded = await this.client.uploadInputAsset({
+      bytes: params.bytes,
+      filename: params.filename,
+      mimeType: params.mimeType,
+      sha256,
+      ...(params.cloudProjectId ? { projectId: params.cloudProjectId } : {}),
+    });
+    this.#uploads[cacheKey] = uploaded.assetId;
+    await this.#persistUploadCache();
+    return { assetId: uploaded.assetId, sha256, mimeType: params.mimeType };
+  }
+
+  /**
    * 端到端提交 V2 异步资产工序、持久化任务状态、长轮询完成并将最终产物投影安全写入工程目录
    */
   async runAndMaterializeV2Workflow(params: {
@@ -222,12 +255,29 @@ export class AssetMaterializer {
       if (
         params.workflow === "pixelate" ||
         params.workflow === "remove-background" ||
-        params.workflow === "spine-reskin"
+        params.workflow === "spine-reskin" ||
+        params.workflow === "image-edit" ||
+        params.workflow === "image-layer-split" ||
+        params.workflow === "character-multi-view" ||
+        params.workflow === "normal-map" ||
+        params.workflow === "seamless-loop" ||
+        params.workflow === "image-expand" ||
+        params.workflow === "animate-v1"
       ) {
         mergedPayload.source_asset_id = assetId;
       } else if (
         params.workflow === "image-generate" ||
+        params.workflow === "pixel-template" ||
+        params.workflow === "pixel-general" ||
+        params.workflow === "pixel-asset-pack" ||
         params.workflow === "pixel-exact-generate" ||
+        params.workflow === "hd-template" ||
+        params.workflow === "asset-clone" ||
+        params.workflow === "ui-generate" ||
+        params.workflow === "map-tileset" ||
+        params.workflow === "map-texture" ||
+        params.workflow === "map-isometric" ||
+        params.workflow === "map-hd-isometric" ||
         params.workflow === "spine-template" ||
         params.workflow === "music-generate"
       ) {

@@ -36,6 +36,128 @@ export function registerCanvasRoutes(
     },
   );
 
+  // 单项目多画布：新建画布（若工程已绑定云端 Game，自动在云端追加独立画布并建立双向映射）
+  app.post<{
+    Params: { projectId: string };
+    Body?: { title?: string; syncCloud?: boolean };
+  }>("/projects/:projectId/canvas/boards", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      const board = await canvasService.createBoard(project, request.body);
+      return { board };
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // 单项目多画布：重命名画布（自动同步云端 PATCH /api/games/:gameId/canvases/:canvasId）
+  app.patch<{
+    Params: { projectId: string; boardId: string };
+    Body: { title: string };
+  }>("/projects/:projectId/canvas/boards/:boardId", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      const board = await canvasService.renameBoard(
+        project,
+        request.params.boardId,
+        request.body?.title ?? "",
+      );
+      return { board };
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // 单项目多画布：持久化画布标签排序并同步云端 PUT /api/games/:gameId/canvases/order
+  app.put<{
+    Params: { projectId: string };
+    Body: { boardIds: readonly string[] };
+  }>("/projects/:projectId/canvas/boards-order", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      const boards = await canvasService.reorderBoards(project, request.body?.boardIds ?? []);
+      return { boards };
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // 单项目多画布：删除额外画布板（至少保留一块画布，云端画布同步删除）
+  app.delete<{ Params: { projectId: string; boardId: string } }>(
+    "/projects/:projectId/canvas/boards/:boardId",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      try {
+        return await canvasService.deleteBoard(project, request.params.boardId);
+      } catch (err) {
+        return reply
+          .code(409)
+          .send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  // 从云端 Game 一次性同步拉取该项目的全部多画布标签页
+  app.post<{ Params: { projectId: string } }>(
+    "/projects/:projectId/canvas/sync-game-canvases",
+    async (request, reply) => {
+      const project = projects.get(request.params.projectId);
+      if (!project) return reply.code(404).send({ error: "Project not found" });
+      if (!localFirstSync) return reply.code(503).send({ error: "Local-First sync engine not active" });
+      try {
+        const res = await localFirstSync.syncGameCanvasesForProject(project);
+        return {
+          gameId: res?.gameId ?? null,
+          project: res?.project ?? project,
+          boards: await canvasService.listOrInitBoards(res?.project ?? project),
+        };
+      } catch (err) {
+        return reply
+          .code(400)
+          .send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  );
+
+  // 网页版同款体验：拖拽或粘贴本地图片/音频直接落盘并放置到无限画布世界坐标
+  app.post<{
+    Params: { projectId: string; boardId: string };
+    Body: {
+      filename: string;
+      mimeType: string;
+      base64Data: string;
+      worldX: number;
+      worldY: number;
+      width?: number;
+      height?: number;
+      sampling?: "nearest" | "linear";
+    };
+  }>("/projects/:projectId/canvas/boards/:boardId/import-media", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      return await canvasService.importDroppedMediaToBoard({
+        project,
+        boardId: request.params.boardId,
+        ...request.body,
+      });
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.get<{ Params: { projectId: string; boardId: string } }>(
     "/projects/:projectId/canvas/boards/:boardId",
     async (request, reply) => {
@@ -173,6 +295,29 @@ export function registerCanvasRoutes(
       return loaded;
     },
   );
+
+  app.put<{
+    Params: { projectId: string; assetId: string };
+    Body: {
+      manifest: MeowaSplitSourceManifest;
+      companionFilesBase64?: Record<string, string>;
+    };
+  }>("/projects/:projectId/canvas/sources/:assetId", async (request, reply) => {
+    const project = projects.get(request.params.projectId);
+    if (!project) return reply.code(404).send({ error: "Project not found" });
+    try {
+      return await canvasService.saveSplitSource({
+        project,
+        assetId: request.params.assetId,
+        manifest: request.body.manifest,
+        companionFilesBase64: request.body.companionFilesBase64,
+      });
+    } catch (err) {
+      return reply
+        .code(400)
+        .send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
 
   app.post<{
     Params: { projectId: string; assetId: string };

@@ -5,6 +5,10 @@ import type {
   MeowaSplitSourceManifest,
   PixelArtCheckReport,
 } from "@meowa/godot-exporters";
+import type { CanvasCreationModeId, CanvasFeatureAction } from "./core/canvasFeatureCatalog.js";
+
+/** 从画布或图层面板拖拽图片到右侧创作面板输入框时的自定义 DataTransfer MIME 类型 */
+export const DRAG_CANVAS_IMAGE_MIME = "application/x-meowa-canvas-image";
 
 export const WEB_CANONICAL_NODE_TYPES = [
   "image",
@@ -159,6 +163,8 @@ export interface CanonicalCanvasBoard {
   readonly title: string;
   readonly revision: number;
   readonly cloudProjectId?: string;
+  readonly cloudGameId?: string;
+  readonly sortOrder?: number;
   readonly cloudRevision?: number;
   readonly cloudSyncState?: "local-only" | "synced" | "dirty" | "syncing" | "conflict";
   readonly elements: readonly CanonicalCanvasElement[];
@@ -195,6 +201,17 @@ export interface CanvasRuntimeAdapter {
     readonly manifest: MeowaSplitSourceManifest;
     readonly companionFilesBase64: Record<string, string>;
   } | null>;
+  /** 仅保存分层源工程（.meowa/sources/<assetId>/），不生成或修改 Godot 烘焙资源 */
+  saveSplitSource(params: {
+    readonly assetId: string;
+    readonly manifest: MeowaSplitSourceManifest;
+    readonly companionFilesBase64?: Readonly<Record<string, string>>;
+  }): Promise<{
+    readonly assetId: string;
+    readonly sourceDir: string;
+    readonly savedFiles: readonly string[];
+    readonly primaryCasSha256?: string;
+  }>;
   saveSplitSourceAndCompile(params: {
     readonly assetId: string;
     readonly manifest: MeowaSplitSourceManifest;
@@ -202,6 +219,7 @@ export interface CanvasRuntimeAdapter {
   }): Promise<{
     readonly assetId: string;
     readonly compiledFiles: readonly string[];
+    readonly primaryCasSha256?: string;
   }>;
   checkOrFixPixelArt(params: {
     readonly relativePath: string;
@@ -248,6 +266,52 @@ export interface CanvasRuntimeAdapter {
     readonly worldX: number;
     readonly worldY: number;
   }): void;
+  /** 拖拽或粘贴本地图片/音频到画布视口，落盘并直接创建节点 */
+  importDroppedMedia?(params: {
+    readonly boardId: string;
+    readonly filename: string;
+    readonly mimeType: string;
+    readonly base64Data: string;
+    readonly worldX: number;
+    readonly worldY: number;
+    readonly width?: number;
+    readonly height?: number;
+  }): Promise<{ readonly board: CanonicalCanvasBoard; readonly addedElement?: CanonicalCanvasElement }>;
+  /** 打开或切换画布内嵌「小美 Agent」侧边对话抽屉，并可选附带画布选中节点作为参考图 */
+  onOpenXiaomeiAgent?(params: {
+    readonly boardId: string;
+    readonly referenceElementIds?: readonly string[];
+    readonly toggleIfNoRefs?: boolean;
+  }): void;
+  /** 统一打开/切换右侧创作面板并路由到指定 V2 专业模式或小美模式（对齐 nano-banana-webapp） */
+  onLaunchCreationMode?(params: {
+    readonly boardId: string;
+    readonly mode: CanvasCreationModeId;
+    readonly workflow?: string;
+    readonly openSettings?: boolean;
+    readonly referenceElementIds?: readonly string[];
+    readonly prefillPrompt?: string;
+    readonly worldAnchor?: { readonly x: number; readonly y: number };
+  }): void;
+  /** 从 L0 空白画布启动台直接提交生成提示词 */
+  onSubmitLaunchpadPrompt?(params: {
+    readonly boardId: string;
+    readonly prompt: string;
+    readonly worldAnchor: { readonly x: number; readonly y: number };
+  }): void;
+  /** 从元素浮动工具条 / 左轨 / 右键菜单触发单图 AI 加工工具 */
+  onRunImageTool?(params: {
+    readonly boardId: string;
+    readonly tool: Extract<CanvasFeatureAction, { kind: "run-image-tool" }>["tool"];
+    readonly element: CanonicalCanvasElement;
+    readonly worldAnchor: { readonly x: number; readonly y: number };
+  }): void;
+  /** 通知宿主画布交互忙碌状态（拖拽/缩放期间暂缓远端重绘，对齐 useCanvasSync.isUserBusy） */
+  onInteractionBusyChange?(busy: boolean): void;
+  /** 小美 Agent 抽屉当前是否展开（用于高亮画布右上角小美按钮） */
+  readonly xiaomeiOpen?: boolean;
+  /** 小美 Agent 当前是否有在途生成任务（用于按钮脉动提示） */
+  readonly xiaomeiRunning?: boolean;
 }
 
 /** 画布与子工坊完整双语文案结构 */
@@ -260,7 +324,6 @@ export interface CanvasWorkbenchCopy {
   readonly addAudioBtn: string;
   readonly addUiBtn: string;
   readonly addMapBtn: string;
-  readonly addSceneBtn: string;
   readonly groupBtn: string;
   readonly deleteBtn: string;
   readonly mentionInChatBtn: string;
@@ -269,8 +332,7 @@ export interface CanvasWorkbenchCopy {
   readonly saveBtn: string;
   readonly savingBtn: string;
   readonly closeBtn: string;
-  readonly editBtn: string;
-  readonly jumpPreviewBtn: string;
+  readonly doubleClickToOpenHint: string;
   readonly culledStatsPrefix: string;
   readonly unsavedBadge: string;
   readonly syncedBadge: string;
@@ -290,6 +352,8 @@ export interface CanvasWorkbenchCopy {
   readonly uiModalTitle: string;
   readonly mapModalTitle: string;
   readonly compileGodotBtn: string;
+  readonly bakingGodotBtn: string;
+  readonly savedSourceNoticePrefix: string;
   readonly compiledNoticePrefix: string;
   readonly pixelCheckClean: string;
   readonly pixelCheckIssues: string;
@@ -321,6 +385,23 @@ export interface CanvasWorkbenchCopy {
   readonly savedToLibraryBtn: string;
   readonly dropLibraryHint: string;
   readonly cloudGenerateBtn: string;
+  readonly emptyCanvasTitle: string;
+  readonly quickCardGdd: string;
+  readonly quickCardTable: string;
+  readonly quickCardPixel: string;
+  readonly quickCardAi: string;
+  readonly quickCardAudio: string;
+  readonly xiaomeiBtn: string;
+  readonly xiaomeiSendRefBtn: string;
+  readonly quickCardXiaomei: string;
+  readonly quickCardUpload: string;
+  readonly toolSelectLabel: string;
+  readonly toolPanLabel: string;
+  readonly toolAddLabel: string;
+  readonly toolUploadLabel: string;
+  readonly duplicateBtn: string;
+  readonly openWorkshopBtn: string;
+  readonly dropFileHint: string;
 }
 
 export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
@@ -332,7 +413,6 @@ export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
   addAudioBtn: "+ 音效",
   addUiBtn: "+ UI 布局",
   addMapBtn: "+ 瓦片地图",
-  addSceneBtn: "+ 场景入口",
   groupBtn: "编组 (Ctrl+G)",
   deleteBtn: "删除选中",
   mentionInChatBtn: "@引用到对话",
@@ -341,8 +421,7 @@ export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
   saveBtn: "保存 (Ctrl+S)",
   savingBtn: "保存中...",
   closeBtn: "关闭",
-  editBtn: "打开工坊",
-  jumpPreviewBtn: "跳转预览",
+  doubleClickToOpenHint: "双击打开编辑",
   culledStatsPrefix: "视口渲染节点",
   unsavedBadge: "未保存草稿",
   syncedBadge: "已同步磁盘",
@@ -361,8 +440,10 @@ export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
   audioModalTitle: "8-bit 合成与游戏音效工坊",
   uiModalTitle: "游戏 UI 布局与 Godot Control 烘焙工坊",
   mapModalTitle: "Dual-Grid 双网格瓦片地图工坊",
-  compileGodotBtn: "保存源并烘焙 Godot 资源 (Ctrl+S)",
-  compiledNoticePrefix: "已原子烘焙：",
+  compileGodotBtn: "烘焙 Godot 资源",
+  bakingGodotBtn: "烘焙中...",
+  savedSourceNoticePrefix: "已保存源工程：",
+  compiledNoticePrefix: "已烘焙 Godot 资源：",
   pixelCheckClean: "像素网格质检通过",
   pixelCheckIssues: "发现半透明杂边或噪点",
   pixelAutoFixBtn: "FFT 自动吸附净边",
@@ -393,6 +474,23 @@ export const ZH_CN_CANVAS_COPY: CanvasWorkbenchCopy = {
   savedToLibraryBtn: "已入个人库",
   dropLibraryHint: "松开即可将素材复制到工程并放入画布",
   cloudGenerateBtn: "AI 云生图",
+  emptyCanvasTitle: "点击下方快速创建画布节点",
+  quickCardGdd: "新建策划案",
+  quickCardTable: "新建数值表",
+  quickCardPixel: "绘制像素精灵",
+  quickCardAi: "AI 云生图",
+  quickCardAudio: "生成 8-bit 音效",
+  xiaomeiBtn: "小美 Agent",
+  xiaomeiSendRefBtn: "发给小美",
+  quickCardXiaomei: "问小美生成",
+  quickCardUpload: "导入本地图片",
+  toolSelectLabel: "选择工具 (V)",
+  toolPanLabel: "抓手平移 (H / 空格)",
+  toolAddLabel: "新建画布节点",
+  toolUploadLabel: "导入本地图片/音频",
+  duplicateBtn: "复制 (Ctrl+D)",
+  openWorkshopBtn: "编辑",
+  dropFileHint: "松开即可将本地图片/音频直接放到画布",
 };
 
 export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
@@ -404,7 +502,6 @@ export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
   addAudioBtn: "+ 8-bit SFX",
   addUiBtn: "+ UI Layout",
   addMapBtn: "+ Tilemap",
-  addSceneBtn: "+ Scene Entry",
   groupBtn: "Group (Ctrl+G)",
   deleteBtn: "Delete",
   mentionInChatBtn: "@Mention in Chat",
@@ -413,8 +510,7 @@ export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
   saveBtn: "Save (Ctrl+S)",
   savingBtn: "Saving...",
   closeBtn: "Close",
-  editBtn: "Open Workshop",
-  jumpPreviewBtn: "Jump to Preview",
+  doubleClickToOpenHint: "Double-click to open",
   culledStatsPrefix: "Visible nodes",
   unsavedBadge: "Unsaved Draft",
   syncedBadge: "Synced to Disk",
@@ -433,8 +529,10 @@ export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
   audioModalTitle: "Retro 8-bit Synth & Game Audio Studio",
   uiModalTitle: "Game UI Layout & Godot Control Exporter",
   mapModalTitle: "Dual-Grid Autotile Map Workshop",
-  compileGodotBtn: "Save Source & Compile Godot Assets (Ctrl+S)",
-  compiledNoticePrefix: "Atomically compiled:",
+  compileGodotBtn: "Bake Godot Assets",
+  bakingGodotBtn: "Baking...",
+  savedSourceNoticePrefix: "Saved source:",
+  compiledNoticePrefix: "Baked Godot assets:",
   pixelCheckClean: "Pixel Grid Clean",
   pixelCheckIssues: "Stray alpha or palette noise detected",
   pixelAutoFixBtn: "Auto-Snap & Clean Grid",
@@ -465,4 +563,21 @@ export const EN_US_CANVAS_COPY: CanvasWorkbenchCopy = {
   savedToLibraryBtn: "Saved to Library",
   dropLibraryHint: "Drop to copy asset into project and place on canvas",
   cloudGenerateBtn: "AI Generate",
+  emptyCanvasTitle: "Create your first canvas node",
+  quickCardGdd: "Design Doc",
+  quickCardTable: "Balance Table",
+  quickCardPixel: "Pixel Sprite",
+  quickCardAi: "AI Generate",
+  quickCardAudio: "8-bit SFX",
+  xiaomeiBtn: "Xiaomei Agent",
+  xiaomeiSendRefBtn: "Ask Xiaomei",
+  quickCardXiaomei: "Ask Xiaomei",
+  quickCardUpload: "Import Image",
+  toolSelectLabel: "Select Tool (V)",
+  toolPanLabel: "Hand / Pan (H / Space)",
+  toolAddLabel: "Add Canvas Node",
+  toolUploadLabel: "Import Image / Audio",
+  duplicateBtn: "Duplicate (Ctrl+D)",
+  openWorkshopBtn: "Edit",
+  dropFileHint: "Drop local image or audio onto the canvas",
 };

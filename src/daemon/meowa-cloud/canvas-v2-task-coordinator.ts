@@ -52,9 +52,26 @@ const MIME_TO_EXT: Readonly<Record<string, string>> = {
 
 const WORKFLOW_DEFAULT_PROMPT_LABELS: Readonly<Record<MeowaV2WorkflowKind, string>> = {
   "image-generate": "Generate game art asset",
+  "pixel-template": "Generate pixel art from template",
+  "pixel-general": "Generate pixel art scene or sprite",
+  "pixel-asset-pack": "Generate pixel art asset pack",
   pixelate: "Convert image to crisp pixel art",
   "pixel-exact-generate": "Generate exact-size pixel sprite",
+  "hd-template": "Generate HD character or prop",
+  "image-edit": "Edit selected image",
+  "image-layer-split": "Split image into editable layers",
+  "character-multi-view": "Generate character multi-view turnaround",
+  "asset-clone": "Generate consistent style variant",
   "remove-background": "Remove background from sprite",
+  "normal-map": "Generate 2D normal map",
+  "seamless-loop": "Make seamless looping texture",
+  "ui-generate": "Generate game UI layout or assets",
+  "map-tileset": "Generate seamless terrain tileset",
+  "map-texture": "Generate seamless tileable texture",
+  "map-isometric": "Generate pixel isometric tiles",
+  "map-hd-isometric": "Generate HD isometric tiles",
+  "image-expand": "Expand canvas image seamlessly",
+  "animate-v1": "Generate sprite frame animation",
   "spine-template": "Generate 2D skeletal character",
   "spine-reskin": "Reskin 2D skeletal character",
   "sfx-generate": "Generate sound effect",
@@ -76,6 +93,8 @@ export interface RunCanvasV2WorkflowInput {
   readonly payload?: Record<string, unknown>;
   readonly promptText?: string;
   readonly localInputPath?: string;
+  /** 从当前画布拖拽或勾选的参考图片节点 ID（主图自动映射为 source_asset_id 或全部映射为 reference_asset_ids） */
+  readonly referenceElementIds?: readonly string[];
   readonly targetSubdir?: string;
   readonly baseFilename?: string;
   readonly worldX?: number;
@@ -395,6 +414,9 @@ export class CanvasV2TaskCoordinator {
         promptText: rawPrompt,
         payload: basePayload,
         ...(input.localInputPath ? { localInputPath: input.localInputPath } : {}),
+        ...(input.referenceElementIds && input.referenceElementIds.length > 0
+          ? { referenceElementIds: [...new Set(input.referenceElementIds)].slice(0, 8) }
+          : {}),
         targetElementId: `el_${operationId.slice(0, 20)}`,
         stage: "planned",
         createdAt: now,
@@ -413,10 +435,12 @@ export class CanvasV2TaskCoordinator {
     let op = initialOp;
 
     // ── 步骤 2：inputs_ready（按 (origin, accountId, cloudProjectId, sha256) 作用域准备输入资产） ──
-    let inputMimeType = "image/png";
+    const resolvedInputRefs: Array<{ readonly assetId: string; readonly mimeType: string }> = [];
     if (op.stage === "planned") {
       const nextPayload: Record<string, unknown> = { ...op.payload };
       let resolvedInputAssetId = op.inputAssetId;
+      const resolvedInputIds: string[] = [];
+
       if (op.localInputPath) {
         const uploaded = await this.opts.materializer.ensureCloudInputAssetId(
           project.workspacePath,
@@ -424,13 +448,32 @@ export class CanvasV2TaskCoordinator {
           { cloudProjectId: op.cloudProjectId },
         );
         resolvedInputAssetId = uploaded.assetId;
-        inputMimeType = uploaded.mimeType;
-        attachWorkflowInputAssetField(op.workflow, nextPayload, resolvedInputAssetId);
+        resolvedInputIds.push(uploaded.assetId);
+        resolvedInputRefs.push({ assetId: uploaded.assetId, mimeType: uploaded.mimeType });
+        attachWorkflowInputAssetField(op.workflow, nextPayload, uploaded.assetId);
       }
+
+      if (op.referenceElementIds && op.referenceElementIds.length > 0) {
+        const board = await this.opts.canvasService.getBoard(project, op.boardId);
+        const uploadedRefs = await this.#uploadCanvasElementInputs(
+          project,
+          board,
+          op.referenceElementIds,
+          op.cloudProjectId,
+        );
+        for (const ref of uploadedRefs) {
+          if (!resolvedInputAssetId) resolvedInputAssetId = ref.assetId;
+          resolvedInputIds.push(ref.assetId);
+          resolvedInputRefs.push({ assetId: ref.assetId, mimeType: ref.mimeType });
+          attachWorkflowInputAssetField(op.workflow, nextPayload, ref.assetId);
+        }
+      }
+
       op = await this.#saveOp({
         ...op,
         payload: nextPayload,
         ...(resolvedInputAssetId ? { inputAssetId: resolvedInputAssetId } : {}),
+        ...(resolvedInputIds.length > 0 ? { inputAssetIds: resolvedInputIds } : {}),
         stage: "inputs_ready",
         updatedAt: new Date().toISOString(),
       });
@@ -438,14 +481,19 @@ export class CanvasV2TaskCoordinator {
 
     // ── 步骤 3：message_posted（幂等写入纯净 role="user" 请求消息，严禁夹带本机路径） ──
     if (op.stage === "inputs_ready") {
+      const fallbackRefs =
+        resolvedInputRefs.length > 0
+          ? resolvedInputRefs
+          : (op.inputAssetIds ?? (op.inputAssetId ? [op.inputAssetId] : [])).map((assetId) => ({
+              assetId,
+              mimeType: "image/png",
+            }));
       const msg = await this.opts.cloudClient.postCloudUserRequestMessage({
         cloudProjectId: op.cloudProjectId,
         threadId: op.threadId,
         clientId: `desk-req:${op.operationId}`,
         promptText: op.promptText,
-        ...(op.inputAssetId
-          ? { inputAssetRefs: [{ assetId: op.inputAssetId, mimeType: inputMimeType }] }
-          : {}),
+        ...(fallbackRefs.length > 0 ? { inputAssetRefs: fallbackRefs } : {}),
       });
       op = await this.#saveOp({
         ...op,
@@ -548,7 +596,14 @@ export class CanvasV2TaskCoordinator {
       }
 
       const defaultPixel =
-        op.workflow === "pixelate" || op.workflow === "pixel-exact-generate";
+        op.workflow === "pixelate" ||
+        op.workflow === "pixel-exact-generate" ||
+        op.workflow === "pixel-template" ||
+        op.workflow === "pixel-general" ||
+        op.workflow === "pixel-asset-pack" ||
+        op.workflow === "map-tileset" ||
+        op.workflow === "map-texture" ||
+        op.workflow === "map-isometric";
       const mappedOutputs = finalView.outputs.map((out, idx) => ({
         outputKey: out.outputKey || `output:${String(idx)}`,
         mediaType: out.mediaType,
@@ -813,12 +868,27 @@ export class CanvasV2TaskCoordinator {
     operationId: string,
     input: RunCanvasV2WorkflowInput,
   ): Promise<RunCanvasV2WorkflowResult> {
+    const mergedPayload: Record<string, unknown> = { ...(input.payload ?? {}) };
+    if (input.referenceElementIds && input.referenceElementIds.length > 0) {
+      const existingBoard = await this.opts.canvasService.getBoard(project, boardId).catch(() => null);
+      if (existingBoard) {
+        const uploadedRefs = await this.#uploadCanvasElementInputs(
+          project,
+          existingBoard,
+          input.referenceElementIds,
+          undefined,
+        );
+        for (const ref of uploadedRefs) {
+          attachWorkflowInputAssetField(input.workflow, mergedPayload, ref.assetId);
+        }
+      }
+    }
     const files = await this.opts.materializer.runAndMaterializeV2Workflow({
       projectId: project.id,
       workspacePath: project.workspacePath,
       workflow: input.workflow,
       ...(input.localInputPath ? { localInputPath: input.localInputPath } : {}),
-      ...(input.payload ? { payload: input.payload } : {}),
+      payload: mergedPayload,
       ...(input.targetSubdir ? { targetSubdir: input.targetSubdir } : {}),
       ...(input.baseFilename ? { baseFilename: input.baseFilename } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
@@ -981,6 +1051,62 @@ export class CanvasV2TaskCoordinator {
     await rename(tmp, this.#storePath);
   }
 
+  /** 将画布选中的图片节点（优先本地 CAS、其次工作区文件、最后云媒体）安全上传为 V2 输入资产（pfile_*） */
+  async #uploadCanvasElementInputs(
+    project: ProjectState,
+    board: CanonicalCanvasBoard,
+    elementIds: readonly string[],
+    cloudProjectId?: string,
+  ): Promise<Array<{ readonly assetId: string; readonly mimeType: string }>> {
+    const out: Array<{ readonly assetId: string; readonly mimeType: string }> = [];
+    for (const elId of [...new Set(elementIds)].slice(0, 8)) {
+      const el = board.elements.find((e) => e.id === elId);
+      if (!el || el.type !== "image") continue;
+
+      let bytes: Buffer | null = null;
+      let mimeType = "image/png";
+      if (el.localCasSha256) {
+        const casMedia = await this.opts.localFirstSync
+          .readCasMedia(el.localCasSha256)
+          .catch(() => null);
+        if (casMedia) {
+          bytes = casMedia.bytes;
+          mimeType = casMedia.mimeType;
+        }
+      }
+      if (!bytes && el.workspaceBinding?.relativePath) {
+        const uploaded = await this.opts.materializer
+          .ensureCloudInputAssetId(project.workspacePath, el.workspaceBinding.relativePath, {
+            ...(cloudProjectId ? { cloudProjectId } : {}),
+          })
+          .catch(() => null);
+        if (uploaded) {
+          out.push({ assetId: uploaded.assetId, mimeType: uploaded.mimeType });
+          continue;
+        }
+      }
+      if (!bytes && (el.cloudMediaUrl || el.media.cloudAssetId)) {
+        const fetched = await this.opts.localFirstSync
+          .resolveOrFetchCloudMedia(el.cloudMediaUrl || el.media.cloudAssetId!)
+          .catch(() => null);
+        if (fetched) {
+          bytes = fetched.bytes;
+          mimeType = fetched.mimeType;
+        }
+      }
+      if (!bytes) continue;
+
+      const uploaded = await this.opts.materializer.ensureCloudInputAssetFromBytes({
+        bytes,
+        filename: `${el.id}.png`,
+        mimeType,
+        ...(cloudProjectId ? { cloudProjectId } : {}),
+      });
+      out.push({ assetId: uploaded.assetId, mimeType: uploaded.mimeType });
+    }
+    return out;
+  }
+
   async #withPlanningLock<T>(localProjectId: string, task: () => Promise<T>): Promise<T> {
     const prev = this.#planningLocks.get(localProjectId) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(task);
@@ -997,20 +1123,52 @@ function attachWorkflowInputAssetField(
   targetPayload: Record<string, unknown>,
   assetId: string,
 ): void {
-  if (
-    workflow === "pixelate" ||
-    workflow === "remove-background" ||
-    workflow === "spine-reskin"
-  ) {
-    targetPayload.source_asset_id = assetId;
+  const sourceFirstWorkflows = new Set<MeowaV2WorkflowKind>([
+    "pixelate",
+    "remove-background",
+    "spine-reskin",
+    "image-edit",
+    "image-layer-split",
+    "character-multi-view",
+    "normal-map",
+    "seamless-loop",
+    "image-expand",
+    "animate-v1",
+  ]);
+  if (sourceFirstWorkflows.has(workflow)) {
+    // image-edit 等支持首张做 source_asset_id、其余追加到 reference_asset_ids
+    if (!targetPayload.source_asset_id) {
+      targetPayload.source_asset_id = assetId;
+      return;
+    }
+    if (workflow === "image-edit") {
+      const refs = Array.isArray(targetPayload.reference_asset_ids)
+        ? (targetPayload.reference_asset_ids as unknown[]).filter(
+            (v): v is string => typeof v === "string" && v.trim().length > 0,
+          )
+        : [];
+      if (!refs.includes(assetId)) refs.push(assetId);
+      targetPayload.reference_asset_ids = refs;
+    }
     return;
   }
-  if (
-    workflow === "image-generate" ||
-    workflow === "pixel-exact-generate" ||
-    workflow === "spine-template" ||
-    workflow === "music-generate"
-  ) {
+  const refArrayWorkflows = new Set<MeowaV2WorkflowKind>([
+    "image-generate",
+    "pixel-template",
+    "pixel-general",
+    "pixel-asset-pack",
+    "pixel-exact-generate",
+    "hd-template",
+    "asset-clone",
+    "ui-generate",
+    "map-tileset",
+    "map-texture",
+    "map-isometric",
+    "map-hd-isometric",
+    "spine-template",
+    "music-generate",
+  ]);
+  if (refArrayWorkflows.has(workflow)) {
     const refs = Array.isArray(targetPayload.reference_asset_ids)
       ? (targetPayload.reference_asset_ids as unknown[]).filter(
           (v): v is string => typeof v === "string" && v.trim().length > 0,

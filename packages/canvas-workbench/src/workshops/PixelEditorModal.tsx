@@ -1,4 +1,4 @@
-// 像素精修与分层绘制工坊（支持多图层 RGBA 绘制、油漆桶、吸管、FFT 网格净边与分层无损 PNG + Godot 资源原子烘焙）
+// 像素精修与分层绘制工坊（支持多图层 RGBA 绘制、油漆桶、吸管、FFT 网格净边、独立分层源保存与按需 Godot 资源烘焙）
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Layers,
+  Package,
   PaintBucket,
   Pencil,
   Pipette,
@@ -30,7 +31,13 @@ export interface PixelEditorModalProps {
   readonly assetId: string;
   readonly initialWidth?: number;
   readonly initialHeight?: number;
-  readonly onCompiled: (compiledFiles: readonly string[], width: number, height: number) => void;
+  readonly onSaved?: (width: number, height: number, primaryCasSha256?: string) => void;
+  readonly onCompiled: (
+    compiledFiles: readonly string[],
+    width: number,
+    height: number,
+    primaryCasSha256?: string,
+  ) => void;
   readonly onClose: () => void;
 }
 
@@ -92,7 +99,7 @@ function createStarterKnightRgba(width: number, height: number): Uint8Array {
 }
 
 export function PixelEditorModal(props: PixelEditorModalProps): React.ReactElement {
-  const { assetId, initialWidth = 32, initialHeight = 32, onCompiled, onClose } = props;
+  const { assetId, initialWidth = 32, initialHeight = 32, onSaved, onCompiled, onClose } = props;
   const { adapter, copy } = useCanvasWorkbench();
   const draftId = useId();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -114,7 +121,8 @@ export function PixelEditorModal(props: PixelEditorModalProps): React.ReactEleme
   const [colorHex, setColorHex] = useState("#41a6f6");
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [compiledNotice, setCompiledNotice] = useState<string | null>(null);
+  const [baking, setBaking] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // 启动时尝试从 .meowa/sources/<assetId> 恢复分层无损 PNG 图层
@@ -281,62 +289,107 @@ export function PixelEditorModal(props: PixelEditorModalProps): React.ReactEleme
     setDirty(true);
   };
 
-  const handleSaveAndCompile = useCallback(async () => {
+  // 组装分层无损 PNG 源工程载荷，供「仅保存」与「烘焙 Godot 资源」复用
+  const buildSplitSourcePayload = useCallback(async () => {
+    const companionFilesBase64: Record<string, string> = {};
+    const splitEntries: SplitPixelLayerEntry[] = [];
+    for (let i = 0; i < layers.length; i += 1) {
+      const l = layers[i]!;
+      const pngFile = `frame0_layer${i}.png`;
+      const pngBytes = await encodeRgbaToPngBytes(l.rgba, width, height);
+      companionFilesBase64[pngFile] = encodeBase64Bytes(pngBytes);
+      splitEntries.push({
+        id: l.id,
+        name: l.name,
+        visible: l.visible,
+        opacity: l.opacity,
+        pngFile,
+      });
+    }
+    return {
+      assetId,
+      manifest: {
+        format: "pixel-forge-split" as const,
+        schemaVersion: 1 as const,
+        width,
+        height,
+        frames: [{ durationMs: 100, layers: splitEntries }],
+        godotOptions: {
+          sampling: "nearest" as const,
+          anchor: "center" as const,
+        },
+      },
+      companionFilesBase64,
+    };
+  }, [assetId, height, layers, width]);
+
+  // 仅保存源工程（.meowa/sources/<assetId>/）并刷新画布卡片预览，不触发 Godot 烘焙
+  const handleSave = useCallback(async () => {
+    if (saving || baking) return;
     setSaving(true);
     setErrorMsg(null);
-    setCompiledNotice(null);
+    setStatusNotice(null);
     try {
-      const companionFilesBase64: Record<string, string> = {};
-      const splitEntries: SplitPixelLayerEntry[] = [];
-      for (let i = 0; i < layers.length; i += 1) {
-        const l = layers[i]!;
-        const pngFile = `frame0_layer${i}.png`;
-        const pngBytes = await encodeRgbaToPngBytes(l.rgba, width, height);
-        companionFilesBase64[pngFile] = encodeBase64Bytes(pngBytes);
-        splitEntries.push({
-          id: l.id,
-          name: l.name,
-          visible: l.visible,
-          opacity: l.opacity,
-          pngFile,
-        });
-      }
-
-      const res = await adapter.saveSplitSourceAndCompile({
-        assetId,
-        manifest: {
-          format: "pixel-forge-split",
-          schemaVersion: 1,
-          width,
-          height,
-          frames: [{ durationMs: 100, layers: splitEntries }],
-          godotOptions: {
-            sampling: "nearest",
-            anchor: "center",
-          },
-        },
-        companionFilesBase64,
-      });
+      const payload = await buildSplitSourcePayload();
+      const res = await adapter.saveSplitSource(payload);
       setDirty(false);
-      setCompiledNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
-      onCompiled(res.compiledFiles, width, height);
+      setStatusNotice(`${copy.savedSourceNoticePrefix} ${res.sourceDir}`);
+      onSaved?.(width, height, res.primaryCasSha256);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
-  }, [adapter, assetId, copy.compiledNoticePrefix, height, layers, onCompiled, width]);
+  }, [
+    adapter,
+    baking,
+    buildSplitSourcePayload,
+    copy.savedSourceNoticePrefix,
+    height,
+    onSaved,
+    saving,
+    width,
+  ]);
 
+  // 将当前最新分层像素原子烘焙为 Godot 贴图与场景资源（assets/sprites/...）
+  const handleBakeGodot = useCallback(async () => {
+    if (saving || baking) return;
+    setBaking(true);
+    setErrorMsg(null);
+    setStatusNotice(null);
+    try {
+      const payload = await buildSplitSourcePayload();
+      const res = await adapter.saveSplitSourceAndCompile(payload);
+      setDirty(false);
+      setStatusNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
+      onCompiled(res.compiledFiles, width, height, res.primaryCasSha256);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBaking(false);
+    }
+  }, [
+    adapter,
+    baking,
+    buildSplitSourcePayload,
+    copy.compiledNoticePrefix,
+    height,
+    onCompiled,
+    saving,
+    width,
+  ]);
+
+  // Ctrl+S / Cmd+S 仅执行保存，不附带烘焙 Godot 资源
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void handleSaveAndCompile();
+        void handleSave();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSaveAndCompile]);
+  }, [handleSave]);
 
   return (
     <div
@@ -368,8 +421,8 @@ export function PixelEditorModal(props: PixelEditorModalProps): React.ReactEleme
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={saving}
-              onClick={() => void handleSaveAndCompile()}
+              disabled={saving || baking}
+              onClick={() => void handleSave()}
               className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{
                 backgroundColor: "var(--ui-accent)",
@@ -377,7 +430,21 @@ export function PixelEditorModal(props: PixelEditorModalProps): React.ReactEleme
               }}
             >
               <Save className="h-3.5 w-3.5" />
-              <span>{saving ? copy.savingBtn : copy.compileGodotBtn}</span>
+              <span>{saving ? copy.savingBtn : copy.saveBtn}</span>
+            </button>
+            <button
+              type="button"
+              disabled={saving || baking}
+              onClick={() => void handleBakeGodot()}
+              className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                borderColor: "var(--ui-border-strong)",
+                backgroundColor: "var(--ui-bg-elevated)",
+                color: "var(--ui-text-primary)",
+              }}
+            >
+              <Package className="h-3.5 w-3.5" />
+              <span>{baking ? copy.bakingGodotBtn : copy.compileGodotBtn}</span>
             </button>
             <button type="button" onClick={onClose} className="rounded p-1.5 hover:opacity-80">
               <X className="h-4 w-4" />
@@ -390,9 +457,9 @@ export function PixelEditorModal(props: PixelEditorModalProps): React.ReactEleme
             {errorMsg}
           </div>
         ) : null}
-        {compiledNotice ? (
+        {statusNotice ? (
           <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-success)" }}>
-            {compiledNotice}
+            {statusNotice}
           </div>
         ) : null}
 

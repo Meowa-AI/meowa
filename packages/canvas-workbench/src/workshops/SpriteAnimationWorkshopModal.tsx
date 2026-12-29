@@ -1,6 +1,6 @@
-// 精灵序列帧与技能特效动画工坊（多帧时间轴编辑、洋葱皮实时回放、一键烘焙 Godot SpriteFrames .tres + AnimatedSprite2D .tscn）
+// 精灵序列帧与技能特效动画工坊（多帧时间轴编辑、洋葱皮实时回放、独立源保存与按需烘焙 Godot SpriteFrames .tres + AnimatedSprite2D .tscn）
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import { Copy, Film, Pause, Play, Plus, Save, Trash2, X } from "lucide-react";
+import { Copy, Film, Package, Pause, Play, Plus, Save, Trash2, X } from "lucide-react";
 import {
   decodeBase64Bytes,
   decodePngBytesToRgba,
@@ -13,10 +13,12 @@ import { useCanvasWorkbench } from "../context/CanvasWorkbenchContext.js";
 
 export interface SpriteAnimationWorkshopModalProps {
   readonly assetId: string;
+  readonly onSaved?: (frameCount: number, fps: number, primaryCasSha256?: string) => void;
   readonly onCompiled: (
     compiledFiles: readonly string[],
     frameCount: number,
     fps: number,
+    primaryCasSha256?: string,
   ) => void;
   readonly onClose: () => void;
 }
@@ -54,7 +56,7 @@ function generateDefaultSlashFrames(size: number): AnimFrameData[] {
 export function SpriteAnimationWorkshopModal(
   props: SpriteAnimationWorkshopModalProps,
 ): React.ReactElement {
-  const { assetId, onCompiled, onClose } = props;
+  const { assetId, onSaved, onCompiled, onClose } = props;
   const { adapter, copy } = useCanvasWorkbench();
   const draftId = useId();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -70,7 +72,9 @@ export function SpriteAnimationWorkshopModal(
   const [playing, setPlaying] = useState(true);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [baking, setBaking] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -136,60 +140,119 @@ export function SpriteAnimationWorkshopModal(
     ctx.putImageData(new ImageData(new Uint8ClampedArray(current.rgba), size, size), 0, 0);
   }, [frames, selectedIndex, size]);
 
-  const handleSaveAndCompile = useCallback(async () => {
+  // 组装序列帧源工程载荷，供「仅保存」与「烘焙 Godot 资源」复用
+  const buildSplitSourcePayload = useCallback(async () => {
+    const companionFilesBase64: Record<string, string> = {};
+    const splitFrames: SplitPixelFrameEntry[] = [];
+    const frameDurationMs = Math.max(20, Math.round(1000 / fps));
+
+    for (let i = 0; i < frames.length; i += 1) {
+      const f = frames[i]!;
+      const pngFile = `frame${i}_layer0.png`;
+      const pngBytes = await encodeRgbaToPngBytes(f.rgba, size, size);
+      companionFilesBase64[pngFile] = encodeBase64Bytes(pngBytes);
+      splitFrames.push({
+        durationMs: frameDurationMs,
+        layers: [
+          {
+            id: "layer_0",
+            name: "Frame",
+            visible: true,
+            opacity: 1,
+            pngFile,
+          },
+        ],
+      });
+    }
+
+    return {
+      assetId,
+      manifest: {
+        format: "pixel-forge-split" as const,
+        schemaVersion: 1 as const,
+        width: size,
+        height: size,
+        frames: splitFrames,
+        godotOptions: {
+          animationName: "default",
+          timingMode: "uniform" as const,
+          fps,
+          loop,
+          autoplay: true,
+          anchor,
+          sampling: "nearest" as const,
+        },
+      },
+      companionFilesBase64,
+    };
+  }, [anchor, assetId, fps, frames, loop, size]);
+
+  // 仅保存序列帧源工程并刷新画布卡片预览，不烘焙 Godot 资源
+  const handleSave = useCallback(async () => {
+    if (saving || baking) return;
     setSaving(true);
     setNotice(null);
+    setErrorMsg(null);
     try {
-      const companionFilesBase64: Record<string, string> = {};
-      const splitFrames: SplitPixelFrameEntry[] = [];
-      const frameDurationMs = Math.max(20, Math.round(1000 / fps));
-
-      for (let i = 0; i < frames.length; i += 1) {
-        const f = frames[i]!;
-        const pngFile = `frame${i}_layer0.png`;
-        const pngBytes = await encodeRgbaToPngBytes(f.rgba, size, size);
-        companionFilesBase64[pngFile] = encodeBase64Bytes(pngBytes);
-        splitFrames.push({
-          durationMs: frameDurationMs,
-          layers: [
-            {
-              id: "layer_0",
-              name: "Frame",
-              visible: true,
-              opacity: 1,
-              pngFile,
-            },
-          ],
-        });
-      }
-
-      const res = await adapter.saveSplitSourceAndCompile({
-        assetId,
-        manifest: {
-          format: "pixel-forge-split",
-          schemaVersion: 1,
-          width: size,
-          height: size,
-          frames: splitFrames,
-          godotOptions: {
-            animationName: "default",
-            timingMode: "uniform",
-            fps,
-            loop,
-            autoplay: true,
-            anchor,
-            sampling: "nearest",
-          },
-        },
-        companionFilesBase64,
-      });
+      const payload = await buildSplitSourcePayload();
+      const res = await adapter.saveSplitSource(payload);
       setDirty(false);
-      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
-      onCompiled(res.compiledFiles, frames.length, fps);
+      setNotice(`${copy.savedSourceNoticePrefix} ${res.sourceDir}`);
+      onSaved?.(frames.length, fps, res.primaryCasSha256);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
-  }, [adapter, anchor, assetId, copy.compiledNoticePrefix, fps, frames, loop, onCompiled, size]);
+  }, [
+    adapter,
+    baking,
+    buildSplitSourcePayload,
+    copy.savedSourceNoticePrefix,
+    fps,
+    frames.length,
+    onSaved,
+    saving,
+  ]);
+
+  // 将当前序列帧原子烘焙为 Godot SpriteFrames / 精灵表资源
+  const handleBakeGodot = useCallback(async () => {
+    if (saving || baking) return;
+    setBaking(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const payload = await buildSplitSourcePayload();
+      const res = await adapter.saveSplitSourceAndCompile(payload);
+      setDirty(false);
+      setNotice(`${copy.compiledNoticePrefix} ${res.compiledFiles.join(", ")}`);
+      onCompiled(res.compiledFiles, frames.length, fps, res.primaryCasSha256);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBaking(false);
+    }
+  }, [
+    adapter,
+    baking,
+    buildSplitSourcePayload,
+    copy.compiledNoticePrefix,
+    fps,
+    frames.length,
+    onCompiled,
+    saving,
+  ]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void handleSave();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSave]);
 
   return (
     <div
@@ -221,16 +284,30 @@ export function SpriteAnimationWorkshopModal(
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={saving}
-              onClick={() => void handleSaveAndCompile()}
-              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium"
+              disabled={saving || baking}
+              onClick={() => void handleSave()}
+              className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-50"
               style={{
                 backgroundColor: "var(--ui-accent)",
                 color: "var(--ui-accent-fg)",
               }}
             >
               <Save className="h-3.5 w-3.5" />
-              <span>{saving ? copy.savingBtn : copy.compileGodotBtn}</span>
+              <span>{saving ? copy.savingBtn : copy.saveBtn}</span>
+            </button>
+            <button
+              type="button"
+              disabled={saving || baking}
+              onClick={() => void handleBakeGodot()}
+              className="inline-flex items-center gap-1.5 rounded border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+              style={{
+                borderColor: "var(--ui-border-strong)",
+                backgroundColor: "var(--ui-bg-elevated)",
+                color: "var(--ui-text-primary)",
+              }}
+            >
+              <Package className="h-3.5 w-3.5" />
+              <span>{baking ? copy.bakingGodotBtn : copy.compileGodotBtn}</span>
             </button>
             <button type="button" onClick={onClose} className="rounded p-1.5 hover:opacity-80">
               <X className="h-4 w-4" />
@@ -238,6 +315,11 @@ export function SpriteAnimationWorkshopModal(
           </div>
         </header>
 
+        {errorMsg ? (
+          <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-danger)" }}>
+            {errorMsg}
+          </div>
+        ) : null}
         {notice ? (
           <div className="border-b px-4 py-1.5 text-xs" style={{ color: "var(--ui-success)" }}>
             {notice}

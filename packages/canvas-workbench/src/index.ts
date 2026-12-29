@@ -19,6 +19,108 @@ export {
 } from "./viewport/InfiniteCanvas.js";
 
 export {
+  CanvasHistoryManager,
+  areCanvasElementListsEqual,
+  type CanvasHistorySnapshot,
+  type CanvasHistoryState,
+} from "./core/canvasHistory.js";
+
+export {
+  alignCanvasElements,
+  arrangeCanvasElements,
+  distributeCanvasElements,
+  getDefaultArrangeGrid,
+  getMovableArrangeTargets,
+  type CanvasAlignment,
+  type CanvasArrangeOptions,
+  type CanvasDistribution,
+} from "./core/canvasArrange.js";
+
+export {
+  materializeClipboardElements,
+  readCanvasSelectionClipboard,
+  writeCanvasSelectionClipboard,
+  type CanvasSelectionClipboardPayload,
+} from "./core/canvasClipboard.js";
+
+export {
+  buildGodotSpriteBundleZip,
+  buildStoreZipBytes,
+  cropImageLocal,
+  encodeRgbaToTgaBytes,
+  fetchImagePixelsAndPngBytes,
+  fillImageBackgroundLocal,
+  flipImageLocal,
+  mergeCanvasImagesLocal,
+  packImagesToSpritesheetLocal,
+  repairImageAlphaLocal,
+  rotateImageLocal,
+  sliceSpriteSheetFramesToZip,
+  triggerBytesDownload,
+  type NormalizedCropRect,
+  type PixelTransformResult,
+  type ZipFileEntry,
+} from "./core/canvasImageOps.js";
+
+export {
+  findNonOverlappingPlacement,
+  type CanvasPendingPlace,
+  type CanvasWorldRect,
+} from "./core/canvasLayout.js";
+
+export {
+  computeDropdownPosition,
+  computeToolbarPriorityLayout,
+  estimateToolbarButtonWidth,
+  estimateToolbarLabelWidth,
+  isPointInMenuAimTriangle,
+  type DropdownPlacement,
+  type MenuAimPoint,
+  type MenuAimRect,
+  type ToolbarPriorityItem,
+  type ToolbarPriorityLayoutResult,
+} from "./core/canvasToolbarPriority.js";
+
+export {
+  CANVAS_LAUNCHPAD_QUICK_PILLS,
+  CANVAS_LEFT_RAIL_SLOTS,
+  getCanvasFeaturePreviewUrlCandidates,
+  resolveFeaturePreviewMedia,
+  type CanvasCreationModeId,
+  type CanvasFeatureAction,
+  type CanvasFeatureIconKey,
+  type CanvasFeaturePreviewKind,
+  type CanvasFeaturePreviewMediaSpec,
+  type CanvasLaunchpadQuickPill,
+  type CanvasRailMenuGroup,
+  type CanvasRailMenuItem,
+  type CanvasRailSlot,
+  type CanvasRailSlotId,
+  type CanvasRailSubItem,
+  type LocalFxWorkshopTab,
+} from "./core/canvasFeatureCatalog.js";
+
+export {
+  CANVAS_SHORTCUT_ACTIONS,
+  canvasBindingFromEvent,
+  DEFAULT_CANVAS_BINDINGS,
+  DEFAULT_CANVAS_PREFERENCES,
+  formatBindingKeys,
+  getPrimaryModifierLabel,
+  hasCanvasBindingConflict,
+  isAllowedCanvasBinding,
+  loadCanvasViewportPreferences,
+  matchesCanvasKeyBinding,
+  resolveCanvasWheelAction,
+  saveCanvasViewportPreferences,
+  type CanvasShortcutAction,
+  type CanvasThemeId,
+  type CanvasViewportPreferences,
+  type CanvasWheelMode,
+} from "./core/canvasShortcuts.js";
+
+export {
+  DRAG_CANVAS_IMAGE_MIME,
   EN_US_CANVAS_COPY,
   STUDIO_EXTENDED_NODE_TYPES,
   WEB_CANONICAL_NODE_TYPES,

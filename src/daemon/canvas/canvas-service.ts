@@ -7,17 +7,23 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import {
   checkPixelArtPngBytes,
+  compileAudioSourceToGodotResFiles,
   compileSplitSourceToGodotResFiles,
+  compositeRgbaLayers,
+  decodeBase64Bytes,
   decodePngBytesToRgba,
+  encodeRgbaToPngBytes,
   fixPixelArtPngBytes,
+  packRgbaFramesIntoSpritesheet,
   type CompiledGodotOutputFile,
   type MeowaSplitSourceManifest,
   type PixelArtCheckExpectations,
   type PixelArtCheckReport,
+  type RgbaAnimationFrame,
 } from "@meowa/godot-exporters";
 import {
   isRegisteredCanvasNodeType,
@@ -141,32 +147,83 @@ export function parseDelimitedTextToTable(
 }
 
 /**
- * 清洗并校验画布与云项目的基数隔离契约（1 Project : 1 Cloud ProjectCanvas 仅限 main 主画布）：
- * 非 `main` 子画布强制剥离任何历史遗留的 `cloudProjectId` 与 `cloudRevision` 并锁定为 `local-only`，
- * 彻底杜绝子画布保存时误覆写云端主画布的 P0 隐患。
+ * 判断节点是否为已废弃的默认入口占位卡片（Web Entry 或初始化自动生成的默认 scene-entry），
+ * 读取/保存时自动剥离，避免老项目画布继续残留冗余卡片。
+ */
+function isLegacyStarterSceneEntry(el: CanonicalCanvasElement): boolean {
+  return (
+    el.type === "scene-entry" &&
+    (el.id === "node_scene_entry" || el.sceneEntry.engine === "web")
+  );
+}
+
+/**
+ * 判断非 main 子画布是否持有合法的独立多画布云端归属（Game 1:N Project Canvas）：
+ * 必须同时具备 cloudGameId 与独立 cloudProjectId，且严禁与主画布云 ID 碰撞！
+ */
+export function hasValidIndependentCloudCanvas(
+  board: Pick<CanonicalCanvasBoard, "id" | "cloudGameId" | "cloudProjectId">,
+  projectMainCloudId?: string,
+): boolean {
+  const safeId = board.id.replace(/[^a-zA-Z0-9_-]/gu, "") || DEFAULT_BOARD_ID;
+  if (safeId === DEFAULT_BOARD_ID) return Boolean(board.cloudProjectId?.trim());
+  const gameId = board.cloudGameId?.trim();
+  const canvasId = board.cloudProjectId?.trim();
+  if (!gameId || !canvasId) return false;
+  if (projectMainCloudId && canvasId === projectMainCloudId.trim()) return false;
+  return true;
+}
+
+/**
+ * 清洗并校验画布与云项目的基数隔离契约（支持单项目 Game 1:N 独立云画布，同时守住防伪造/防覆写红线）：
+ * 1. 非 `main` 子画布若未隶属合法 `cloudGameId` 或错误复用了主画布的 `cloudProjectId`，强制剥离残留云字段并锁定为 `local-only`，
+ *    彻底杜绝子画布保存时误覆写云端主画布的 P0 隐患；
+ * 2. 合法通过 Game 多画布体系创建的独立子画布（拥有独立 `cloudProjectId !== mainCloudId` 与 `cloudGameId`）完整保留其云同步绑定；
+ * 3. 自动清理历史版本默认种下的 `node_scene_entry` 与 Web `scene-entry` 占位卡片。
  */
 export function sanitizeBoardForProjectScope(
   board: CanonicalCanvasBoard,
-): { readonly board: CanonicalCanvasBoard; readonly scrubbedLegacyCloudFields: boolean } {
+  projectMainCloudId?: string,
+): {
+  readonly board: CanonicalCanvasBoard;
+  readonly scrubbedLegacyCloudFields: boolean;
+  readonly prunedLegacySceneEntries: boolean;
+} {
   const safeId = board.id.replace(/[^a-zA-Z0-9_-]/gu, "") || DEFAULT_BOARD_ID;
-  if (safeId === DEFAULT_BOARD_ID) {
-    return { board, scrubbedLegacyCloudFields: false };
+  const filteredElements = board.elements.filter((el) => !isLegacyStarterSceneEntry(el));
+  const prunedLegacySceneEntries = filteredElements.length !== board.elements.length;
+  const cleanedBoard: CanonicalCanvasBoard = prunedLegacySceneEntries
+    ? { ...board, elements: filteredElements }
+    : board;
+
+  if (safeId === DEFAULT_BOARD_ID || hasValidIndependentCloudCanvas(cleanedBoard, projectMainCloudId)) {
+    return {
+      board: cleanedBoard,
+      scrubbedLegacyCloudFields: false,
+      prunedLegacySceneEntries,
+    };
   }
   const hadCloudFields =
-    board.cloudProjectId !== undefined ||
-    board.cloudRevision !== undefined ||
-    (board.cloudSyncState !== undefined && board.cloudSyncState !== "local-only");
+    cleanedBoard.cloudProjectId !== undefined ||
+    cleanedBoard.cloudGameId !== undefined ||
+    cleanedBoard.cloudRevision !== undefined ||
+    (cleanedBoard.cloudSyncState !== undefined && cleanedBoard.cloudSyncState !== "local-only");
   if (!hadCloudFields) {
     return {
-      board: board.cloudSyncState === "local-only" ? board : { ...board, cloudSyncState: "local-only" },
+      board:
+        cleanedBoard.cloudSyncState === "local-only"
+          ? cleanedBoard
+          : { ...cleanedBoard, cloudSyncState: "local-only" },
       scrubbedLegacyCloudFields: false,
+      prunedLegacySceneEntries,
     };
   }
   const {
     cloudProjectId: _droppedId,
+    cloudGameId: _droppedGameId,
     cloudRevision: _droppedRev,
     ...rest
-  } = board;
+  } = cleanedBoard;
   return {
     board: {
       ...rest,
@@ -174,6 +231,7 @@ export function sanitizeBoardForProjectScope(
       cloudSyncState: "local-only",
     },
     scrubbedLegacyCloudFields: true,
+    prunedLegacySceneEntries,
   };
 }
 
@@ -315,14 +373,18 @@ export class CanvasWorkspaceService {
       return [defaultBoard];
     }
 
+    const mainCloudId = resolveProjectCloudId(project);
     const boards: CanonicalCanvasBoard[] = [];
     for (const file of jsonFiles) {
       try {
         const fullFile = path.join(boardsDir, file);
         const raw = await readFile(fullFile, "utf8");
         const parsed = assertValidCanonicalBoard(JSON.parse(raw) as CanonicalCanvasBoard);
-        const sanitized = sanitizeBoardForProjectScope(parsed);
-        if (sanitized.scrubbedLegacyCloudFields && isProjectTrustedToRun(project)) {
+        const sanitized = sanitizeBoardForProjectScope(parsed, mainCloudId);
+        if (
+          (sanitized.scrubbedLegacyCloudFields || sanitized.prunedLegacySceneEntries) &&
+          isProjectTrustedToRun(project)
+        ) {
           const relPath = `${PROJECT_PATHS.canvasBoardsDir}/${file}`;
           await this.coordinator
             .writeBatchAtomically(project.workspacePath, [
@@ -335,7 +397,14 @@ export class CanvasWorkspaceService {
         // 忽略损坏单文件，避免阻塞其余画布
       }
     }
-    if (boards.length > 0) return boards;
+    if (boards.length > 0) {
+      // 按多画布 sortOrder 排序（未指定时 main 排首位，其余按 ID 稳定排序）
+      return boards.sort((a, b) => {
+        const orderA = a.sortOrder ?? (a.id === DEFAULT_BOARD_ID ? 0 : 1000);
+        const orderB = b.sortOrder ?? (b.id === DEFAULT_BOARD_ID ? 0 : 1000);
+        return orderA - orderB || a.id.localeCompare(b.id);
+      });
+    }
     return isProjectTrustedToRun(project)
       ? [await this.#initializeStarterBoard(project)]
       : [await this.#buildStarterBoardInMemory(project)];
@@ -360,9 +429,9 @@ export class CanvasWorkspaceService {
     }
     const raw = await readFile(fullPath, "utf8");
     const parsed = assertValidCanonicalBoard(JSON.parse(raw) as CanonicalCanvasBoard);
-    const sanitized = sanitizeBoardForProjectScope(parsed);
+    const sanitized = sanitizeBoardForProjectScope(parsed, resolveProjectCloudId(project));
     if (
-      sanitized.scrubbedLegacyCloudFields &&
+      (sanitized.scrubbedLegacyCloudFields || sanitized.prunedLegacySceneEntries) &&
       !options?.readOnly &&
       isProjectTrustedToRun(project)
     ) {
@@ -383,29 +452,39 @@ export class CanvasWorkspaceService {
     const safeId = board.id.replace(/[^a-zA-Z0-9_-]/gu, "") || DEFAULT_BOARD_ID;
     const isMainBoard = safeId === DEFAULT_BOARD_ID;
     const projectCloudId = resolveProjectCloudId(project);
-    const sanitizedInput = sanitizeBoardForProjectScope({ ...board, id: safeId }).board;
+    const sanitizedInput = sanitizeBoardForProjectScope(
+      { ...board, id: safeId },
+      projectCloudId,
+    ).board;
 
-    // 严格仅允许 main 主画布继承项目的云绑定并触发 Write-Behind 同步；子画布一律锁定为 local-only
+    // 主画布继承项目云绑定；独立多画布子板仅在持有合法 cloudGameId + 独立 cloudProjectId 时启用云同步
+    const isIndependentCloudSubBoard =
+      !isMainBoard && hasValidIndependentCloudCanvas(sanitizedInput, projectCloudId);
     const effectiveCloudId = isMainBoard
       ? (sanitizedInput.cloudProjectId ?? projectCloudId)
-      : undefined;
+      : isIndependentCloudSubBoard
+        ? sanitizedInput.cloudProjectId
+        : undefined;
+    const effectiveGameId = isMainBoard
+      ? (sanitizedInput.cloudGameId ?? project.cloudBinding?.cloudGameId)
+      : isIndependentCloudSubBoard
+        ? sanitizedInput.cloudGameId
+        : undefined;
     const canScheduleCloudSync =
-      isMainBoard &&
       Boolean(effectiveCloudId) &&
-      projectCloudId === effectiveCloudId &&
+      (isMainBoard ? projectCloudId === effectiveCloudId : isIndependentCloudSubBoard) &&
       (!project.cloudBinding || project.cloudBinding.syncState === "active");
 
     const validated = assertValidCanonicalBoard({
       ...sanitizedInput,
       id: safeId,
       ...(effectiveCloudId ? { cloudProjectId: effectiveCloudId } : {}),
-      cloudSyncState: !isMainBoard
+      ...(effectiveGameId ? { cloudGameId: effectiveGameId } : {}),
+      cloudSyncState: !effectiveCloudId
         ? "local-only"
-        : effectiveCloudId
-          ? sanitizedInput.cloudSyncState === "synced" && expectedSha256 === "__internal_sync__"
-            ? "synced"
-            : "dirty"
-          : "local-only",
+        : sanitizedInput.cloudSyncState === "synced" && expectedSha256 === "__internal_sync__"
+          ? "synced"
+          : "dirty",
       revision: (sanitizedInput.revision || 0) + 1,
     });
     const relPath = `${PROJECT_PATHS.canvasBoardsDir}/${safeId}.json`;
@@ -419,11 +498,277 @@ export class CanvasWorkspaceService {
     ]);
     await this.onWorkspaceMutated?.(project.id, res.writtenPaths, project.workspacePath);
 
-    // 仅 main 主画布且处于活跃绑定状态时非阻塞触发 Write-Behind 后台静默同步上云
+    // 主画布或合法多画布子板在活跃绑定态下非阻塞触发 Write-Behind 后台静默同步上云
     if (canScheduleCloudSync && expectedSha256 !== "__internal_sync__") {
-      this.#localFirstSync?.scheduleWriteBehindBoardSync(project, DEFAULT_BOARD_ID);
+      this.#localFirstSync?.scheduleWriteBehindBoardSync(project, safeId);
     }
     return { board: validated, sha256: res.sha256ByPath[relPath]! };
+  }
+
+  /**
+   * 新建画布板：
+   * - 若当前工程已绑定云端且处于活跃可写状态，先解析所属 cloudGameId 并调用 POST /api/games/:gameId/canvases 创建独立云画布；
+   * - 若处于离线/未登录/只读或远端暂不支持多画布接口，平滑降级为本地子画布（不阻断创作）。
+   */
+  async createBoard(
+    project: ProjectState,
+    options?: { readonly title?: string; readonly syncCloud?: boolean },
+  ): Promise<CanonicalCanvasBoard> {
+    const existing = await this.listOrInitBoards(project);
+    const nextOrder = existing.length;
+    const title = options?.title?.trim() || `画布 ${String(existing.length + 1)}`;
+
+    let cloudGameId: string | undefined;
+    let cloudProjectId: string | undefined;
+    let boardId = `board_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`;
+
+    if (
+      options?.syncCloud !== false &&
+      this.#localFirstSync &&
+      resolveProjectCloudId(project) &&
+      (!project.cloudBinding || project.cloudBinding.syncState === "active")
+    ) {
+      try {
+        const created = await this.#localFirstSync.createCloudCanvasForProject(project, title);
+        if (created) {
+          cloudGameId = created.cloudGameId;
+          cloudProjectId = created.cloudProjectId;
+          const slug = created.cloudProjectId.replace(/[^a-zA-Z0-9_-]/gu, "").slice(-20);
+          if (slug && !existing.some((b) => b.id === `canvas_${slug}`)) {
+            boardId = `canvas_${slug}`;
+          }
+        }
+      } catch {
+        // 离线或只读协作者自动降级为纯本地画布
+      }
+    }
+
+    const newBoard: CanonicalCanvasBoard = {
+      format: "meowa-canonical-canvas",
+      schemaVersion: 1,
+      id: boardId,
+      title,
+      revision: 1,
+      sortOrder: nextOrder,
+      ...(cloudGameId ? { cloudGameId } : {}),
+      ...(cloudProjectId ? { cloudProjectId, cloudRevision: 0, cloudSyncState: "synced" as const } : { cloudSyncState: "local-only" as const }),
+      elements: [],
+    };
+    const saved = await this.saveBoard(
+      project,
+      newBoard,
+      cloudProjectId ? "__internal_sync__" : undefined,
+    );
+    return saved.board;
+  }
+
+  /** 重命名画布板，并在关联云端 Game 时同步调用 PATCH /api/games/:gameId/canvases/:canvasId */
+  async renameBoard(
+    project: ProjectState,
+    boardId: string,
+    nextTitle: string,
+  ): Promise<CanonicalCanvasBoard> {
+    const trimmed = nextTitle.trim().slice(0, 255);
+    if (!trimmed) throw new Error("画布名称不能为空");
+    const board = await this.getBoard(project, boardId);
+    const saved = await this.saveBoard(project, { ...board, title: trimmed }, "__internal_sync__");
+    if (this.#localFirstSync && saved.board.cloudProjectId) {
+      await this.#localFirstSync
+        .renameCloudCanvasForBoard(project, saved.board, trimmed)
+        .catch(() => undefined);
+    }
+    return saved.board;
+  }
+
+  /** 按前端拖拽后的顺序持久化多画布 sortOrder，并将云画布顺序同步至 PUT /api/games/:gameId/canvases/order */
+  async reorderBoards(
+    project: ProjectState,
+    orderedBoardIds: readonly string[],
+  ): Promise<readonly CanonicalCanvasBoard[]> {
+    const existing = await this.listOrInitBoards(project);
+    const byId = new Map(existing.map((b) => [b.id, b]));
+    const finalOrder: CanonicalCanvasBoard[] = [];
+    const seen = new Set<string>();
+    for (const id of orderedBoardIds) {
+      const hit = byId.get(id);
+      if (hit && !seen.has(hit.id)) {
+        seen.add(hit.id);
+        finalOrder.push(hit);
+      }
+    }
+    for (const b of existing) {
+      if (!seen.has(b.id)) finalOrder.push(b);
+    }
+
+    const writes: AtomicFileWriteSpec[] = [];
+    const updated: CanonicalCanvasBoard[] = [];
+    finalOrder.forEach((b, idx) => {
+      const next: CanonicalCanvasBoard = { ...b, sortOrder: idx };
+      updated.push(next);
+      writes.push({
+        relativePath: `${PROJECT_PATHS.canvasBoardsDir}/${b.id}.json`,
+        content: `${JSON.stringify(next, null, 2)}\n`,
+      });
+    });
+    if (writes.length > 0 && isProjectTrustedToRun(project)) {
+      const res = await this.coordinator.writeBatchAtomically(project.workspacePath, writes);
+      await this.onWorkspaceMutated?.(project.id, res.writtenPaths, project.workspacePath);
+    }
+    if (this.#localFirstSync) {
+      await this.#localFirstSync.reorderCloudCanvasesForProject(project, updated).catch(() => undefined);
+    }
+    return updated;
+  }
+
+  /** 删除指定画布板（至少保留最后一块画布；若关联云画布则同步删除远端画布） */
+  async deleteBoard(
+    project: ProjectState,
+    boardId: string,
+  ): Promise<{ readonly deletedBoardId: string; readonly boards: readonly CanonicalCanvasBoard[] }> {
+    const safeId = boardId.replace(/[^a-zA-Z0-9_-]/gu, "") || DEFAULT_BOARD_ID;
+    const existing = await this.listOrInitBoards(project);
+    if (existing.length <= 1) {
+      throw new Error("项目至少需要保留一块画布。");
+    }
+    const target = existing.find((b) => b.id === safeId);
+    if (!target) {
+      throw new Error(`Canvas board not found: ${safeId}`);
+    }
+    if (safeId === DEFAULT_BOARD_ID) {
+      throw new Error("主画布不能删除，仅支持删除额外新建的画布。");
+    }
+
+    if (this.#localFirstSync && target.cloudProjectId && target.cloudGameId) {
+      await this.#localFirstSync.deleteCloudCanvasForBoard(project, target);
+    }
+
+    const relPath = `${PROJECT_PATHS.canvasBoardsDir}/${safeId}.json`;
+    const { targetFullPath } = await assertRealPathInsideWorkspace(project.workspacePath, relPath);
+    await rm(targetFullPath, { force: true });
+    await this.onWorkspaceMutated?.(project.id, [relPath], project.workspacePath);
+    return {
+      deletedBoardId: safeId,
+      boards: await this.listOrInitBoards(project),
+    };
+  }
+
+  /**
+   * 直接将用户拖拽或粘贴到画布上的本地图片/音频（Base64）落盘到工作区 assets/ 与本地 CAS，
+   * 并即时在指定世界坐标插入 Canonical 画布节点（对齐网页版拖图/粘贴即上画布体验）。
+   */
+  async importDroppedMediaToBoard(params: {
+    readonly project: ProjectState;
+    readonly boardId: string;
+    readonly filename: string;
+    readonly mimeType: string;
+    readonly base64Data: string;
+    readonly worldX: number;
+    readonly worldY: number;
+    readonly width?: number;
+    readonly height?: number;
+    readonly sampling?: "nearest" | "linear";
+  }): Promise<{ readonly board: CanonicalCanvasBoard; readonly addedElement: CanonicalCanvasElement }> {
+    const cleanMime = params.mimeType.split(";")[0]?.trim().toLowerCase() ?? "image/png";
+    const isAudio = cleanMime.startsWith("audio/");
+    const isImage = cleanMime.startsWith("image/");
+    if (!isImage && !isAudio) {
+      throw new Error(`仅支持将图片或音频文件直接拖入画布，当前类型：${cleanMime}`);
+    }
+    const bytes = Buffer.from(params.base64Data, "base64");
+    if (bytes.byteLength === 0 || bytes.byteLength > 32 * 1024 * 1024) {
+      throw new Error("拖入文件为空或超过 32MB 限制。");
+    }
+
+    const extMap: Record<string, string> = {
+      "image/png": ".png",
+      "image/webp": ".webp",
+      "image/gif": ".gif",
+      "image/jpeg": ".jpg",
+      "audio/wav": ".wav",
+      "audio/ogg": ".ogg",
+      "audio/mpeg": ".mp3",
+    };
+    const ext = extMap[cleanMime] ?? (isAudio ? ".wav" : ".png");
+    const stem =
+      path
+        .basename(params.filename || "asset", path.extname(params.filename || ""))
+        .replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]+/gu, "_")
+        .replace(/^_+|_+$/gu, "")
+        .slice(0, 40) || "asset";
+    const stamp = Date.now().toString(36).slice(-5);
+    const relPath = `${isAudio ? "assets/audio" : "assets/sprites"}/${stem}_${stamp}${ext}`;
+
+    // 1. 封存入本地不可变 CAS（0ms 永久直读）
+    let localCasSha256: string | undefined;
+    if (this.#localFirstSync) {
+      const ingested = await this.#localFirstSync.ingestBytesToCas({
+        bytes,
+        mimeType: cleanMime,
+      });
+      localCasSha256 = ingested.sha256;
+    }
+
+    // 2. 已信任工程同步写入工作区目录，供 Godot / Web / Coding Agent 立即使用
+    if (isProjectTrustedToRun(params.project)) {
+      await this.coordinator.writeBatchAtomically(params.project.workspacePath, [
+        { relativePath: relPath, content: bytes },
+      ]);
+    }
+
+    const board = await this.getBoard(params.project, params.boardId);
+    const elId = `${isAudio ? "aud" : "img"}_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`;
+    let addedElement: CanonicalCanvasElement;
+    if (isImage) {
+      const natW = Math.max(16, Math.round(params.width ?? 256));
+      const natH = Math.max(16, Math.round(params.height ?? 256));
+      const maxEdge = 320;
+      const scale = Math.min(1, maxEdge / Math.max(natW, natH));
+      const dispW = Math.max(120, Math.round(natW * scale));
+      const dispH = Math.max(120, Math.round(natH * scale));
+      const sampling =
+        params.sampling ?? (natW <= 128 && natH <= 128 ? "nearest" : "linear");
+      addedElement = {
+        id: elId,
+        type: "image",
+        title: stem,
+        x: Math.round(params.worldX / 8) * 8,
+        y: Math.round(params.worldY / 8) * 8,
+        width: dispW,
+        height: dispH,
+        ...(localCasSha256 ? { localCasSha256 } : {}),
+        media: {
+          kind: cleanMime === "image/gif" ? "animated-image" : "static-image",
+          revision: 1,
+          naturalWidth: natW,
+          naturalHeight: natH,
+        },
+        presentation: { sampling },
+        ...(isProjectTrustedToRun(params.project)
+          ? { workspaceBinding: { schemaVersion: 1, relativePath: relPath } }
+          : {}),
+      };
+    } else {
+      addedElement = {
+        id: elId,
+        type: "audio",
+        title: stem,
+        x: Math.round(params.worldX / 8) * 8,
+        y: Math.round(params.worldY / 8) * 8,
+        width: 240,
+        height: 112,
+        ...(localCasSha256 ? { localCasSha256 } : {}),
+        payload: { mimeType: cleanMime, name: stem },
+        ...(isProjectTrustedToRun(params.project)
+          ? { workspaceBinding: { schemaVersion: 1, relativePath: relPath } }
+          : {}),
+      };
+    }
+
+    const saved = await this.saveBoard(params.project, {
+      ...board,
+      elements: [...board.elements, addedElement],
+    });
+    return { board: saved.board, addedElement };
   }
 
   /**
@@ -722,6 +1067,148 @@ export class CanvasWorkspaceService {
   }
 
   /**
+   * 仅将分层二进制源工程（.meowa/sources/<assetId>/manifest.json + 分层无损 PNG/WAV）
+   * 原子写入工作区，不生成或修改任何 Godot 运行时烘焙文件（assets/*、*.tscn、*.tres）。
+   * 若 Local-First CAS 引擎已激活，会顺带在内存合成预览图像/音频入 CAS 以即时刷新画布节点预览。
+   */
+  async saveSplitSource(params: {
+    readonly project: ProjectState;
+    readonly assetId: string;
+    readonly manifest: MeowaSplitSourceManifest;
+    readonly companionFilesBase64?: Readonly<Record<string, string>>;
+  }): Promise<{
+    readonly assetId: string;
+    readonly sourceDir: string;
+    readonly savedFiles: readonly string[];
+    readonly primaryCasSha256?: string;
+  }> {
+    const safeId =
+      params.assetId.replace(/[^a-zA-Z0-9_-]/gu, "") || `asset_${randomUUID().slice(0, 8)}`;
+    const sourceDirRel = `${PROJECT_PATHS.sourcesDir}/${safeId}`;
+
+    // 合并历史未变动的分层文件与本次新传入的分层文件
+    const companionBytes: Record<string, Uint8Array> = {};
+    const existing = await this.readSplitSource(params.project, safeId);
+    if (existing) {
+      for (const [name, b64] of Object.entries(existing.companionFilesBase64)) {
+        companionBytes[name] = Buffer.from(b64, "base64");
+      }
+    }
+    for (const [name, b64] of Object.entries(params.companionFilesBase64 ?? {})) {
+      const cleanName = path.basename(name);
+      companionBytes[cleanName] = Buffer.from(b64, "base64");
+    }
+
+    // 仅组装 .meowa/sources/<assetId>/ 下的源工程文件，严禁触碰 Godot 输出目录
+    const atomicBatch: AtomicFileWriteSpec[] = [
+      {
+        relativePath: `${sourceDirRel}/manifest.json`,
+        content: `${JSON.stringify(params.manifest, null, 2)}\n`,
+      },
+      ...Object.entries(companionBytes).map(([fileName, content]) => ({
+        relativePath: `${sourceDirRel}/${fileName}`,
+        content,
+      })),
+    ];
+
+    const writeResult = await this.coordinator.writeBatchAtomically(
+      params.project.workspacePath,
+      atomicBatch,
+    );
+    await this.onWorkspaceMutated?.(
+      params.project.id,
+      writeResult.writtenPaths,
+      params.project.workspacePath,
+    );
+
+    // 在内存合成画布卡片预览二进制并写入全局 Local-First CAS（不落盘到 Godot 资源目录）
+    let primaryCasSha256: string | undefined;
+    if (this.#localFirstSync) {
+      const previewMedia = await this.#buildSplitSourcePreviewBytes(
+        safeId,
+        params.manifest,
+        companionBytes,
+      ).catch(() => null);
+      if (previewMedia) {
+        const ingested = await this.#localFirstSync
+          .ingestBytesToCas(previewMedia)
+          .catch(() => null);
+        if (ingested) primaryCasSha256 = ingested.sha256;
+      }
+    }
+
+    return {
+      assetId: safeId,
+      sourceDir: sourceDirRel,
+      savedFiles: writeResult.writtenPaths,
+      ...(primaryCasSha256 ? { primaryCasSha256 } : {}),
+    };
+  }
+
+  /**
+   * 仅在内存中将分层源工程合成为画布卡片 0ms 预览所需的 PNG / WAV 字节（不生成任何 Godot 资源文件）
+   */
+  async #buildSplitSourcePreviewBytes(
+    assetId: string,
+    manifest: MeowaSplitSourceManifest,
+    companionBytes: Readonly<Record<string, Uint8Array>>,
+  ): Promise<{ readonly bytes: Uint8Array; readonly mimeType: string } | null> {
+    if (manifest.format === "pixel-forge-split") {
+      const compositedFrames: RgbaAnimationFrame[] = [];
+      for (const frame of manifest.frames) {
+        const resolvedLayers: Array<{ opacity: number; rgba: Uint8Array }> = [];
+        for (const layer of frame.layers) {
+          if (!layer.visible || layer.opacity <= 0) continue;
+          if (layer.pngFile && companionBytes[layer.pngFile]) {
+            const decoded = await decodePngBytesToRgba(companionBytes[layer.pngFile]!);
+            resolvedLayers.push({ opacity: layer.opacity, rgba: decoded.rgba });
+          } else if (layer.rgbaBase64) {
+            resolvedLayers.push({
+              opacity: layer.opacity,
+              rgba: decodeBase64Bytes(layer.rgbaBase64),
+            });
+          }
+        }
+        compositedFrames.push({
+          width: manifest.width,
+          height: manifest.height,
+          durationMs: frame.durationMs,
+          rgba: compositeRgbaLayers(resolvedLayers, manifest.width, manifest.height),
+        });
+      }
+      if (compositedFrames.length === 0) return null;
+      if (compositedFrames.length === 1) {
+        const pngBytes = await encodeRgbaToPngBytes(
+          compositedFrames[0]!.rgba,
+          manifest.width,
+          manifest.height,
+        );
+        return { bytes: pngBytes, mimeType: "image/png" };
+      }
+      const packed = packRgbaFramesIntoSpritesheet(compositedFrames);
+      const sheetPng = await encodeRgbaToPngBytes(
+        packed.rgba,
+        packed.layout.width,
+        packed.layout.height,
+      );
+      return { bytes: sheetPng, mimeType: "image/png" };
+    }
+
+    if (manifest.format === "audio-split") {
+      const rawOverride = manifest.audioFile ? companionBytes[manifest.audioFile] : undefined;
+      const outputs = compileAudioSourceToGodotResFiles(assetId, manifest.audioDoc, rawOverride);
+      const wavOut = outputs.find(
+        (o) => o.content instanceof Uint8Array && o.relativeResPath.endsWith(".wav"),
+      );
+      if (wavOut && wavOut.content instanceof Uint8Array) {
+        return { bytes: wavOut.content, mimeType: "audio/wav" };
+      }
+    }
+
+    return null;
+  }
+
+  /**
    * 先在内存执行 @meowa/godot-exporters 无头烘焙校验，通过后再单次原子提交：
    * 1) .meowa/sources/<assetId>/manifest.json + 分层二进制文件；
    * 2) 全部目标 Godot res:// 精灵表/SpriteFrames/WAV/场景文件。
@@ -735,6 +1222,7 @@ export class CanvasWorkspaceService {
   }): Promise<{
     readonly assetId: string;
     readonly compiledFiles: readonly string[];
+    readonly primaryCasSha256?: string;
   }> {
     const safeId =
       params.assetId.replace(/[^a-zA-Z0-9_-]/gu, "") || `asset_${randomUUID().slice(0, 8)}`;
@@ -1135,20 +1623,6 @@ export class CanvasWorkspaceService {
             syncedSha256: computeSha256Hex(tableText),
           },
         },
-        {
-          id: "node_scene_entry",
-          type: "scene-entry",
-          title: project.engineKind === "web" ? "Web Entry (/)" : "Main Scene (res://main.tscn)",
-          x: 60,
-          y: 360,
-          width: 280,
-          height: 120,
-          sceneEntry: {
-            schemaVersion: 1,
-            engine: project.engineKind === "web" ? "web" : "godot",
-            targetPath: project.engineKind === "web" ? "/" : "res://main.tscn",
-          },
-        },
       ],
     };
 
@@ -1231,20 +1705,6 @@ export class CanvasWorkspaceService {
             schemaVersion: 1,
             relativePath: tableRel,
             syncedSha256: tableSha,
-          },
-        },
-        {
-          id: "node_scene_entry",
-          type: "scene-entry",
-          title: project.engineKind === "web" ? "Web Entry (/)" : "Main Scene (res://main.tscn)",
-          x: 60,
-          y: 360,
-          width: 280,
-          height: 120,
-          sceneEntry: {
-            schemaVersion: 1,
-            engine: project.engineKind === "web" ? "web" : "godot",
-            targetPath: project.engineKind === "web" ? "/" : "res://main.tscn",
           },
         },
       ],

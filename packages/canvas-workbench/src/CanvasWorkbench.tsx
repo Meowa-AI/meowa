@@ -7,6 +7,9 @@ import {
 } from "./context/CanvasWorkbenchContext.js";
 import { DataTableEditorModal } from "./editors/DataTableEditorModal.js";
 import { DocumentEditorModal } from "./editors/DocumentEditorModal.js";
+import type { CanvasCreationModeId } from "./core/canvasFeatureCatalog.js";
+import type { CanvasPendingPlace } from "./core/canvasLayout.js";
+import type { CanvasThemeId } from "./core/canvasShortcuts.js";
 import type {
   CanonicalCanvasBoard,
   CanvasRuntimeAdapter,
@@ -26,6 +29,47 @@ export interface CanvasWorkbenchProps {
   readonly locale?: "zh-CN" | "en";
   readonly copyOverride?: Partial<CanvasWorkbenchCopy>;
   readonly workspaceRevision?: number;
+  /** 指定当前画布标签页绑定的画布板 ID（允许同时打开多个不同画布板的独立标签页） */
+  readonly boardId?: string;
+  /** 当用户在画布内切换其它画布板时由宿主决定是否在新标签页打开 */
+  readonly onSelectBoardTab?: (boardId: string, title: string) => void;
+  /** 当用户双击策划文档卡片时优先在宿主标签页中打开，省略则沿用内置弹窗 */
+  readonly onOpenDocumentTab?: (relativePath: string, title?: string) => void;
+  /** 当用户双击数值表卡片时优先在宿主标签页中打开，省略则沿用内置弹窗 */
+  readonly onOpenTableTab?: (relativePath: string, title?: string) => void;
+  /** 停靠在无限画布右侧的内嵌浮层/抽屉插槽（如网页版同款「小美 Agent」侧边面板） */
+  readonly rightOverlay?: React.ReactNode;
+  /** 请求画布平移聚焦并选中指定节点（如点击小美结果卡片上的「画布定位」） */
+  readonly focusElementRequest?: { readonly id: string; readonly nonce: number } | null;
+  /** 当前画布标签页内嵌小美/统一创作面板是否处于展开状态 */
+  readonly xiaomeiOpen?: boolean;
+  /** 当前画布标签页创作任务是否处于生成运行中 */
+  readonly xiaomeiRunning?: boolean;
+  /** 当前右侧创作面板激活的创作模式（用于高亮左侧 L1 领域轨与 L0 启动台模式胶囊） */
+  readonly activeCreationMode?: CanvasCreationModeId;
+  /** 当前创作模式在 L0 启动台左侧显示的精简标签 */
+  readonly activeCreationModeLabel?: string;
+  /** 云账号当前总积分余额（展示在画布右上角极简胶囊） */
+  readonly cloudCredits?: number | null;
+  /** 点击总积分胶囊时的回调 */
+  readonly onClickCloudCredits?: () => void;
+  /** 画布上在途的可拖拽 AI 生成占位卡列表 */
+  readonly pendingPlaces?: readonly CanvasPendingPlace[];
+  readonly onMovePendingPlace?: (
+    id: string,
+    nextPos: { readonly x: number; readonly y: number },
+  ) => void;
+  readonly onDismissPendingPlace?: (id: string) => void;
+  /** 当画布节点变更时即时同步给外层宿主（保证右侧创作面板随时拿到最新画布图片列表） */
+  readonly onBoardSnapshotChange?: (board: CanonicalCanvasBoard) => void;
+  /** 悬浮内嵌在画布左上角的自定义插槽（如网页版同款内嵌多画布/工作台标签胶囊） */
+  readonly topLeftOverlay?: React.ReactNode;
+  /** 悬浮内嵌在画布右上角（积分胶囊旁）的附加工具胶囊插槽 */
+  readonly topRightExtra?: React.ReactNode;
+  /** 画布独立主题切换时同步通知宿主右侧创作面板 */
+  readonly onCanvasThemeChange?: (theme: CanvasThemeId) => void;
+  /** 请求打开「全部功能」搜索面板的递增序号 */
+  readonly openAllFeaturesRequest?: number | null;
 }
 
 export function CanvasWorkbench(props: CanvasWorkbenchProps): React.ReactElement {
@@ -35,12 +79,59 @@ export function CanvasWorkbench(props: CanvasWorkbenchProps): React.ReactElement
       locale={props.locale}
       copyOverride={props.copyOverride}
     >
-      <CanvasWorkbenchInner workspaceRevision={props.workspaceRevision ?? 0} />
+      <CanvasWorkbenchInner
+        workspaceRevision={props.workspaceRevision ?? 0}
+        boardId={props.boardId}
+        onSelectBoardTab={props.onSelectBoardTab}
+        onOpenDocumentTab={props.onOpenDocumentTab}
+        onOpenTableTab={props.onOpenTableTab}
+        rightOverlay={props.rightOverlay}
+        focusElementRequest={props.focusElementRequest}
+        xiaomeiOpen={props.xiaomeiOpen}
+        xiaomeiRunning={props.xiaomeiRunning}
+        activeCreationMode={props.activeCreationMode}
+        activeCreationModeLabel={props.activeCreationModeLabel}
+        cloudCredits={props.cloudCredits}
+        onClickCloudCredits={props.onClickCloudCredits}
+        pendingPlaces={props.pendingPlaces}
+        onMovePendingPlace={props.onMovePendingPlace}
+        onDismissPendingPlace={props.onDismissPendingPlace}
+        onBoardSnapshotChange={props.onBoardSnapshotChange}
+        topLeftOverlay={props.topLeftOverlay}
+        topRightExtra={props.topRightExtra}
+        onCanvasThemeChange={props.onCanvasThemeChange}
+        openAllFeaturesRequest={props.openAllFeaturesRequest}
+      />
     </CanvasWorkbenchProvider>
   );
 }
 
-function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): React.ReactElement {
+function CanvasWorkbenchInner(props: {
+  readonly workspaceRevision: number;
+  readonly boardId?: string;
+  readonly onSelectBoardTab?: (boardId: string, title: string) => void;
+  readonly onOpenDocumentTab?: (relativePath: string, title?: string) => void;
+  readonly onOpenTableTab?: (relativePath: string, title?: string) => void;
+  readonly rightOverlay?: React.ReactNode;
+  readonly focusElementRequest?: { readonly id: string; readonly nonce: number } | null;
+  readonly xiaomeiOpen?: boolean;
+  readonly xiaomeiRunning?: boolean;
+  readonly activeCreationMode?: CanvasCreationModeId;
+  readonly activeCreationModeLabel?: string;
+  readonly cloudCredits?: number | null;
+  readonly onClickCloudCredits?: () => void;
+  readonly pendingPlaces?: readonly CanvasPendingPlace[];
+  readonly onMovePendingPlace?: (
+    id: string,
+    nextPos: { readonly x: number; readonly y: number },
+  ) => void;
+  readonly onDismissPendingPlace?: (id: string) => void;
+  readonly onBoardSnapshotChange?: (board: CanonicalCanvasBoard) => void;
+  readonly topLeftOverlay?: React.ReactNode;
+  readonly topRightExtra?: React.ReactNode;
+  readonly onCanvasThemeChange?: (theme: CanvasThemeId) => void;
+  readonly openAllFeaturesRequest?: number | null;
+}): React.ReactElement {
   const { adapter, copy } = useCanvasWorkbench();
   const [boards, setBoards] = useState<readonly CanonicalCanvasBoard[]>([]);
   const [activeBoard, setActiveBoard] = useState<CanonicalCanvasBoard | null>(null);
@@ -54,27 +145,32 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
     async (preferBoardId?: string) => {
       const list = await adapter.listBoards();
       setBoards(list);
-      const targetId = preferBoardId ?? activeBoard?.id ?? list[0]?.id;
+      const targetId = preferBoardId ?? props.boardId ?? activeBoard?.id ?? list[0]?.id;
       const picked = list.find((b) => b.id === targetId) ?? list[0] ?? null;
       setActiveBoard(picked);
     },
-    [activeBoard?.id, adapter],
+    [activeBoard?.id, adapter, props.boardId],
   );
 
   useEffect(() => {
-    void reloadBoards();
-  }, [props.workspaceRevision, reloadBoards]);
+    void reloadBoards(props.boardId);
+  }, [props.boardId, props.workspaceRevision, reloadBoards]);
+
+  const onBoardSnapshotChangeRef = useRef(props.onBoardSnapshotChange);
+  onBoardSnapshotChangeRef.current = props.onBoardSnapshotChange;
 
   const handleBoardEdited = useCallback(
     (nextBoard: CanonicalCanvasBoard) => {
       setActiveBoard(nextBoard);
       setBoards((prev) => prev.map((b) => (b.id === nextBoard.id ? nextBoard : b)));
+      onBoardSnapshotChangeRef.current?.(nextBoard);
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
       }
       saveTimerRef.current = window.setTimeout(() => {
         void adapter.saveBoard(nextBoard).then((res) => {
           setActiveBoard((cur) => (cur && cur.id === res.board.id ? res.board : cur));
+          onBoardSnapshotChangeRef.current?.(res.board);
         });
       }, 280);
     },
@@ -94,6 +190,14 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
   // 打开工坊前，若该节点来自网页版云画布且尚未在本地 .meowa/sources/<id>/ 建源，自动从本地 CAS / 云端按需水合无损源
   const handleRequestOpenWorkshop = useCallback(
     async (req: OpenWorkshopRequest) => {
+      if (req.kind === "document" && req.node.type === "document" && props.onOpenDocumentTab) {
+        props.onOpenDocumentTab(req.node.workspaceBinding.relativePath, req.node.title);
+        return;
+      }
+      if (req.kind === "table" && req.node.type === "table" && props.onOpenTableTab) {
+        props.onOpenTableTab(req.node.workspaceBinding.relativePath, req.node.title);
+        return;
+      }
       if (
         activeBoard &&
         adapter.hydrateCloudNodeSource &&
@@ -109,7 +213,7 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
       }
       setActiveWorkshop(req);
     },
-    [activeBoard, adapter],
+    [activeBoard, adapter, props],
   );
 
   if (!activeBoard) {
@@ -117,39 +221,64 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
   }
 
   return (
-    <div className="relative h-full w-full overflow-hidden">
-      <InfiniteCanvas
-        board={activeBoard}
-        boards={boards}
-        onSelectBoard={(boardId) => {
-          void adapter.getBoard(boardId).then((b) => setActiveBoard(b));
-        }}
-        onChangeBoard={handleBoardEdited}
-        onExternalBoardReplaced={(nextBoard) => {
-          setActiveBoard(nextBoard);
-          setBoards((prev) => prev.map((b) => (b.id === nextBoard.id ? nextBoard : b)));
-        }}
-        onOpenWorkshop={(req) => void handleRequestOpenWorkshop(req)}
-        onOpenCloudImport={() => void openCloudImportModal()}
-        onSyncToCloud={
-          adapter.syncBoardToCloud && activeBoard.cloudProjectId
-            ? async () => {
-                const synced = await adapter.syncBoardToCloud!(activeBoard.id);
-                setActiveBoard(synced);
-                setBoards((prev) => prev.map((b) => (b.id === synced.id ? synced : b)));
-              }
-            : undefined
-        }
-        onPullFromCloud={
-          adapter.pullBoardFromCloud && activeBoard.cloudProjectId
-            ? async () => {
-                const pulled = await adapter.pullBoardFromCloud!(activeBoard.id);
-                setActiveBoard(pulled);
-                setBoards((prev) => prev.map((b) => (b.id === pulled.id ? pulled : b)));
-              }
-            : undefined
-        }
-      />
+    <div className="relative flex h-full w-full overflow-hidden">
+      <div className="relative min-w-0 flex-1 overflow-hidden">
+        <InfiniteCanvas
+          board={activeBoard}
+          boards={boards}
+          focusElementRequest={props.focusElementRequest}
+          xiaomeiOpen={props.xiaomeiOpen}
+          xiaomeiRunning={props.xiaomeiRunning}
+          activeCreationMode={props.activeCreationMode}
+          activeCreationModeLabel={props.activeCreationModeLabel}
+          cloudCredits={props.cloudCredits}
+          onClickCloudCredits={props.onClickCloudCredits}
+          pendingPlaces={props.pendingPlaces}
+          onMovePendingPlace={props.onMovePendingPlace}
+          onDismissPendingPlace={props.onDismissPendingPlace}
+          topLeftOverlay={props.topLeftOverlay}
+          topRightExtra={props.topRightExtra}
+          onCanvasThemeChange={props.onCanvasThemeChange}
+          openAllFeaturesRequest={props.openAllFeaturesRequest}
+          onSelectBoard={(boardId) => {
+            if (props.onSelectBoardTab) {
+              const target = boards.find((b) => b.id === boardId);
+              props.onSelectBoardTab(boardId, target?.title ?? boardId);
+              return;
+            }
+            void adapter.getBoard(boardId).then((b) => setActiveBoard(b));
+          }}
+          onChangeBoard={handleBoardEdited}
+          onExternalBoardReplaced={(nextBoard) => {
+            setActiveBoard(nextBoard);
+            setBoards((prev) => prev.map((b) => (b.id === nextBoard.id ? nextBoard : b)));
+            onBoardSnapshotChangeRef.current?.(nextBoard);
+          }}
+          onOpenWorkshop={(req) => void handleRequestOpenWorkshop(req)}
+          onOpenCloudImport={() => void openCloudImportModal()}
+          onSyncToCloud={
+            adapter.syncBoardToCloud && activeBoard.cloudProjectId
+              ? async () => {
+                  const synced = await adapter.syncBoardToCloud!(activeBoard.id);
+                  setActiveBoard(synced);
+                  setBoards((prev) => prev.map((b) => (b.id === synced.id ? synced : b)));
+                }
+              : undefined
+          }
+          onPullFromCloud={
+            adapter.pullBoardFromCloud && activeBoard.cloudProjectId
+              ? async () => {
+                  const pulled = await adapter.pullBoardFromCloud!(activeBoard.id);
+                  setActiveBoard(pulled);
+                  setBoards((prev) => prev.map((b) => (b.id === pulled.id ? pulled : b)));
+                }
+              : undefined
+          }
+        />
+      </div>
+
+      {/* 停靠在画布右侧的内嵌小美 Agent 侧边抽屉（打开后自动挤压画布视口，对齐网页版 RightChatPanel 体验） */}
+      {props.rightOverlay}
 
       {/* 双向 GDD 与数值表弹窗 */}
       {activeWorkshop?.kind === "document" && activeWorkshop.node.type === "document" ? (
@@ -174,6 +303,7 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
       {activeWorkshop?.kind === "local-fx" && activeWorkshop.node.type === "image" ? (
         <LocalToolkitAndVfxModal
           node={activeWorkshop.node}
+          initialTab={activeWorkshop.initialTab}
           sourceImageUrl={
             activeWorkshop.node.localCasSha256 && adapter.resolveLocalCasMediaUrl
               ? adapter.resolveLocalCasMediaUrl(activeWorkshop.node.localCasSha256)
@@ -264,7 +394,7 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
       {activeWorkshop?.kind === "pixel" ? (
         <PixelEditorModal
           assetId={activeWorkshop.node.id}
-          onCompiled={(files, w, h) => {
+          onSaved={(w, h, primaryCasSha256) => {
             if (activeWorkshop.node.type === "image") {
               handleBoardEdited({
                 ...activeBoard,
@@ -272,6 +402,28 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
                   el.id === activeWorkshop.node.id && el.type === "image"
                     ? {
                         ...el,
+                        ...(primaryCasSha256 ? { localCasSha256: primaryCasSha256 } : {}),
+                        media: {
+                          ...el.media,
+                          naturalWidth: w,
+                          naturalHeight: h,
+                          revision: el.media.revision + 1,
+                        },
+                      }
+                    : el,
+                ),
+              });
+            }
+          }}
+          onCompiled={(files, w, h, primaryCasSha256) => {
+            if (activeWorkshop.node.type === "image") {
+              handleBoardEdited({
+                ...activeBoard,
+                elements: activeBoard.elements.map((el) =>
+                  el.id === activeWorkshop.node.id && el.type === "image"
+                    ? {
+                        ...el,
+                        ...(primaryCasSha256 ? { localCasSha256: primaryCasSha256 } : {}),
                         media: {
                           ...el.media,
                           naturalWidth: w,
@@ -294,7 +446,7 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
       {activeWorkshop?.kind === "anim" ? (
         <SpriteAnimationWorkshopModal
           assetId={activeWorkshop.node.id}
-          onCompiled={(files, frameCount, fps) => {
+          onSaved={(frameCount, fps, primaryCasSha256) => {
             if (activeWorkshop.node.type === "image") {
               const cols = Math.max(1, Math.ceil(Math.sqrt(frameCount)));
               const rows = Math.max(1, Math.ceil(frameCount / cols));
@@ -304,6 +456,30 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
                   el.id === activeWorkshop.node.id && el.type === "image"
                     ? {
                         ...el,
+                        ...(primaryCasSha256 ? { localCasSha256: primaryCasSha256 } : {}),
+                        media: {
+                          ...el.media,
+                          kind: "animated-image",
+                          revision: el.media.revision + 1,
+                          frameGrid: { rows, columns: cols, frameCount, fps },
+                        },
+                      }
+                    : el,
+                ),
+              });
+            }
+          }}
+          onCompiled={(files, frameCount, fps, primaryCasSha256) => {
+            if (activeWorkshop.node.type === "image") {
+              const cols = Math.max(1, Math.ceil(Math.sqrt(frameCount)));
+              const rows = Math.max(1, Math.ceil(frameCount / cols));
+              handleBoardEdited({
+                ...activeBoard,
+                elements: activeBoard.elements.map((el) =>
+                  el.id === activeWorkshop.node.id && el.type === "image"
+                    ? {
+                        ...el,
+                        ...(primaryCasSha256 ? { localCasSha256: primaryCasSha256 } : {}),
                         media: {
                           ...el.media,
                           kind: "animated-image",
@@ -351,15 +527,33 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
           hasExternalAudio={Boolean(
             activeWorkshop.node.cloudMediaUrl || activeWorkshop.node.localCasSha256,
           )}
-          onCompiled={(files) => {
-            if (files[0]) {
+          onSaved={(_preset, primaryCasSha256) => {
+            if (primaryCasSha256) {
               handleBoardEdited({
                 ...activeBoard,
                 elements: activeBoard.elements.map((el) =>
                   el.id === activeWorkshop.node.id
                     ? {
                         ...el,
-                        workspaceBinding: { schemaVersion: 1, relativePath: files[0]! },
+                        localCasSha256: primaryCasSha256,
+                      }
+                    : el,
+                ),
+              });
+            }
+          }}
+          onCompiled={(files, _preset, primaryCasSha256) => {
+            if (files[0] || primaryCasSha256) {
+              handleBoardEdited({
+                ...activeBoard,
+                elements: activeBoard.elements.map((el) =>
+                  el.id === activeWorkshop.node.id
+                    ? {
+                        ...el,
+                        ...(primaryCasSha256 ? { localCasSha256: primaryCasSha256 } : {}),
+                        ...(files[0]
+                          ? { workspaceBinding: { schemaVersion: 1, relativePath: files[0]! } }
+                          : {}),
                       }
                     : el,
                 ),
@@ -395,15 +589,33 @@ function CanvasWorkbenchInner(props: { readonly workspaceRevision: number }): Re
       {activeWorkshop?.kind === "map" ? (
         <MapWorkshopModal
           assetId={activeWorkshop.node.id}
-          onCompiled={(files) => {
-            if (files[0]) {
+          onSaved={(_cols, _rows, primaryCasSha256) => {
+            if (primaryCasSha256) {
               handleBoardEdited({
                 ...activeBoard,
                 elements: activeBoard.elements.map((el) =>
                   el.id === activeWorkshop.node.id
                     ? {
                         ...el,
-                        workspaceBinding: { schemaVersion: 1, relativePath: files[0]! },
+                        localCasSha256: primaryCasSha256,
+                      }
+                    : el,
+                ),
+              });
+            }
+          }}
+          onCompiled={(files, _cols, _rows, primaryCasSha256) => {
+            if (files[0] || primaryCasSha256) {
+              handleBoardEdited({
+                ...activeBoard,
+                elements: activeBoard.elements.map((el) =>
+                  el.id === activeWorkshop.node.id
+                    ? {
+                        ...el,
+                        ...(primaryCasSha256 ? { localCasSha256: primaryCasSha256 } : {}),
+                        ...(files[0]
+                          ? { workspaceBinding: { schemaVersion: 1, relativePath: files[0]! } }
+                          : {}),
                       }
                     : el,
                 ),
