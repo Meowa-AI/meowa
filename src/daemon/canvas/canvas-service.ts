@@ -351,14 +351,14 @@ export class CanvasWorkspaceService {
 
   /**
    * 列出工作区内全部画布板；
-   * - 对未确认信任的外部/导入工程（!isProjectTrustedToRun）：仅在内存中返回默认画布视图，严禁向工作区写盘；
-   * - 对已受信任工程且尚无画布文件时：自动初始化默认主画布（附带起步 GDD 与数值表节点）。
+   * - 对未确认信任的外部/导入工程（!isProjectTrustedToRun）：仅在内存中返回空白默认画布视图，严禁向工作区写盘；
+   * - 对已受信任工程且尚无画布文件时：自动初始化空白默认主画布（进入 L0 空白画布启动台）。
    */
   async listOrInitBoards(project: ProjectState): Promise<readonly CanonicalCanvasBoard[]> {
     const boardsDir = path.join(project.workspacePath, PROJECT_PATHS.canvasBoardsDir);
     if (!existsSync(boardsDir)) {
       if (!isProjectTrustedToRun(project)) {
-        return [await this.#buildStarterBoardInMemory(project)];
+        return [this.#buildStarterBoardInMemory(project)];
       }
       await mkdir(boardsDir, { recursive: true });
     }
@@ -367,7 +367,7 @@ export class CanvasWorkspaceService {
 
     if (jsonFiles.length === 0) {
       if (!isProjectTrustedToRun(project)) {
-        return [await this.#buildStarterBoardInMemory(project)];
+        return [this.#buildStarterBoardInMemory(project)];
       }
       const defaultBoard = await this.#initializeStarterBoard(project);
       return [defaultBoard];
@@ -407,7 +407,7 @@ export class CanvasWorkspaceService {
     }
     return isProjectTrustedToRun(project)
       ? [await this.#initializeStarterBoard(project)]
-      : [await this.#buildStarterBoardInMemory(project)];
+      : [this.#buildStarterBoardInMemory(project)];
   }
 
   async getBoard(
@@ -1524,190 +1524,31 @@ export class CanvasWorkspaceService {
     return { hydrated: false, localCasSha256: resolved.sha256 };
   }
 
+  /**
+   * 初始化默认空白主画布（落盘 .meowa/canvas/boards/main.json）：
+   * 不再预置 GDD 文档卡与数值表卡，也不在未操作前向工作区写入占位文档/配表，
+   * 让新建画布默认直接呈现 L0 空白画布启动台；用户可随时从「更多 / 全部功能」按需添加。
+   */
   async #initializeStarterBoard(project: ProjectState): Promise<CanonicalCanvasBoard> {
-    const gddRel = `${PROJECT_PATHS.designDir}/gdd.md`;
-    const tableRel = `${PROJECT_PATHS.dataDir}/balance.table.json`;
-    const gddFull = path.join(project.workspacePath, gddRel);
-    const tableFull = path.join(project.workspacePath, tableRel);
-
-    const starterBatch: AtomicFileWriteSpec[] = [];
-    let gddText = `# ${project.name} — Game Design Document\n\n## Core Loop\n- Move, dodge, collect upgrades, and defeat boss waves.\n\n## Controls\n- WASD / Arrow Keys: Move\n- Space: Primary Skill\n`;
-    if (existsSync(gddFull)) {
-      gddText = await readFile(gddFull, "utf8");
-    } else {
-      starterBatch.push({ relativePath: gddRel, content: gddText });
-    }
-
-    let tableDoc: GameDataTableDocument = {
-      format: "meowa-game-table",
-      schemaVersion: 1,
-      revision: 1,
-      title: "Unit Balance",
-      columns: [
-        { id: "col_id", name: "id", valueType: "text" },
-        { id: "col_name", name: "name", valueType: "text" },
-        { id: "col_hp", name: "hp", valueType: "number" },
-        { id: "col_speed", name: "speed", valueType: "number" },
-        { id: "col_elite", name: "elite", valueType: "boolean" },
-      ],
-      rows: [
-        {
-          id: "r1",
-          cells: { col_id: "hero", col_name: "Knight", col_hp: 100, col_speed: 220, col_elite: false },
-        },
-        {
-          id: "r2",
-          cells: { col_id: "slime", col_name: "Pixel Slime", col_hp: 30, col_speed: 95, col_elite: false },
-        },
-        {
-          id: "r3",
-          cells: { col_id: "boss", col_name: "Iron Golem", col_hp: 450, col_speed: 65, col_elite: true },
-        },
-      ],
-    };
-    let tableText = `${JSON.stringify(tableDoc, null, 2)}\n`;
-    if (existsSync(tableFull)) {
-      tableText = await readFile(tableFull, "utf8");
-      try {
-        tableDoc = JSON.parse(tableText) as GameDataTableDocument;
-      } catch {
-        // 保留默认结构计数
-      }
-    } else {
-      starterBatch.push({ relativePath: tableRel, content: tableText });
-    }
-
-    const initialBoard: CanonicalCanvasBoard = {
-      format: "meowa-canonical-canvas",
-      schemaVersion: 1,
-      id: DEFAULT_BOARD_ID,
-      title: `${project.name} Main Canvas`,
-      revision: 1,
-      elements: [
-        {
-          id: "node_gdd_main",
-          type: "document",
-          title: "Game Design Document",
-          x: 60,
-          y: 60,
-          width: 340,
-          height: 260,
-          document: {
-            schemaVersion: 1,
-            readonlyPreviewExcerpt: gddText.slice(0, 240),
-            wordCount: gddText.trim().split(/\s+/u).length,
-          },
-          workspaceBinding: {
-            schemaVersion: 1,
-            relativePath: gddRel,
-            syncedSha256: computeSha256Hex(gddText),
-          },
-        },
-        {
-          id: "node_table_balance",
-          type: "table",
-          title: tableDoc.title,
-          x: 440,
-          y: 60,
-          width: 400,
-          height: 260,
-          table: {
-            schemaVersion: 1,
-            columnCount: tableDoc.columns.length,
-            rowCount: tableDoc.rows.length,
-            derivedCsvPath: "data/balance.csv",
-          },
-          workspaceBinding: {
-            schemaVersion: 1,
-            relativePath: tableRel,
-            syncedSha256: computeSha256Hex(tableText),
-          },
-        },
-      ],
-    };
-
-    starterBatch.push({
-      relativePath: `${PROJECT_PATHS.canvasBoardsDir}/${DEFAULT_BOARD_ID}.json`,
-      content: `${JSON.stringify(initialBoard, null, 2)}\n`,
-    });
-
-    await this.coordinator.writeBatchAtomically(project.workspacePath, starterBatch);
+    const initialBoard = this.#buildStarterBoardInMemory(project);
+    await this.coordinator.writeBatchAtomically(project.workspacePath, [
+      {
+        relativePath: `${PROJECT_PATHS.canvasBoardsDir}/${DEFAULT_BOARD_ID}.json`,
+        content: `${JSON.stringify(initialBoard, null, 2)}\n`,
+      },
+    ]);
     return initialBoard;
   }
 
-  /** 纯内存构造默认画布预览结构（用于 Plan 只读模式及未信任工程，严格保证零磁盘写入） */
-  async #buildStarterBoardInMemory(project: ProjectState): Promise<CanonicalCanvasBoard> {
-    const gddRel = "design/gdd.md";
-    const tableRel = "data/balance.table.json";
-    const gddFull = path.join(project.workspacePath, gddRel);
-    const tableFull = path.join(project.workspacePath, tableRel);
-
-    const gddText = existsSync(gddFull)
-      ? await readFile(gddFull, "utf8").catch(() => `# ${project.name}\n`)
-      : `# ${project.name} — Game Design Document\n`;
-
-    let colCount = 5;
-    let rowCount = 3;
-    let tableSha = "";
-    if (existsSync(tableFull)) {
-      const rawTable = await readFile(tableFull, "utf8").catch(() => "");
-      tableSha = rawTable ? computeSha256Hex(rawTable) : "";
-      try {
-        const parsed = JSON.parse(rawTable) as GameDataTableDocument;
-        colCount = parsed.columns?.length ?? colCount;
-        rowCount = parsed.rows?.length ?? rowCount;
-      } catch {
-        // 保留默认计数
-      }
-    }
-
+  /** 纯内存构造默认空白主画布结构（用于 Plan 只读模式及未信任工程，严格保证零磁盘写入） */
+  #buildStarterBoardInMemory(project: ProjectState): CanonicalCanvasBoard {
     return {
       format: "meowa-canonical-canvas",
       schemaVersion: 1,
       id: DEFAULT_BOARD_ID,
       title: `${project.name} Main Canvas`,
       revision: 1,
-      elements: [
-        {
-          id: "node_gdd_main",
-          type: "document",
-          title: "Game Design Document",
-          x: 60,
-          y: 60,
-          width: 340,
-          height: 260,
-          document: {
-            schemaVersion: 1,
-            readonlyPreviewExcerpt: gddText.slice(0, 240),
-            wordCount: gddText.trim().split(/\s+/u).length,
-          },
-          workspaceBinding: {
-            schemaVersion: 1,
-            relativePath: gddRel,
-            syncedSha256: computeSha256Hex(gddText),
-          },
-        },
-        {
-          id: "node_table_balance",
-          type: "table",
-          title: "Unit Balance",
-          x: 440,
-          y: 60,
-          width: 400,
-          height: 260,
-          table: {
-            schemaVersion: 1,
-            columnCount: colCount,
-            rowCount,
-            derivedCsvPath: "data/balance.csv",
-          },
-          workspaceBinding: {
-            schemaVersion: 1,
-            relativePath: tableRel,
-            syncedSha256: tableSha,
-          },
-        },
-      ],
+      elements: [],
     };
   }
 }

@@ -316,7 +316,11 @@ describe("Project-First 跨端统一组织架构对齐全链路验收 (P0 ~ P3)"
     mockServers.push(cloud);
 
     const postedMessages: Array<Record<string, unknown>> = [];
-    const submittedV2Jobs: Array<{ body: Record<string, unknown>; reqMsgHeader?: string }> = [];
+    const submittedV2Jobs: Array<{
+      body: Record<string, unknown>;
+      reqMsgHeader?: string;
+      idempotencyKey?: string;
+    }> = [];
     const materializeCalls: Array<Record<string, unknown>> = [];
     let projectAssetsUploadCount = 0;
     let serverCanvasElements: Array<Record<string, unknown>> = [];
@@ -435,9 +439,24 @@ describe("Project-First 跨端统一组织架构对齐全链路验收 (P0 ~ P3)"
     cloud.post<{ Body: Record<string, unknown> }>(
       "/api/v2/pixel/exact-size-generate",
       async (req, reply) => {
+        // 复现真实 meowart-server 幂等校验：同时存在 Idempotency-Key 头与 client_operation_id 请求体时必须严格一致
+        const idemHeader =
+          typeof req.headers["idempotency-key"] === "string"
+            ? req.headers["idempotency-key"].trim()
+            : "";
+        const bodyClientOpId =
+          typeof req.body.client_operation_id === "string"
+            ? req.body.client_operation_id.trim()
+            : "";
+        if (idemHeader && bodyClientOpId && idemHeader !== bodyClientOpId) {
+          return reply.code(400).send({
+            detail: "Idempotency-Key header conflicts with client_operation_id body field.",
+          });
+        }
         submittedV2Jobs.push({
           body: req.body,
           reqMsgHeader: req.headers["x-meowa-request-message-id"] as string | undefined,
+          idempotencyKey: idemHeader || undefined,
         });
         const jobId = req.body.project_id ? "job_v2_main_01" : "job_v2_sub_local_02";
         return reply.code(202).send({
@@ -572,6 +591,7 @@ describe("Project-First 跨端统一组织架构对齐全链路验收 (P0 ~ P3)"
     expect(mainGenRes.status).toBe(200);
     const mainGenJson = (await mainGenRes.json()) as {
       mode: string;
+      operationId: string;
       board: CanonicalCanvasBoard;
     };
     expect(mainGenJson.mode).toBe("cloud-synced-main");
@@ -580,7 +600,9 @@ describe("Project-First 跨端统一组织架构对齐全链路验收 (P0 ~ P3)"
       project_id: "cloud_p1_art",
       thread_id: "thread_global_01",
       source_message_id: "msg_user_req_01",
+      client_operation_id: mainGenJson.operationId,
     });
+    expect(submittedV2Jobs[0]?.idempotencyKey).toBe(mainGenJson.operationId);
     expect(submittedV2Jobs[0]?.reqMsgHeader).toBe("msg_user_req_01");
     // 铁律验证：绝不二次上传字节到 /api/project-assets，且直接收敛采用服务端 outputs/materialize 返回的权威元素 ID
     expect(projectAssetsUploadCount).toBe(0);

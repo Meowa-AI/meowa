@@ -18,11 +18,7 @@ import {
 } from "../canvas/canvas-service.js";
 import { resolveBundledResourcePath } from "../infra/resource-paths.js";
 import type { ProjectRegistry } from "./projects.js";
-import {
-  computeSha256Hex,
-  type AtomicFileWriteSpec,
-  type WorkspaceWriteCoordinator,
-} from "./write-coordinator.js";
+import type { AtomicFileWriteSpec, WorkspaceWriteCoordinator } from "./write-coordinator.js";
 
 interface TemplateCatalogFile {
   readonly version: 1;
@@ -114,8 +110,8 @@ export class StarterTemplateService {
   /**
    * 基于选定官方品类模板一键创建受信任游戏工程：
    * 1) 写入模板代码/场景、GDD 与结构化数值配表（及派生 CSV）；
-   * 2) 注入推荐的引擎与资产 SKILL.md 至 .meowa/skills/ 及 AGENTS.md 索引；
-   * 3) 自动生成绑定了 GDD、配表、HUD 与场景入口的 Canonical 主画布。
+   * 2) 写入项目 AGENTS.md 与实时调参表；
+   * 3) 初始化空白 Canonical 主画布（默认呈现 L0 空白画布启动台，不预铺 GDD/数值表卡片）。
    */
   async createProjectFromTemplate(
     templateId: string,
@@ -135,23 +131,17 @@ export class StarterTemplateService {
     });
 
     const batch: AtomicFileWriteSpec[] = [];
-    let gddRelPath = "design/gdd.md";
-    let gddContent = `# ${project.name}\n`;
     let tableRelPath: string | null = null;
     let tableDoc: GameDataTableDocument | null = null;
-    let tableRawText = "";
 
     if (template.bundledDirName) {
       const bundleDir = path.join(this.#templatesRoot, template.bundledDirName);
       const files = await collectDirectoryFilesRecursive(bundleDir);
       for (const f of files) {
         batch.push({ relativePath: f.relativePath, content: f.content });
-        if (f.relativePath.startsWith("design/") && f.relativePath.endsWith(".md")) {
-          gddRelPath = f.relativePath;
-          gddContent = Buffer.from(f.content).toString("utf8");
-        } else if (f.relativePath.startsWith("data/") && f.relativePath.endsWith(".table.json")) {
+        if (f.relativePath.startsWith("data/") && f.relativePath.endsWith(".table.json")) {
           tableRelPath = f.relativePath;
-          tableRawText = Buffer.from(f.content).toString("utf8");
+          const tableRawText = Buffer.from(f.content).toString("utf8");
           try {
             tableDoc = JSON.parse(tableRawText) as GameDataTableDocument;
           } catch {
@@ -170,9 +160,8 @@ export class StarterTemplateService {
     }
 
     // 自动为模板中的 .table.json 同步生成一份运行时可读的派生 CSV 及 Godot importer="keep" 保护文件
-    let derivedCsvPath: string | undefined;
     if (tableRelPath && tableDoc) {
-      derivedCsvPath = tableRelPath.replace(/\.table\.json$/u, ".csv");
+      const derivedCsvPath = tableRelPath.replace(/\.table\.json$/u, ".csv");
       batch.push({
         relativePath: derivedCsvPath,
         content: serializeGameTableToCsv(tableDoc),
@@ -216,58 +205,14 @@ export class StarterTemplateService {
       });
     }
 
-    // 构建预绑定了策划案、数值表、UI 与入口卡片的 Canonical 主画布
+    // 初始化空白 Canonical 主画布（模板自身的 design/*.md 与 data/*.table.json 保留在工作区，画布默认呈现 L0 空白启动台）
     const starterBoard: CanonicalCanvasBoard = {
       format: "meowa-canonical-canvas",
       schemaVersion: 1,
       id: "main",
       title: `${project.name} Canvas`,
       revision: 1,
-      elements: [
-        {
-          id: "node_gdd_main",
-          type: "document",
-          title: "Game Design Document",
-          x: 60,
-          y: 60,
-          width: 340,
-          height: 250,
-          document: {
-            schemaVersion: 1,
-            readonlyPreviewExcerpt: gddContent.slice(0, 240),
-            wordCount: gddContent.trim().split(/\s+/u).length,
-          },
-          workspaceBinding: {
-            schemaVersion: 1,
-            relativePath: gddRelPath,
-            syncedSha256: computeSha256Hex(gddContent),
-          },
-        },
-        ...(tableRelPath && tableDoc
-          ? [
-              {
-                id: "node_table_main",
-                type: "table" as const,
-                title: tableDoc.title,
-                x: 440,
-                y: 60,
-                width: 380,
-                height: 250,
-                table: {
-                  schemaVersion: 1 as const,
-                  columnCount: tableDoc.columns.length,
-                  rowCount: tableDoc.rows.length,
-                  ...(derivedCsvPath ? { derivedCsvPath } : {}),
-                },
-                workspaceBinding: {
-                  schemaVersion: 1 as const,
-                  relativePath: tableRelPath,
-                  syncedSha256: computeSha256Hex(tableRawText),
-                },
-              },
-            ]
-          : []),
-      ],
+      elements: [],
     };
 
     batch.push({

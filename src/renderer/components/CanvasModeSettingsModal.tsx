@@ -298,23 +298,26 @@ export function TemplatePreviewVisual(props: {
   } = props;
 
   const candidates = useMemo(() => buildTemplateImageFallbackChain(previewUrl), [previewUrl]);
-  const [candidateIdx, setCandidateIdx] = useState(0);
-
-  useEffect(() => {
-    setCandidateIdx(0);
-  }, [previewUrl]);
+  // 以候选列表指纹绑定重试索引，避免挂载后 useEffect 晚于同步/瞬时 onError 误把候选索引重置回 0
+  const candidatesKey = candidates.join("\n");
+  const [attemptState, setAttemptState] = useState<{
+    readonly key: string;
+    readonly idx: number;
+  }>(() => ({ key: candidatesKey, idx: 0 }));
+  const candidateIdx = attemptState.key === candidatesKey ? attemptState.idx : 0;
 
   const activeSrc = candidates[candidateIdx];
 
   if (activeSrc && fallbackKind !== "audio") {
     return (
       <img
+        key={activeSrc}
         src={activeSrc}
         alt={alt}
         loading="lazy"
         decoding="async"
         draggable={false}
-        onError={() => setCandidateIdx((idx) => idx + 1)}
+        onError={() => setAttemptState({ key: candidatesKey, idx: candidateIdx + 1 })}
         className={className}
         style={{
           imageRendering: renderingMode === "pixelated" ? "pixelated" : "auto",

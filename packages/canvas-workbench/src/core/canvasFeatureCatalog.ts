@@ -1055,9 +1055,24 @@ export interface CanvasFeaturePreviewMediaSpec {
 const PREVIEW_CDN_CN_BASE = "https://media-cn.meowjito.com/public/frontend/canvas-previews/v1/";
 const PREVIEW_CDN_OVERSEAS_BASE = "https://media.meowa.ai/public/frontend/canvas-previews/v1/";
 
-/** 为指定预览文件名生成国内外双源 CDN 候选地址列表 */
-export function getCanvasFeaturePreviewUrlCandidates(file: string): readonly string[] {
-  return [`${PREVIEW_CDN_CN_BASE}${file}`, `${PREVIEW_CDN_OVERSEAS_BASE}${file}`];
+/**
+ * 为指定预览文件名生成候选地址列表：
+ * - 优先走本地守护进程 CAS 媒体代理（命中本地缓存 0ms 直读，并复用桌面代理配置与双源容灾）；
+ * - 随后按国内外双源官方公开 CDN 顺序直连兜底。
+ */
+export function getCanvasFeaturePreviewUrlCandidates(
+  file: string,
+  resolveCloudMediaUrl?: (url: string) => string,
+): readonly string[] {
+  const cnUrl = `${PREVIEW_CDN_CN_BASE}${file}`;
+  const overseasUrl = `${PREVIEW_CDN_OVERSEAS_BASE}${file}`;
+  const candidates: string[] = [];
+  if (resolveCloudMediaUrl) {
+    const proxied = resolveCloudMediaUrl(cnUrl).trim();
+    if (proxied) candidates.push(proxied);
+  }
+  candidates.push(cnUrl, overseasUrl);
+  return [...new Set(candidates)];
 }
 
 const FEATURE_PREVIEW_MEDIA_BY_ID: Readonly<Record<string, CanvasFeaturePreviewMediaSpec>> = {

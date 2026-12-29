@@ -68,9 +68,14 @@ function collectLeafKeys(obj: Record<string, unknown>, prefix = ""): string[] {
 }
 
 describe("Windows Beta 上线前 P0 阻断与安全红线回归门禁", () => {
-  it("index.html CSP 显式放行本机回环预览 iframe 且应用图标资源已就位", async () => {
+  it("index.html CSP 显式放行本机回环预览 iframe 与官方公开静态预览 CDN，且应用图标资源已就位", async () => {
     const html = await readFile(path.resolve("index.html"), "utf8");
     expect(html).toMatch(/frame-src[^;]*http:\/\/127\.0\.0\.1:\*/u);
+    expect(html).toMatch(/img-src[^;]*http:\/\/127\.0\.0\.1:\*/u);
+    expect(html).toMatch(/img-src[^;]*https:\/\/media-cn\.meowjito\.com/u);
+    expect(html).toMatch(/img-src[^;]*https:\/\/media\.meowa\.ai/u);
+    // 禁止放宽为通配 https:，仅精确放行官方只读静态预览域名
+    expect(html).not.toMatch(/img-src[^;]*\bhttps:(?!\/\/)/u);
     expect(existsSync(path.resolve("resources/icon.ico"))).toBe(true);
     expect(existsSync(path.resolve("resources/icon.png"))).toBe(true);
     expect(existsSync(path.resolve("resources/godot-addon/meowa_sdk/plugin.gd"))).toBe(true);
@@ -235,11 +240,12 @@ describe("Windows Beta 上线前 P0 阻断与安全红线回归门禁", () => {
 
     await daemon.cloudAuth.connectManualApiKey("ma_live_test_key", cloudOrigin, "beta@meowa.ai");
 
-    // 1. 模板创建不应包含悬空不存在的 node_hud_layout 节点
+    // 1. 模板创建的主画布默认应保持空白启动台（不含默认 GDD/数值表卡片与悬空 node_hud_layout）
     const tplCreated = await daemon.templates.createProjectFromTemplate("web-roguelike-deckbuilder", {
       projectName: "Clean Template Board",
     });
     const board = await daemon.canvasService.getBoard(tplCreated.project, "main", { readOnly: true });
+    expect(board.elements).toEqual([]);
     expect(board.elements.some((e) => e.id === "node_hud_layout")).toBe(false);
 
     // 2. 首次 402 积分不足报错；充值后以完全相同参数重试不得被 OUTCOME_UNKNOWN 永久锁死

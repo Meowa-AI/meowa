@@ -2479,6 +2479,7 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
           isInteracting={isInteracting}
           canUpload={Boolean(adapter.importDroppedMedia)}
           leftOffsetPx={leftOverlayOffsetPx}
+          resolveCloudMediaUrl={adapter.resolveCloudMediaUrl}
           onOpenAllFeatures={() => setAllFeaturesOpen(true)}
           onSelectAction={handleFeatureAction}
         />
@@ -2909,6 +2910,7 @@ export function InfiniteCanvas(props: InfiniteCanvasProps): React.ReactElement {
           locale={locale}
           canvasTheme={prefs.canvasTheme}
           canUpload={Boolean(adapter.importDroppedMedia)}
+          resolveCloudMediaUrl={adapter.resolveCloudMediaUrl}
           onClose={() => setAllFeaturesOpen(false)}
           onSelectAction={handleFeatureAction}
         />

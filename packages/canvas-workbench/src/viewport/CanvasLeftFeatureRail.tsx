@@ -41,6 +41,8 @@ export interface CanvasLeftFeatureRailProps {
   readonly canUpload?: boolean;
   /** 当左侧图层面板展开时同步右移避让（px） */
   readonly leftOffsetPx?: number;
+  /** 可选本地守护进程媒体代理地址构造器（优先走本地 CAS 缓存） */
+  readonly resolveCloudMediaUrl?: (url: string) => string;
   readonly onOpenAllFeatures: () => void;
   readonly onSelectAction: (action: CanvasFeatureAction) => void;
 }
@@ -61,6 +63,7 @@ export const CanvasLeftFeatureRail = React.memo(function CanvasLeftFeatureRail(
     isInteracting = false,
     canUpload = true,
     leftOffsetPx = 0,
+    resolveCloudMediaUrl,
     onOpenAllFeatures,
     onSelectAction,
   } = props;
@@ -869,6 +872,7 @@ export const CanvasLeftFeatureRail = React.memo(function CanvasLeftFeatureRail(
                             itemId={previewTarget.id}
                             kind={previewTarget.previewKind ?? "pixel-sprite"}
                             icon={previewTarget.icon}
+                            resolveCloudMediaUrl={resolveCloudMediaUrl}
                           />
                         </div>
                         <div className="flex flex-col gap-1 px-3.5 py-3">
@@ -908,40 +912,49 @@ export const CanvasLeftFeatureRail = React.memo(function CanvasLeftFeatureRail(
   );
 });
 
-/** 双源公共 CDN 自动切换图片组件（全部源不可达时通知外层平滑回落到离线矢量舞台） */
+/** 本地 CAS 代理 + 双源公共 CDN 自动切换图片组件（全部源不可达时通知外层平滑回落到离线矢量舞台） */
 function DualOriginPreviewImage(props: {
   readonly file: string;
   readonly renderingMode: "pixelated" | "smooth";
   readonly fit: "contain" | "cover";
+  readonly resolveCloudMediaUrl?: (url: string) => string;
   readonly onAllFailed: () => void;
 }): React.ReactElement | null {
-  const urls = useMemo(() => getCanvasFeaturePreviewUrlCandidates(props.file), [props.file]);
-  const [idx, setIdx] = useState(0);
-
-  useEffect(() => {
-    setIdx(0);
-  }, [props.file]);
+  const { file, renderingMode, fit, resolveCloudMediaUrl, onAllFailed } = props;
+  const urls = useMemo(
+    () => getCanvasFeaturePreviewUrlCandidates(file, resolveCloudMediaUrl),
+    [file, resolveCloudMediaUrl],
+  );
+  // 以候选列表指纹绑定重试索引，避免挂载后 useEffect 晚于同步/瞬时 onError 将 idx 误重置回 0
+  const urlsKey = urls.join("\n");
+  const [attemptState, setAttemptState] = useState<{
+    readonly key: string;
+    readonly idx: number;
+  }>(() => ({ key: urlsKey, idx: 0 }));
+  const idx = attemptState.key === urlsKey ? attemptState.idx : 0;
 
   const src = urls[idx];
   if (!src) return null;
 
   return (
     <img
+      key={src}
       src={src}
       alt=""
       loading="eager"
       decoding="async"
       draggable={false}
       onError={() => {
-        if (idx + 1 < urls.length) {
-          setIdx(idx + 1);
+        const nextIdx = idx + 1;
+        if (nextIdx < urls.length) {
+          setAttemptState({ key: urlsKey, idx: nextIdx });
         } else {
-          props.onAllFailed();
+          onAllFailed();
         }
       }}
-      className={`h-full w-full ${props.fit === "contain" ? "object-contain p-2" : "object-cover"}`}
+      className={`h-full w-full ${fit === "contain" ? "object-contain p-2" : "object-cover"}`}
       style={{
-        imageRendering: props.renderingMode === "pixelated" ? "pixelated" : "auto",
+        imageRendering: renderingMode === "pixelated" ? "pixelated" : "auto",
       }}
     />
   );
@@ -949,21 +962,20 @@ function DualOriginPreviewImage(props: {
 
 /**
  * 网页端同源功能视觉预览舞台（供左侧领域轨悬停预览卡与「全部功能」卡片共用）：
- * - 优先加载线上经过验证的双源 CDN 真实游戏美术预览图（支持单图展示与 before/after 左右分屏对比）；
+ * - 优先通过本地 CAS 代理与双源 CDN 加载经过验证的真实游戏美术预览图（支持单图展示与 before/after 左右分屏对比）；
  * - 音频类、桌面研发节点或离线断网环境自动回落到精细矢量预览舞台。
  */
 export function CanvasFeaturePreviewStage(props: {
   readonly itemId: string;
   readonly kind: CanvasFeaturePreviewKind;
   readonly icon: CanvasRailMenuItem["icon"];
+  readonly resolveCloudMediaUrl?: (url: string) => string;
 }): React.ReactElement {
-  const { itemId, kind, icon } = props;
+  const { itemId, kind, icon, resolveCloudMediaUrl } = props;
   const mediaSpec = useMemo(() => resolveFeaturePreviewMedia(itemId), [itemId]);
-  const [mediaFailed, setMediaFailed] = useState(false);
-
-  useEffect(() => {
-    setMediaFailed(false);
-  }, [itemId]);
+  // 按 itemId 记录失败状态，避免切换或首帧瞬时 onError 被延迟运行的 useEffect 覆盖
+  const [failedItemId, setFailedItemId] = useState<string | null>(null);
+  const mediaFailed = failedItemId === itemId;
 
   if (mediaSpec && !mediaFailed) {
     if (mediaSpec.beforeFile) {
@@ -974,10 +986,12 @@ export function CanvasFeaturePreviewStage(props: {
             style={{ backgroundColor: "var(--qh-stage-well)" }}
           >
             <DualOriginPreviewImage
+              key={`${itemId}:before:${mediaSpec.beforeFile}`}
               file={mediaSpec.beforeFile}
               renderingMode={mediaSpec.renderingMode}
               fit={mediaSpec.fit ?? "cover"}
-              onAllFailed={() => setMediaFailed(true)}
+              resolveCloudMediaUrl={resolveCloudMediaUrl}
+              onAllFailed={() => setFailedItemId(itemId)}
             />
           </div>
           <div
@@ -989,10 +1003,12 @@ export function CanvasFeaturePreviewStage(props: {
             }}
           >
             <DualOriginPreviewImage
+              key={`${itemId}:after:${mediaSpec.file}`}
               file={mediaSpec.file}
               renderingMode={mediaSpec.renderingMode}
               fit={mediaSpec.fit ?? "cover"}
-              onAllFailed={() => setMediaFailed(true)}
+              resolveCloudMediaUrl={resolveCloudMediaUrl}
+              onAllFailed={() => setFailedItemId(itemId)}
             />
           </div>
         </div>
@@ -1013,10 +1029,12 @@ export function CanvasFeaturePreviewStage(props: {
         }
       >
         <DualOriginPreviewImage
+          key={`${itemId}:${mediaSpec.file}`}
           file={mediaSpec.file}
           renderingMode={mediaSpec.renderingMode}
           fit={mediaSpec.fit ?? "cover"}
-          onAllFailed={() => setMediaFailed(true)}
+          resolveCloudMediaUrl={resolveCloudMediaUrl}
+          onAllFailed={() => setFailedItemId(itemId)}
         />
       </div>
     );

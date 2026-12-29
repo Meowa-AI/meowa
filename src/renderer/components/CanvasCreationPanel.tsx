@@ -944,7 +944,7 @@ export function CanvasCreationPanel(props: CanvasCreationPanelProps): React.Reac
         void loadCloudRecords();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setPanelError(msg);
+        // 失败原因已直接在当前 localRuns 任务卡片内展示，避免底部 panelError 再次重复渲染同一报错
         setLocalRuns((prev) =>
           prev.map((item) =>
             item.id === runId ? { ...item, status: "failed", error: msg } : item,

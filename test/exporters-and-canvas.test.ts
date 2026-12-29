@@ -243,12 +243,12 @@ describe("M4 @meowa/godot-exporters, @meowa/canvas-workbench & CanvasWorkspaceSe
       await fetch(`${daemonUrl}/projects/${projectId}/canvas/boards`, { headers })
     ).json();
     expect(boardsRes.boards.length).toBe(1);
-    expect(boardsRes.boards[0].elements.map((e: { type: string }) => e.type)).toEqual([
-      "document",
-      "table",
-    ]);
+    // 新建画布默认保持空白（直接呈现 L0 空白画布启动台），不再预置 GDD/数值表卡片或占位文件
+    expect(boardsRes.boards[0].elements).toEqual([]);
+    expect(existsSync(path.join(workspaceDir, "design/gdd.md"))).toBe(false);
+    expect(existsSync(path.join(workspaceDir, "data/balance.table.json"))).toBe(false);
 
-    // 1.5 验证历史残留的默认 Web Entry / node_scene_entry 占位卡片在保存与读取时自动精简清理
+    // 1.5 验证历史残留的默认 Web Entry / node_scene_entry 占位卡片在保存与读取时自动精简清理，同时保留用户手动添加的节点
     const legacyCleanupPutRes = await fetch(`${daemonUrl}/projects/${projectId}/canvas/boards/main`, {
       method: "PUT",
       headers,
@@ -256,7 +256,17 @@ describe("M4 @meowa/godot-exporters, @meowa/canvas-workbench & CanvasWorkspaceSe
         board: {
           ...boardsRes.boards[0],
           elements: [
-            ...boardsRes.boards[0].elements,
+            {
+              id: "user_doc_1",
+              type: "document",
+              title: "Custom Design Note",
+              x: 60,
+              y: 60,
+              width: 320,
+              height: 220,
+              document: { schemaVersion: 1, readonlyPreviewExcerpt: "# Custom\n", wordCount: 2 },
+              workspaceBinding: { schemaVersion: 1, relativePath: "design/gdd.md" },
+            },
             {
               id: "node_scene_entry",
               type: "scene-entry",
@@ -275,7 +285,6 @@ describe("M4 @meowa/godot-exporters, @meowa/canvas-workbench & CanvasWorkspaceSe
     const legacyCleanupJson = await legacyCleanupPutRes.json();
     expect(legacyCleanupJson.board.elements.map((e: { type: string }) => e.type)).toEqual([
       "document",
-      "table",
     ]);
 
     // 2. Fail-Closed：拒绝未知顶层节点类型
@@ -293,7 +302,24 @@ describe("M4 @meowa/godot-exporters, @meowa/canvas-workbench & CanvasWorkspaceSe
     });
     expect(badBoardRes.status).toBe(409);
 
-    // 3. 双向 GDD 文档读写 + SHA-256 乐观锁冲突拦截
+    // 3. 双向 GDD 文档读写 + SHA-256 乐观锁冲突拦截（初始不存在时按需创建，随后校验乐观锁）
+    const docReadInitial = await (
+      await fetch(`${daemonUrl}/projects/${projectId}/canvas/document?path=design%2Fgdd.md`, {
+        headers,
+      })
+    ).json();
+    expect(docReadInitial.exists).toBe(false);
+
+    const docCreateRes = await fetch(`${daemonUrl}/projects/${projectId}/canvas/document`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        relativePath: "design/gdd.md",
+        content: "# Initial GDD\n",
+      }),
+    });
+    expect(docCreateRes.status).toBe(200);
+
     const docRead1 = await (
       await fetch(`${daemonUrl}/projects/${projectId}/canvas/document?path=design%2Fgdd.md`, {
         headers,

@@ -20,6 +20,8 @@ export interface CanvasAllFeaturesModalProps {
   readonly locale: "zh-CN" | "en";
   readonly canvasTheme: CanvasThemeId;
   readonly canUpload?: boolean;
+  /** 可选本地守护进程媒体代理地址构造器（优先走本地 CAS 缓存） */
+  readonly resolveCloudMediaUrl?: (url: string) => string;
   readonly onClose: () => void;
   readonly onSelectAction: (action: CanvasFeatureAction) => void;
 }
@@ -40,7 +42,15 @@ interface FlatFeatureCard {
 export const CanvasAllFeaturesModal = React.memo(function CanvasAllFeaturesModal(
   props: CanvasAllFeaturesModalProps,
 ): React.ReactElement | null {
-  const { open, locale, canvasTheme, canUpload = true, onClose, onSelectAction } = props;
+  const {
+    open,
+    locale,
+    canvasTheme,
+    canUpload = true,
+    resolveCloudMediaUrl,
+    onClose,
+    onSelectAction,
+  } = props;
   const isZh = locale === "zh-CN";
   const [activeCategory, setActiveCategory] = useState<"all" | CanvasRailSlotId>("all");
   const [query, setQuery] = useState("");
@@ -302,6 +312,7 @@ export const CanvasAllFeaturesModal = React.memo(function CanvasAllFeaturesModal
                       itemId={card.id}
                       kind={card.previewKind}
                       icon={card.icon}
+                      resolveCloudMediaUrl={resolveCloudMediaUrl}
                     />
                     {card.badge ? (
                       <span

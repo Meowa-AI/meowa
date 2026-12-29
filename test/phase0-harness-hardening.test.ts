@@ -112,11 +112,12 @@ describe("Phase 0 Game Harness Security, Consistency & Anti-False-Positive Gate"
     expect(scanRes.hazards.some((h: string) => h.includes(".claude"))).toBe(true);
     expect(scanRes.hazards.some((h: string) => h.includes("NPM scripts"))).toBe(true);
 
-    // 3. 读取画布列表与 MCP canvas_read_board 在未信任态必须纯内存返回，零磁盘写入
+    // 3. 读取画布列表与 MCP canvas_read_board 在未信任态必须纯内存返回空白默认画布，零磁盘写入
     const boardsRes = await (
       await fetch(`${baseUrl}/projects/${project.id}/canvas/boards`, { headers })
     ).json();
     expect(boardsRes.boards).toHaveLength(1);
+    expect(boardsRes.boards[0].elements).toEqual([]);
     expect(existsSync(path.join(externalWs, ".meowa"))).toBe(false);
     expect(existsSync(path.join(externalWs, "design"))).toBe(false);
 

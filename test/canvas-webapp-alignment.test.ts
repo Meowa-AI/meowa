@@ -285,14 +285,24 @@ describe("无限画布对齐网页端核心引擎单元测试", () => {
       initialTab: "remove-bg",
     });
 
-    // 验证左侧轨与「全部功能」预览图映射（含双源公共 CDN 候选链与 before/after 对比图）
+    // 验证左侧轨与「全部功能」预览图映射（含本地 CAS 代理优先 + 双源公共 CDN 候选链与 before/after 对比图）
     const pixelTplPreview = resolveFeaturePreviewMedia("char-pixel-template");
     expect(pixelTplPreview?.file).toBe("char-pixel-template-r5.webp");
     const cutoutPreview = resolveFeaturePreviewMedia("edit-free-remove-bg");
     expect(cutoutPreview?.beforeFile).toBe("edit-chroma-phoenix-before.png");
     const cdnCandidates = getCanvasFeaturePreviewUrlCandidates("char-pixel-template-r5.webp");
-    expect(cdnCandidates.length).toBe(2);
-    expect(cdnCandidates[0]).toContain("/public/frontend/canvas-previews/v1/char-pixel-template-r5.webp");
+    expect(cdnCandidates).toEqual([
+      "https://media-cn.meowjito.com/public/frontend/canvas-previews/v1/char-pixel-template-r5.webp",
+      "https://media.meowa.ai/public/frontend/canvas-previews/v1/char-pixel-template-r5.webp",
+    ]);
+    const proxiedCandidates = getCanvasFeaturePreviewUrlCandidates(
+      "char-pixel-template-r5.webp",
+      (url) => `http://127.0.0.1:43210/cloud-media/proxy?u=${encodeURIComponent(url)}`,
+    );
+    expect(proxiedCandidates.length).toBe(3);
+    expect(proxiedCandidates[0]).toContain("http://127.0.0.1:43210/cloud-media/proxy");
+    expect(proxiedCandidates[1]).toBe(cdnCandidates[0]);
+    expect(proxiedCandidates[2]).toBe(cdnCandidates[1]);
   });
 
   it("多选 6 向对齐 / 水平垂直均分 / 网格自定义行列排版与跨画布剪贴板物化准确无误", () => {

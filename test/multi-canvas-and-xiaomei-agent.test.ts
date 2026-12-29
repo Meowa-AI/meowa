@@ -4,7 +4,7 @@
 // 2. 网页版同款拖拽/粘贴本地图音直上画布（import-media），小美 Agent 携带画布参考图对话、ask_user 选择题回复、
 //    tool_result / finish 产出的像素图与音效自动入本地 CAS、落工作区磁盘并无重叠自动上画布与幂等去重。
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { encodeRgbaToPngBytes } from "@meowa/godot-exporters";
@@ -1043,5 +1043,47 @@ describe("单项目多画布（Game 1:N Project）与画布内嵌小美 Agent �
     expect(subAfter.cloudGameId).toBe("game_501");
     expect(subAfter.elements.length).toBe(1);
     expect(mainAfter.elements.length).toBe(0);
+  });
+
+  it("并发批量删除多个画布元素时，pending-element-deleted 串行安全落盘且零 EPERM / 零孤儿 .tmp 文件", async () => {
+    const dataDir = await mkdtemp(path.join(os.tmpdir(), "meowa-v2-del-data-"));
+    const wsDir = await mkdtemp(path.join(os.tmpdir(), "meowa-v2-del-ws-"));
+    tempDirs.push(dataDir, wsDir);
+
+    const token = "meowa-v2-concurrent-delete-token-123456";
+    const daemon = await createMeowaDaemonApp({
+      dataDirectory: dataDir,
+      accessToken: token,
+    });
+    activeDaemons.push(daemon);
+    const daemonUrl = await daemon.listen({ host: "127.0.0.1", port: 0 });
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    const createRes = await fetch(`${daemonUrl}/projects`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ workspacePath: wsDir, name: "ConcurrentDeleteTest" }),
+    });
+    expect(createRes.status).toBe(200);
+    const { project } = (await createRes.json()) as { project: ProjectState };
+
+    const ids = Array.from({ length: 12 }, (_, idx) => `node_del_${String(idx + 1)}`);
+    const responses = await Promise.all(
+      ids.map((elementId) =>
+        fetch(`${daemonUrl}/projects/${project.id}/canvas/pending-element-deleted`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ elementId }),
+        }),
+      ),
+    );
+    expect(responses.every((r) => r.status === 200)).toBe(true);
+
+    const files = await readdir(dataDir);
+    expect(files).toContain("canvas-v2-operations.json");
+    expect(files.filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 });
