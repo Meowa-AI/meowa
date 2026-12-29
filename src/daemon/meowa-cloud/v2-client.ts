@@ -563,7 +563,7 @@ export class MeowaCloudV2Client {
   async submitWorkflowJob(
     workflow: MeowaV2WorkflowKind,
     payload: Record<string, unknown>,
-    idempotencyKey: string = randomUUID(),
+    idempotencyKey?: string,
     options?: {
       /** 关联的云项目 ChatThread 用户请求消息 ID（与请求体 source_message_id 严格保持一致） */
       readonly requestMessageId?: string;
@@ -571,9 +571,20 @@ export class MeowaCloudV2Client {
   ): Promise<MeowaV2JobView> {
     const baseUrl = this.auth.getCloudBaseUrl();
     const endpoint = mapWorkflowToEndpoint(workflow);
+    // 后端校验 Idempotency-Key 请求头与请求体 client_operation_id 必须完全一致：
+    // 未显式传入 idempotencyKey 时优先复用请求体中的 client_operation_id；
+    // 若二者同时存在且不一致，统一以权威 idempotencyKey 对齐请求体字段（不向原本无此字段的载荷额外注入）
+    const rawBodyClientOpId = payload.client_operation_id;
+    const bodyClientOpId =
+      typeof rawBodyClientOpId === "string" ? rawBodyClientOpId.trim() : "";
+    const resolvedIdempotencyKey = idempotencyKey?.trim() || bodyClientOpId || randomUUID();
+    const requestPayload =
+      bodyClientOpId && rawBodyClientOpId !== resolvedIdempotencyKey
+        ? { ...payload, client_operation_id: resolvedIdempotencyKey }
+        : payload;
     const extraHeaders: Record<string, string> = {
       "content-type": "application/json",
-      "Idempotency-Key": idempotencyKey,
+      "Idempotency-Key": resolvedIdempotencyKey,
     };
     if (options?.requestMessageId) {
       extraHeaders["X-Meowa-Request-Message-Id"] = options.requestMessageId;
@@ -581,7 +592,7 @@ export class MeowaCloudV2Client {
     const res = await fetch(`${baseUrl}${endpoint}`, {
       method: "POST",
       headers: this.#requireAuthHeaders(extraHeaders),
-      body: JSON.stringify(payload),
+      body: JSON.stringify(requestPayload),
     });
 
     if (!res.ok) {

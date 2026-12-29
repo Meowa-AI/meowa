@@ -8,7 +8,8 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMeowaDaemonApp, type MeowaDaemonApp } from "../src/daemon/app.js";
 import { inspectImageHeaderPureJs } from "../src/daemon/meowa-cloud/image-router.js";
-import { computePkceS256Challenge } from "../src/daemon/meowa-cloud/pkce-auth.js";
+import { computePkceS256Challenge, type MeowaCloudAuthManager } from "../src/daemon/meowa-cloud/pkce-auth.js";
+import { MeowaCloudV2Client } from "../src/daemon/meowa-cloud/v2-client.js";
 
 // 1x1 合法透明 PNG 字节
 const TINY_VALID_PNG = Buffer.from(
@@ -311,5 +312,77 @@ describe("M3: RFC 8252 PKCE 授权与真实 /api/v2/* 异步资产物化全链�
       }),
     });
     expect(poisonRes.status).toBe(409);
+  });
+
+  it("submitWorkflowJob 自动确保 Idempotency-Key 请求头与 client_operation_id 请求体完全一致且不破坏 extra=forbid", async () => {
+    const cloud = Fastify();
+    mockCloudServers.push(cloud);
+
+    const captured: Array<{
+      readonly idempotencyKey?: string;
+      readonly body: Record<string, unknown>;
+    }> = [];
+
+    cloud.post<{ Body: Record<string, unknown> }>(
+      "/api/v2/pixel/template-generate",
+      async (req, reply) => {
+        const headerKey =
+          typeof req.headers["idempotency-key"] === "string"
+            ? req.headers["idempotency-key"].trim()
+            : "";
+        const bodyOpId =
+          typeof req.body.client_operation_id === "string"
+            ? req.body.client_operation_id.trim()
+            : "";
+        if (headerKey && bodyOpId && headerKey !== bodyOpId) {
+          return reply.code(400).send({
+            detail: "Idempotency-Key header conflicts with client_operation_id body field.",
+          });
+        }
+        captured.push({ idempotencyKey: headerKey || undefined, body: req.body });
+        return reply.code(202).send({ job_id: `job_tpl_${captured.length}`, status: "queued" });
+      },
+    );
+
+    const cloudOrigin = await cloud.listen({ host: "127.0.0.1", port: 0 });
+    const mockAuth = {
+      getCloudBaseUrl: () => cloudOrigin,
+      getAccessToken: () => "ma_live_test_idem_token",
+    } as unknown as MeowaCloudAuthManager;
+    const client = new MeowaCloudV2Client(mockAuth);
+
+    // 1. 仅传请求体 client_operation_id、省略 idempotencyKey 时，请求头直接复用 client_operation_id
+    await client.submitWorkflowJob("pixel-template", {
+      template_id: "rpg_side_64px",
+      prompt: "美女",
+      client_operation_id: "cv2_inherit_001",
+    });
+    expect(captured[0]?.idempotencyKey).toBe("cv2_inherit_001");
+    expect(captured[0]?.body.client_operation_id).toBe("cv2_inherit_001");
+
+    // 2. 同时传入不一致的 idempotencyKey 与 client_operation_id 时，统一对齐为权威 idempotencyKey
+    await client.submitWorkflowJob(
+      "pixel-template",
+      {
+        template_id: "rpg_side_64px",
+        prompt: "美女",
+        client_operation_id: "cv2_stale_body_id",
+      },
+      "meowa-v2-auth-key-002",
+    );
+    expect(captured[1]?.idempotencyKey).toBe("meowa-v2-auth-key-002");
+    expect(captured[1]?.body.client_operation_id).toBe("meowa-v2-auth-key-002");
+
+    // 3. 请求体不含 client_operation_id 时，严禁额外注入该字段（兼容后端 extra="forbid"）
+    await client.submitWorkflowJob(
+      "pixel-template",
+      {
+        template_id: "rpg_side_64px",
+        prompt: "美女",
+      },
+      "meowa-v2-no-body-op-003",
+    );
+    expect(captured[2]?.idempotencyKey).toBe("meowa-v2-no-body-op-003");
+    expect(captured[2]?.body).not.toHaveProperty("client_operation_id");
   });
 });

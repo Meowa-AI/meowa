@@ -10,7 +10,7 @@
 //    任意步骤强杀重启 Daemon 均可从断点幂等续跑收敛。
 
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   CanonicalCanvasBoard,
@@ -121,6 +121,8 @@ export class CanvasV2TaskCoordinator {
   readonly #inFlightOps = new Map<string, Promise<RunCanvasV2WorkflowResult>>();
   /** 按本地项目串行化首次建项与解析 global 线程，防止并发批量生图创建重复云项目或重复线程 */
   readonly #planningLocks = new Map<string, Promise<unknown>>();
+  /** 串行化本地操作账本写盘队列，避免 Windows 下并发删元素触发 rename EPERM 并遗留 .tmp 文件 */
+  #persistQueue: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly opts: {
@@ -505,14 +507,15 @@ export class CanvasV2TaskCoordinator {
 
     // ── 步骤 4：submitted（幂等提交带 project_id / thread_id / source_message_id 的 V2 任务） ──
     if (op.stage === "message_posted") {
+      // 后端校验 Idempotency-Key 请求头与请求体 client_operation_id 必须完全一致，否则返回 400 冲突
+      const idemKey = op.operationId;
       const submitBody: Record<string, unknown> = {
         ...op.payload,
         project_id: op.cloudProjectId,
         thread_id: op.threadId,
         source_message_id: op.requestMessageId,
-        client_operation_id: op.operationId,
+        client_operation_id: idemKey,
       };
-      const idemKey = `desk-v2-${op.operationId}`;
       try {
         const view = await this.opts.cloudClient.submitWorkflowJob(
           op.workflow,
@@ -547,7 +550,7 @@ export class CanvasV2TaskCoordinator {
               project_id: op.cloudProjectId,
               thread_id: op.threadId,
               source_message_id: op.requestMessageId,
-              client_operation_id: op.operationId,
+              client_operation_id: idemKey,
             },
             idemKey,
             { requestMessageId: op.requestMessageId },
@@ -1040,15 +1043,42 @@ export class CanvasV2TaskCoordinator {
   }
 
   async #persist(): Promise<void> {
-    await mkdir(path.dirname(this.#storePath), { recursive: true });
-    const data: PersistedCanvasV2OperationsFile = {
-      version: 1,
-      operations: [...this.#operations.values()],
-      deletedTargetElementIds: [...this.#deletedTargetElementIds].slice(-500),
-    };
-    const tmp = `${this.#storePath}.${randomUUID()}.tmp`;
-    await writeFile(tmp, JSON.stringify(data, null, 2), "utf8");
-    await rename(tmp, this.#storePath);
+    const task = this.#persistQueue.then(async () => {
+      await mkdir(path.dirname(this.#storePath), { recursive: true });
+      const data: PersistedCanvasV2OperationsFile = {
+        version: 1,
+        operations: [...this.#operations.values()],
+        deletedTargetElementIds: [...this.#deletedTargetElementIds].slice(-500),
+      };
+      const tmp = `${this.#storePath}.${randomUUID()}.tmp`;
+      const serialized = JSON.stringify(data, null, 2);
+      await writeFile(tmp, serialized, "utf8");
+      try {
+        // Windows 下杀毒软件或短时文件锁可能导致 rename 偶发 EPERM/EBUSY，进行有限次短暂退避重试
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          try {
+            await rename(tmp, this.#storePath);
+            return;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException | null)?.code;
+            if ((code === "EPERM" || code === "EBUSY") && attempt < 4) {
+              lastErr = err;
+              await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (lastErr) throw lastErr;
+      } catch (err) {
+        await unlink(tmp).catch(() => undefined);
+        throw err;
+      }
+    });
+    // 队列尾吞掉单次异常以免后续写入永久卡死，同时将本次异常原样抛给调用方
+    this.#persistQueue = task.catch(() => undefined);
+    return task;
   }
 
   /** 将画布选中的图片节点（优先本地 CAS、其次工作区文件、最后云媒体）安全上传为 V2 输入资产（pfile_*） */
